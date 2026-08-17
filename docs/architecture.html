@@ -1,0 +1,1539 @@
+<title>Ramos Portfolio Architecture</title>
+
+<style>
+  :root {
+    --ground: #F4F6F5;
+    --surface: #FFFFFF;
+    --surface-2: #EDF1F0;
+    --ink: #101D1F;
+    --ink-2: #2C3C3C;
+    --muted: #5C6E6D;
+    --faint: #869796;
+    --rule: #D5DDDB;
+    --rule-strong: #B9C5C3;
+    --accent: #0D5D57;
+    --accent-2: #0A4741;
+    --accent-soft: #E2EEEC;
+    --ok: #1F6F4A;
+    --ok-soft: #E4F0E9;
+    --warn: #8E6210;
+    --warn-soft: #F6EEDC;
+    --crit: #973026;
+    --crit-soft: #F7E6E3;
+    --code-bg: #EDF1F0;
+
+    --sans: "Segoe UI Variable Display", "Segoe UI", system-ui, -apple-system, "Helvetica Neue", sans-serif;
+    --serif: "Palatino Linotype", "Book Antiqua", Palatino, "Iowan Old Style", Georgia, serif;
+    --mono: ui-monospace, "Cascadia Mono", "Cascadia Code", Consolas, "DejaVu Sans Mono", monospace;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --ground: #0B1213;
+      --surface: #111B1C;
+      --surface-2: #162223;
+      --ink: #E7EEEC;
+      --ink-2: #C6D3D1;
+      --muted: #93A3A2;
+      --faint: #748584;
+      --rule: #23312F;
+      --rule-strong: #354644;
+      --accent: #4FB0A4;
+      --accent-2: #6FC4B9;
+      --accent-soft: #16302D;
+      --ok: #5FB98A;
+      --ok-soft: #14291F;
+      --warn: #D2A34C;
+      --warn-soft: #2A2214;
+      --crit: #D97F72;
+      --crit-soft: #2C1917;
+      --code-bg: #162223;
+    }
+  }
+
+  :root[data-theme="dark"] {
+    --ground: #0B1213;
+    --surface: #111B1C;
+    --surface-2: #162223;
+    --ink: #E7EEEC;
+    --ink-2: #C6D3D1;
+    --muted: #93A3A2;
+    --faint: #748584;
+    --rule: #23312F;
+    --rule-strong: #354644;
+    --accent: #4FB0A4;
+    --accent-2: #6FC4B9;
+    --accent-soft: #16302D;
+    --ok: #5FB98A;
+    --ok-soft: #14291F;
+    --warn: #D2A34C;
+    --warn-soft: #2A2214;
+    --crit: #D97F72;
+    --crit-soft: #2C1917;
+    --code-bg: #162223;
+  }
+
+  * { box-sizing: border-box; }
+
+  body {
+    margin: 0;
+    background: var(--ground);
+    color: var(--ink);
+    font-family: var(--serif);
+    font-size: 16.5px;
+    line-height: 1.62;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .shell {
+    display: grid;
+    grid-template-columns: 232px minmax(0, 1fr);
+    gap: 0;
+    max-width: 1280px;
+    margin: 0 auto;
+  }
+
+  /* ---------- left rail ---------- */
+  .rail {
+    border-right: 1px solid var(--rule);
+    padding: 40px 22px 60px 24px;
+    position: sticky;
+    top: 0;
+    align-self: start;
+    max-height: 100vh;
+    overflow-y: auto;
+    font-family: var(--sans);
+  }
+  .rail-mark {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    letter-spacing: 0.16em;
+    text-transform: uppercase;
+    color: var(--accent);
+    margin-bottom: 4px;
+  }
+  .rail-title {
+    font-size: 15px;
+    font-weight: 650;
+    letter-spacing: -0.01em;
+    line-height: 1.3;
+    margin-bottom: 26px;
+    color: var(--ink);
+  }
+  .rail nav { display: flex; flex-direction: column; gap: 1px; }
+  .rail a {
+    display: grid;
+    grid-template-columns: 22px 1fr;
+    gap: 8px;
+    text-decoration: none;
+    color: var(--muted);
+    font-size: 12.8px;
+    line-height: 1.35;
+    padding: 6px 6px 6px 0;
+    border-radius: 2px;
+  }
+  .rail a span.n {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    color: var(--faint);
+    padding-top: 2px;
+  }
+  .rail a:hover { color: var(--accent); }
+  .rail a:hover span.n { color: var(--accent); }
+  .rail a:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+  /* ---------- main ---------- */
+  main { padding: 40px 44px 120px 44px; min-width: 0; }
+
+  .eyebrow {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    letter-spacing: 0.16em;
+    text-transform: uppercase;
+    color: var(--accent);
+  }
+
+  h1 {
+    font-family: var(--sans);
+    font-size: 38px;
+    font-weight: 680;
+    letter-spacing: -0.025em;
+    line-height: 1.08;
+    text-wrap: balance;
+    margin: 10px 0 14px;
+  }
+  .standfirst {
+    font-size: 18px;
+    color: var(--ink-2);
+    max-width: 64ch;
+    margin: 0 0 22px;
+  }
+  .meta {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--muted);
+    border-top: 1px solid var(--rule);
+    border-bottom: 1px solid var(--rule);
+    padding: 10px 0;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 26px;
+    margin-bottom: 44px;
+  }
+
+  section { margin-bottom: 60px; scroll-margin-top: 20px; }
+
+  h2 {
+    font-family: var(--sans);
+    font-size: 24px;
+    font-weight: 660;
+    letter-spacing: -0.018em;
+    line-height: 1.18;
+    text-wrap: balance;
+    margin: 0 0 6px;
+    padding-top: 18px;
+    border-top: 2px solid var(--ink);
+  }
+  .sec-num {
+    font-family: var(--mono);
+    font-size: 11px;
+    letter-spacing: 0.14em;
+    color: var(--accent);
+    display: block;
+    margin-bottom: 8px;
+  }
+  h3 {
+    font-family: var(--sans);
+    font-size: 16px;
+    font-weight: 650;
+    letter-spacing: -0.008em;
+    margin: 30px 0 8px;
+    text-wrap: balance;
+  }
+  h4 {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: var(--muted);
+    font-weight: 600;
+    margin: 22px 0 8px;
+  }
+
+  p { margin: 0 0 13px; max-width: 68ch; }
+  .lede { color: var(--ink-2); max-width: 68ch; }
+  ul, ol { margin: 0 0 14px; padding-left: 22px; max-width: 68ch; }
+  li { margin-bottom: 6px; }
+  strong { font-weight: 700; color: var(--ink); }
+  em { font-style: italic; }
+  a { color: var(--accent); text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 2px; }
+
+  code, .m {
+    font-family: var(--mono);
+    font-size: 0.855em;
+    background: var(--code-bg);
+    padding: 1px 4px;
+    border-radius: 2px;
+    color: var(--ink);
+  }
+
+  /* ---------- tables ---------- */
+  .tw { overflow-x: auto; margin: 14px 0 20px; border: 1px solid var(--rule); background: var(--surface); }
+  table { border-collapse: collapse; width: 100%; font-family: var(--sans); font-size: 13px; }
+  th, td { text-align: left; padding: 8px 12px; border-bottom: 1px solid var(--rule); vertical-align: top; }
+  th {
+    font-family: var(--mono);
+    font-size: 10px;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: var(--muted);
+    font-weight: 600;
+    background: var(--surface-2);
+    white-space: nowrap;
+    position: sticky;
+    top: 0;
+  }
+  tbody tr:last-child td { border-bottom: none; }
+  td.mono, td .mono { font-family: var(--mono); font-size: 11.8px; }
+  .num { font-variant-numeric: tabular-nums; text-align: right; }
+
+  /* ---------- pills ---------- */
+  .pill {
+    display: inline-block;
+    font-family: var(--mono);
+    font-size: 9.5px;
+    letter-spacing: 0.09em;
+    text-transform: uppercase;
+    padding: 2px 6px;
+    border-radius: 2px;
+    white-space: nowrap;
+    font-weight: 600;
+  }
+  .p-ok { background: var(--ok-soft); color: var(--ok); }
+  .p-warn { background: var(--warn-soft); color: var(--warn); }
+  .p-crit { background: var(--crit-soft); color: var(--crit); }
+  .p-calc { background: var(--accent-soft); color: var(--accent); }
+
+  /* ---------- callouts ---------- */
+  .callout {
+    border-left: 3px solid var(--rule-strong);
+    background: var(--surface);
+    padding: 14px 18px;
+    margin: 18px 0;
+    max-width: 74ch;
+  }
+  .callout.crit { border-left-color: var(--crit); }
+  .callout.warn { border-left-color: var(--warn); }
+  .callout.info { border-left-color: var(--accent); }
+  .callout h5 {
+    font-family: var(--sans);
+    font-size: 14px;
+    font-weight: 660;
+    margin: 0 0 6px;
+  }
+  .callout p:last-child { margin-bottom: 0; }
+  .callout p { font-size: 15px; }
+
+  /* ---------- finding cards ---------- */
+  .findings { display: flex; flex-direction: column; gap: 0; border: 1px solid var(--rule); background: var(--surface); }
+  .finding { display: grid; grid-template-columns: 30px 1fr; gap: 14px; padding: 16px 18px; border-bottom: 1px solid var(--rule); }
+  .finding:last-child { border-bottom: none; }
+  .finding .fnum {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--accent);
+    padding-top: 3px;
+    font-weight: 600;
+  }
+  .finding h4 { margin: 0 0 5px; font-family: var(--sans); font-size: 14.5px; font-weight: 660; text-transform: none; letter-spacing: -0.005em; color: var(--ink); }
+  .finding p { font-size: 14.5px; margin: 0 0 6px; max-width: 72ch; }
+  .finding p:last-child { margin-bottom: 0; }
+  .conseq { color: var(--muted); font-size: 13.5px !important; }
+  .conseq b { color: var(--ink-2); }
+
+  /* ---------- layer diagram ---------- */
+  .stack { border: 1px solid var(--rule); background: var(--surface); margin: 18px 0 8px; }
+  .layer { display: grid; grid-template-columns: 130px 1fr; border-bottom: 1px solid var(--rule); }
+  .layer:last-child { border-bottom: none; }
+  .layer-label {
+    font-family: var(--mono);
+    font-size: 10px;
+    letter-spacing: 0.09em;
+    text-transform: uppercase;
+    color: var(--muted);
+    padding: 12px;
+    border-right: 1px solid var(--rule);
+    background: var(--surface-2);
+  }
+  .mods { display: flex; flex-wrap: wrap; gap: 6px; padding: 11px 12px; }
+  .mod {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    padding: 3px 8px;
+    border: 1px solid var(--rule-strong);
+    border-radius: 2px;
+    color: var(--ink-2);
+    background: var(--ground);
+  }
+  .mod.core { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); font-weight: 600; }
+
+  /* ---------- nav tree ---------- */
+  pre.tree, pre.code {
+    font-family: var(--mono);
+    font-size: 12px;
+    line-height: 1.62;
+    background: var(--surface);
+    border: 1px solid var(--rule);
+    padding: 14px 16px;
+    overflow-x: auto;
+    margin: 14px 0 20px;
+    color: var(--ink-2);
+  }
+  pre.tree b, pre.code b { color: var(--accent); font-weight: 600; }
+  pre.tree i { color: var(--muted); font-style: normal; }
+
+  .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; margin: 16px 0 20px; }
+  .card { border: 1px solid var(--rule); background: var(--surface); padding: 14px 16px; }
+  .card h4 { margin-top: 0; }
+  .card p { font-size: 14px; margin-bottom: 8px; }
+  .card ul { font-size: 14px; padding-left: 18px; }
+
+  /* ---------- phases ---------- */
+  .phase { border: 1px solid var(--rule); background: var(--surface); margin-bottom: 10px; }
+  .phase-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 10px; padding: 11px 16px; border-bottom: 1px solid var(--rule); background: var(--surface-2); }
+  .phase-id { font-family: var(--mono); font-size: 11px; color: var(--accent); font-weight: 600; letter-spacing: 0.06em; }
+  .phase-name { font-family: var(--sans); font-size: 14.5px; font-weight: 660; }
+  .phase-ships { font-family: var(--mono); font-size: 10.5px; color: var(--muted); margin-left: auto; }
+  .phase-body { padding: 12px 16px; }
+  .phase-body ul { margin-bottom: 0; font-size: 14px; }
+  .exit { font-family: var(--mono); font-size: 11.5px; color: var(--muted); border-top: 1px dashed var(--rule); padding-top: 8px; margin-top: 10px; }
+  .exit b { color: var(--accent); font-weight: 600; }
+
+  hr.soft { border: none; border-top: 1px solid var(--rule); margin: 26px 0; }
+
+  @media (max-width: 880px) {
+    .shell { grid-template-columns: 1fr; }
+    .rail { position: static; max-height: none; border-right: none; border-bottom: 1px solid var(--rule); }
+    .rail nav { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); }
+    main { padding: 28px 20px 80px; }
+    h1 { font-size: 30px; }
+    .layer { grid-template-columns: 1fr; }
+    .layer-label { border-right: none; border-bottom: 1px solid var(--rule); }
+  }
+</style>
+
+<div class="shell">
+  <aside class="rail">
+    <div class="rail-mark">Ramos</div>
+    <div class="rail-title">Portfolio Construction &amp; Risk Analytics Platform</div>
+    <nav>
+      <a href="#f"><span class="n">01</span><span>Data reality</span></a>
+      <a href="#gap"><span class="n">02</span><span>What's missing</span></a>
+      <a href="#sys"><span class="n">03</span><span>System decomposition</span></a>
+      <a href="#nav"><span class="n">04</span><span>Pages &amp; navigation</span></a>
+      <a href="#model"><span class="n">05</span><span>Data model</span></a>
+      <a href="#analytics"><span class="n">06</span><span>Analytics catalog</span></a>
+      <a href="#compare"><span class="n">07</span><span>Comparison engine</span></a>
+      <a href="#risk"><span class="n">08</span><span>Risk &amp; scenarios</span></a>
+      <a href="#map"><span class="n">09</span><span>Data source map</span></a>
+      <a href="#tech"><span class="n">10</span><span>Technical architecture</span></a>
+      <a href="#road"><span class="n">11</span><span>Roadmap</span></a>
+      <a href="#dec"><span class="n">12</span><span>Open decisions</span></a>
+    </nav>
+  </aside>
+
+  <main>
+    <div class="eyebrow">Architecture proposal · for review</div>
+    <h1>Portfolio Construction &amp; Risk Analytics Platform</h1>
+    <p class="standfirst">A build plan for a Nitrogen-class portfolio builder, analytics engine and
+    comparison tool on Unusual Whales market data — grounded in what the API demonstrably provides,
+    not what we'd like it to.</p>
+    <div class="meta">
+      <span>Date · 2026-08-17</span>
+      <span>Status · Phase 0 complete · building Phases 1–3</span>
+      <span>API research · <a href="uw-api-findings.md">docs/uw-api-findings.md</a></span>
+    </div>
+
+    <p class="lede">I probed the live Unusual Whales API before designing anything, because several
+    answers materially change the architecture. The verdict: <strong>the data foundation is strong enough
+    to build a serious platform</strong> — ~19.6 years of split-adjusted daily history, ETF constituent
+    look-through, a real risk-free rate, and an options-implied volatility surface that Nitrogen itself
+    doesn't have. But there are four data defects that would silently corrupt every risk number if we
+    built naively, and one structural gap in the brief that I think matters more than anything else in it.</p>
+
+    <!-- ================= 1 ================= -->
+    <section id="f">
+      <span class="sec-num">SECTION 01</span>
+      <h2>Data reality: findings that change the design</h2>
+      <p class="lede">All verified against the live API on 2026-08-17. Full evidence and reproduction
+      in <a href="uw-api-findings.md">uw-api-findings.md</a>.</p>
+
+      <div class="findings">
+        <div class="finding">
+          <div class="fnum">01</div>
+          <div>
+            <h4>Daily bars return three rows per date, not one <span class="pill p-crit">silent corruption</span></h4>
+            <p><code>/api/stock/{t}/ohlc/1d</code> returns up to three rows per calendar date, keyed by
+            <code>market_time</code>: <code>pr</code> (pre-market), <code>r</code> (regular),
+            <code>po</code> (post-market). SPY over 20Y returns 7,145 rows but only <strong>4,910 regular
+            sessions</strong>.</p>
+            <p class="conseq"><b>Consequence:</b> every daily series must filter <code>market_time == "r"</code>
+            in exactly one enforced place. Consuming <code>data[]</code> naively yields ~3 bars per day in
+            mixed order — returns, volatility, beta and drawdown all come out wrong, and nothing errors.</p>
+          </div>
+        </div>
+
+        <div class="finding">
+          <div class="fnum">02</div>
+          <div>
+            <h4>Adjustment basis is not uniform across tickers <span class="pill p-crit">open question</span></h4>
+            <p>Splits are correctly adjusted (NVDA's 10:1 divides by exactly 10; the splice-day return is
+            clean). But dividend treatment differs per security. AAPL and MSFT match their actual unadjusted
+            closes exactly at 2024-01-02, yet AAPL's pre-2020 segment carries an extra non-split factor that
+            decays smoothly to 1.0 (<span class="mono">0.8917</span> in 2015 → <span class="mono">0.9773</span>
+            in 2020 → <span class="mono">1.0000</span> in 2024) — the signature of dividend adjustment —
+            while SPY, KO, JNJ and MSFT show no such factor.</p>
+            <p class="conseq"><b>Consequence:</b> returns <em>within</em> a series still compute correctly
+            (a smooth factor cancels in ratios), so this is not broken returns — it's a <b>non-uniform return
+            basis</b>. Cross-ticker and portfolio-vs-benchmark comparisons risk mixing price-return and
+            total-return bases, and adding dividends back would double-count for some names.</p>
+            <p class="conseq"><b>Resolved in Phase 0 — and without any external data source.</b> Two
+            independent detectors classify each security from UW data alone: an <b>ex-date test</b>
+            (a price-only series drops ~D/P on ex-dates; a total-return series doesn't) and a
+            <b>precision test</b> (raw closes are quoted to ≤4 decimals, so <code>close × split_factor</code>
+            must recover a clean price — if it doesn't, a non-integer factor was applied). Agreement gives
+            high confidence; disagreement forces quarantine, and requesting a total-return series for an
+            unclassified security raises rather than degrading silently. AAPL is why two detectors are
+            needed: its 0.34% yield is too small for the statistical test (1.12σ) but its precision
+            fingerprint is unambiguous at <b>76.3% dirty bars</b>.</p>
+          </div>
+        </div>
+
+        <div class="finding">
+          <div class="fnum">03</div>
+          <div>
+            <h4>History floor is 2006-12-29 <span class="pill p-warn">hard limit</span></h4>
+            <p><code>timeframe=20Y</code> and <code>30Y</code> return identical windows — roughly
+            <strong>19.6 years</strong>.</p>
+            <p class="conseq"><b>Consequence:</b> the 2008 financial crisis is fully in range, which is the
+            single most valuable stress period we could ask for. Dot-com (2000–02), LTCM and 1987 are
+            <b>out of reach</b> and cannot be offered as historical scenarios. The scenario library must be
+            built from what exists, and the UI must state each scenario's data provenance.</p>
+          </div>
+        </div>
+
+        <div class="finding">
+          <div class="fnum">04</div>
+          <div>
+            <h4>ETF holdings are truncated at 250 constituents <span class="pill p-warn">disclose residual</span></h4>
+            <p><code>/api/etfs/SPY/info</code> reports <code>holdings_count: 503</code>; the holdings endpoint
+            returns <strong>250 rows</strong>, and the OpenAPI spec exposes no pagination parameter.</p>
+            <p class="conseq"><b>Consequence:</b> look-through weights will not sum to 1.0. A visible
+            <b>residual bucket</b> is mandatory — a look-through chart that quietly sums to 84% is worse than
+            no chart. This matters because look-through itself is essential: your example portfolio holds
+            <code>AAPL 20%</code> <em>and</em> <code>SPY 20%</code>, so true AAPL exposure is ~21.4% and the
+            real top-5 concentration is materially understated.</p>
+          </div>
+        </div>
+
+        <div class="finding">
+          <div class="fnum">05</div>
+          <div>
+            <h4>Three incompatible sector taxonomies, and two disagreeing betas <span class="pill p-warn">normalize at ingest</span></h4>
+            <p>AAPL's sector is <code>Technology</code> from <code>/stock/{t}/info</code>,
+            <code>TECHNOLOGY</code> + industry <code>CONSUMER ELECTRONICS</code> from
+            <code>/companies/{t}/profile</code>, and SPY's weights use a FactSet-style scheme entirely
+            (<code>Health Technology</code>, <code>Process Industries</code>). Beta is
+            <code>0.7224</code> from one endpoint and <code>1.086</code> from another, neither documenting
+            window or benchmark.</p>
+            <p class="conseq"><b>Consequence:</b> a canonical taxonomy plus explicit mapping is required at
+            ingest, or portfolio sector exposure and ETF look-through sector exposure will disagree and
+            neither will reconcile to a benchmark. <b>All risk statistics are computed in-house</b> with
+            displayed parameters; vendor betas are cross-checks only.</p>
+          </div>
+        </div>
+
+        <div class="finding">
+          <div class="fnum">06</div>
+          <div>
+            <h4>The history contains provably bad bars <span class="pill p-crit">found in Phase 0</span></h4>
+            <p>Not predicted from the docs — surfaced by running the pipeline. NVDA's series carries
+            <code>2006-12-29 close=6.1683</code> where the split-adjusted price was ~0.60, and a
+            <code>+892%</code> spike on 2014-09-01 immediately undone by <code>−90%</code> the next day.
+            Splits are <em>not</em> the problem; all three NVDA splits adjust correctly.</p>
+            <p class="conseq"><b>Consequence:</b> the bogus leading bar multiplied cumulative return by
+            ~0.097 — reporting a <b>20.66% CAGR where the truth is 35.88%</b>. The spike pair nearly cancels
+            in return but would dominate volatility, VaR and drawdown. Repair is restricted to patterns that
+            are <em>impossible</em> as prices (a large move immediately reversed; a first bar contradicting
+            the level after it). Genuine large moves are preserved — silently smoothing a real crash is the
+            worse failure. Bad bars are dropped, not interpolated: an invented price never traded and would
+            understate volatility.</p>
+          </div>
+        </div>
+
+        <div class="finding">
+          <div class="fnum">07</div>
+          <div>
+            <h4>Three things that turned out better than expected <span class="pill p-ok">verified working</span></h4>
+            <p><b>Risk-free rate exists.</b> Advanced+ tier is active, so
+            <code>/api/economy/treasury-yield?maturity=3month</code> and <code>fed-funds</code> both return
+            real series — Sharpe and Sortino get a proper rate rather than a hardcoded guess. Caveat: monthly
+            granularity, so the daily convention must be documented.</p>
+            <p><b>Bulk enrichment in one call.</b> <code>/api/screener/stocks?ticker=A,B,C</code> accepts a
+            comma-separated list and returns ~70 fields per ticker — sector, marketcap, realized vol, IV,
+            IV rank, implied move, next earnings date. One request enriches an entire portfolio.</p>
+            <p><b>An options-implied risk surface.</b> Per-position IV vs realized vol, variance risk premium,
+            IV rank, term structure and risk-reversal skew. This is a genuine edge: Nitrogen's risk number is
+            backward-looking, and we can show a <em>market-implied forward</em> range beside it.</p>
+            <p class="conseq"><b>Also worth knowing:</b> rate limits are effectively unconstrained
+            (<code>x-uw-req-per-minute-remaining: 1000000</code>), index symbols like <code>VIX</code> and
+            <code>SPX</code> are <b>not available</b> so benchmarks must be ETF proxies, and
+            <code>/api/market/correlations</code> returns <code>null</code> over a one-day window — we compute
+            the correlation matrix ourselves, which we need anyway for risk decomposition.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= 2 ================= -->
+    <section id="gap">
+      <span class="sec-num">SECTION 02</span>
+      <h2>What's missing from the brief</h2>
+      <p class="lede">You asked me to flag this above everything else, so it comes before the structural
+      sections. Your brief describes a very good <em>portfolio analytics</em> product. Nitrogen is not
+      primarily an analytics product — it is a <strong>decision and alignment</strong> product, and the
+      analytics exist to serve a loop your brief doesn't close.</p>
+
+      <h3>The loop your brief is missing</h3>
+      <p>Nitrogen's actual workflow is: a client answers a risk questionnaire producing a
+      <strong>Risk Number for the person</strong>; their current portfolio gets a
+      <strong>Risk Number for the portfolio</strong>; the platform surfaces the <strong>gap between
+      them</strong>; the advisor builds a proposed portfolio that closes the gap; and the output is a
+      <strong>client-ready proposal document</strong>. Everything else — the analytics, the comparison,
+      the stress tests — is evidence inside that argument.</p>
+      <p>Your brief specifies the portfolio side and the comparison side beautifully. It never captures
+      <em>who the portfolio is for</em> or <em>what risk they can tolerate</em>. Without that, the app can
+      say "Portfolio A has 18% volatility and Portfolio B has 12%" but can never say
+      <strong>"B fits this investor and A does not"</strong> — which is the sentence that makes the product
+      valuable rather than interesting.</p>
+
+      <div class="callout info">
+        <h5>The single highest-value addition</h5>
+        <p>A <strong>risk tolerance profile</strong> entity (questionnaire → normalized score) plus a
+        <strong>portfolio risk score</strong> on the same scale, and an <strong>alignment</strong> view
+        between them. This is a modest amount of code that changes the product's category. I've included
+        it as a first-class module in §3 and §5, and Phase 5 in the roadmap.</p>
+      </div>
+
+      <h3>Methodology gaps that affect correctness</h3>
+      <p>These are not features — they're decisions that silently change every number if left implicit.</p>
+
+      <div class="tw">
+        <table>
+          <thead>
+            <tr><th>Gap</th><th>Why it matters</th><th>Resolution</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Rebalancing policy</strong></td>
+              <td>A model portfolio defined as "AAPL 20%, SPY 20%…" has <em>no return series</em> until you
+              say whether weights are held constant (periodic rebalance) or allowed to drift (buy &amp; hold).
+              Over 10 years the two differ by many percentage points. This is the most common silent error in
+              portfolio backtests.</td>
+              <td>Explicit <code>rebalance_policy</code> on every portfolio (<code>none</code>,
+              <code>monthly</code>, <code>quarterly</code>, <code>annual</code>, <code>threshold</code>),
+              shown in the UI and stamped on every stored result.</td>
+            </tr>
+            <tr>
+              <td><strong>Common history window</strong></td>
+              <td>A portfolio containing a 2021 IPO cannot be analyzed over 10 years. The window is the
+              <em>intersection</em> of constituent histories, and comparing A (2007-present) with B
+              (2021-present) over "max" silently compares different eras.</td>
+              <td>Derive the floor from <code>ipo_date</code>; force comparisons onto a shared window;
+              display the effective window and which holding constrains it.</td>
+            </tr>
+            <tr>
+              <td><strong>TWR vs money-weighted return</strong></td>
+              <td>For portfolios with real contributions and withdrawals, time-weighted and money-weighted
+              returns answer different questions and differ substantially.</td>
+              <td>Compute both where a transaction history exists; label which is shown.</td>
+            </tr>
+            <tr>
+              <td><strong>Hypothetical performance labelling</strong></td>
+              <td>A model portfolio's backtest is a simulation, not a track record. If this is ever
+              client-facing, presenting it unlabelled is a compliance problem, not just a hygiene one.</td>
+              <td>Structural: results carry a <code>basis</code> flag (<code>simulated</code> /
+              <code>actual</code>) that the UI cannot omit.</td>
+            </tr>
+            <tr>
+              <td><strong>Point-in-time classification</strong></td>
+              <td>Applying today's sector labels and today's ETF constituents to 2008 data is look-ahead
+              bias. UW provides current classifications only.</td>
+              <td>Accept for v1, disclose in the methodology panel, isolate behind an interface so a
+              point-in-time source can replace it later.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>Functionality worth adding</h3>
+      <div class="tw">
+        <table>
+          <thead><tr><th>Capability</th><th>Why</th><th>Feasible now?</th></tr></thead>
+          <tbody>
+            <tr><td><strong>ETF look-through</strong></td><td>Your own example portfolio double-counts megacap tech via SPY. Without decomposition, concentration and overlap numbers are wrong, not just incomplete.</td><td><span class="pill p-ok">Yes</span> <code>/etfs/{t}/holdings</code>, top 250</td></tr>
+            <tr><td><strong>Overlap analysis (A ∩ B)</strong></td><td>The most immediately useful comparison output: how much of these two portfolios is literally the same thing.</td><td><span class="pill p-ok">Yes</span></td></tr>
+            <tr><td><strong>Brinson attribution</strong></td><td>This is the rigorous answer to "<em>why</em> do these behave differently" — it splits the difference into allocation vs selection effects instead of just showing two lines.</td><td><span class="pill p-ok">Yes</span></td></tr>
+            <tr><td><strong>Marginal risk / live what-if</strong></td><td>"How would changing an allocation affect risk" needs an incremental engine, not a full recompute — a slider that updates risk in real time.</td><td><span class="pill p-ok">Yes</span></td></tr>
+            <tr><td><strong>Weighted expense ratio &amp; yield</strong></td><td>Cost and income are portfolio characteristics users expect; fee drag compounds in projections.</td><td><span class="pill p-ok">Yes</span> <code>etfs/{t}/info</code>, dividends</td></tr>
+            <tr><td><strong>Tax-transition cost (A→B)</strong></td><td>"What am I sacrificing by choosing A over B" has a tax answer as well as a risk answer. Realized-gain cost is often the deciding factor.</td><td><span class="pill p-warn">Needs cost basis</span> user-entered</td></tr>
+            <tr><td><strong>Trade blotter / rebalance orders</strong></td><td>Comparison is analysis; the blotter makes it actionable — the concrete trades to move from current to proposed.</td><td><span class="pill p-ok">Yes</span></td></tr>
+            <tr><td><strong>Liquidity risk</strong></td><td>Position size ÷ <code>avg30_volume</code> = days-to-liquidate. Cheap to compute, rarely offered, genuinely useful for concentrated books.</td><td><span class="pill p-ok">Yes</span></td></tr>
+            <tr><td><strong>Earnings-event risk</strong></td><td>Weight-at-risk into the next earnings window, from <code>next_earnings_date</code> + implied move per position.</td><td><span class="pill p-ok">Yes</span></td></tr>
+            <tr><td><strong>Conditional correlation</strong></td><td>Average correlation is misleading; correlation <em>in the worst decile of market days</em> is the number that matters. Directly answers "what happens in drawdowns".</td><td><span class="pill p-ok">Yes</span></td></tr>
+            <tr><td><strong>Options positions</strong></td><td>UW is an options-first data provider. Supporting option legs with Greeks is a natural edge no Nitrogen competitor has.</td><td><span class="pill p-ok">Yes</span> defer to later phase</td></tr>
+            <tr><td><strong>Proposal / report export</strong></td><td>Nitrogen's actual deliverable is a document. A comparison that can't leave the screen is half a product.</td><td><span class="pill p-ok">Yes</span></td></tr>
+            <tr><td><strong>Drift monitoring &amp; alerts</strong></td><td>Turns a one-off analysis tool into something with a reason to return.</td><td><span class="pill p-ok">Yes</span></td></tr>
+            <tr><td><strong>Goal projection (Monte Carlo)</strong></td><td>Nitrogen's Retirement Maps. Converts risk into the language clients actually think in.</td><td><span class="pill p-ok">Yes</span> later phase</td></tr>
+            <tr><td><strong>Households / multi-account</strong></td><td>If this is advisor-facing, portfolios belong to <em>clients</em> who have multiple accounts that aggregate. This changes the data model, so it's cheap now and expensive later.</td><td><span class="pill p-calc">Design decision</span> see §12</td></tr>
+            <tr><td><strong>Portfolio optimizer</strong></td><td>"Test alternatives" naturally extends to max-Sharpe / min-variance / risk-parity suggestions rather than only manual edits.</td><td><span class="pill p-ok">Yes</span> later phase</td></tr>
+            <tr><td><strong>Factor exposures</strong></td><td>Size/value/momentum/quality tilts — the professional vocabulary for "why is this different".</td><td><span class="pill p-warn">Partial</span> style box from P/B + P/E + mktcap; true factors need external data</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- ================= 3 ================= -->
+    <section id="sys">
+      <span class="sec-num">SECTION 03</span>
+      <h2>System decomposition</h2>
+      <p class="lede">Nine modules with hard boundaries. The rule you asked for — no financial math in UI
+      components — is enforced structurally: the analytics core is a separate deployable with no knowledge
+      of HTTP, the database, or the vendor.</p>
+
+      <div class="stack">
+        <div class="layer">
+          <div class="layer-label">Presentation</div>
+          <div class="mods">
+            <span class="mod">web app · Next.js</span>
+            <span class="mod">chart primitives</span>
+            <span class="mod">portfolio editor</span>
+            <span class="mod">comparison views</span>
+            <span class="mod">report renderer</span>
+          </div>
+        </div>
+        <div class="layer">
+          <div class="layer-label">API / BFF</div>
+          <div class="mods">
+            <span class="mod">REST + typed contracts</span>
+            <span class="mod">view composition</span>
+            <span class="mod">auth boundary <i>(stub)</i></span>
+            <span class="mod">result cache</span>
+          </div>
+        </div>
+        <div class="layer">
+          <div class="layer-label">Domain services</div>
+          <div class="mods">
+            <span class="mod">portfolio management</span>
+            <span class="mod">benchmark registry</span>
+            <span class="mod">risk profiling</span>
+            <span class="mod">scenario registry</span>
+            <span class="mod">reporting</span>
+            <span class="mod">monitoring / alerts</span>
+          </div>
+        </div>
+        <div class="layer">
+          <div class="layer-label">Analytics core</div>
+          <div class="mods">
+            <span class="mod core">return engine</span>
+            <span class="mod core">risk engine</span>
+            <span class="mod core">exposure engine</span>
+            <span class="mod core">attribution engine</span>
+            <span class="mod core">comparison engine</span>
+            <span class="mod core">scenario engine</span>
+            <span class="mod core">look-through</span>
+          </div>
+        </div>
+        <div class="layer">
+          <div class="layer-label">Market data</div>
+          <div class="mods">
+            <span class="mod">UW client <i>(sole vendor boundary)</i></span>
+            <span class="mod core">normalization</span>
+            <span class="mod core">corporate-action reconciliation</span>
+            <span class="mod">security master</span>
+            <span class="mod">calendar / alignment</span>
+          </div>
+        </div>
+        <div class="layer">
+          <div class="layer-label">Persistence</div>
+          <div class="mods">
+            <span class="mod">Postgres</span>
+            <span class="mod">price bar store</span>
+            <span class="mod">result cache · Redis</span>
+            <span class="mod">object storage · reports</span>
+          </div>
+        </div>
+      </div>
+      <p style="font-family:var(--mono);font-size:11px;color:var(--muted);margin-top:-2px;">
+        Teal = pure, deterministic, unit-testable in isolation. No I/O.
+      </p>
+
+      <h3>Module contracts</h3>
+      <div class="tw">
+        <table>
+          <thead><tr><th>Module</th><th>Owns</th><th>Must never</th></tr></thead>
+          <tbody>
+            <tr><td class="mono">market-data</td><td>All vendor contact. Fetch, normalize, reconcile, cache, classify. Emits clean aligned series.</td><td>Know what a portfolio is.</td></tr>
+            <tr><td class="mono">analytics-core</td><td>Pure functions: series + weights + config → metrics. Deterministic and versioned.</td><td>Perform I/O, read a database, call a vendor, or format for display.</td></tr>
+            <tr><td class="mono">portfolio-mgmt</td><td>Portfolios, versions, positions, validation, rebalance policy, duplication.</td><td>Compute a risk metric.</td></tr>
+            <tr><td class="mono">comparison</td><td>Aligning N subjects onto one window and basis; difference decomposition.</td><td>Fetch data directly.</td></tr>
+            <tr><td class="mono">benchmarks</td><td>Benchmark definitions incl. blends; proxy metadata and tracking-error disclosure.</td><td>Hardcode SPY anywhere else in the system.</td></tr>
+            <tr><td class="mono">scenarios</td><td>Scenario definitions, shock propagation, historical replay windows.</td><td>Own the math (delegates to analytics-core).</td></tr>
+            <tr><td class="mono">risk-profiling</td><td>Questionnaire, tolerance scoring, portfolio↔investor alignment.</td><td>—</td></tr>
+            <tr><td class="mono">reporting</td><td>Proposal composition, export, snapshot immutability.</td><td>Recompute analytics; it consumes stored runs.</td></tr>
+            <tr><td class="mono">api</td><td>Transport, composition, caching, authorization boundary.</td><td>Contain a single financial formula.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="callout info">
+        <h5>On reusability by other apps and AI agents</h5>
+        <p>Because <code>analytics-core</code> is pure and I/O-free, it can be exposed three ways from one
+        implementation: an in-process library, a versioned HTTP service with an OpenAPI schema, and an
+        <strong>MCP server</strong> so an agent can call <code>analyze_portfolio</code> or
+        <code>compare_portfolios</code> directly. That's a thin adapter per surface, not three
+        implementations — which is what makes the "reusable engine" requirement real rather than aspirational.</p>
+      </div>
+    </section>
+
+    <!-- ================= 4 ================= -->
+    <section id="nav">
+      <span class="sec-num">SECTION 04</span>
+      <h2>Pages &amp; navigation</h2>
+      <p class="lede">Density without overwhelm comes from consistent altitude per screen: each page answers
+      one question completely, and drilling down never repeats what the parent already said.</p>
+
+<pre class="tree"><b>Dashboard</b>                     <i>all portfolios · risk scores · drift flags · watchlist</i>
+│
+├─ <b>Portfolios</b>                  <i>index: sortable table, tags, archive, duplicate</i>
+│  └─ <b>Portfolio</b> ▸
+│     ├─ <b>Overview</b>              <i>value, allocation, risk score, top movers, alignment</i>
+│     ├─ <b>Builder</b>               <i>edit positions, weights, rebalance policy, validation</i>
+│     │    └─ <i>live what-if panel: marginal risk as you type</i>
+│     ├─ <b>Holdings</b>              <i>position table · weight, P&amp;L, risk contribution, liquidity</i>
+│     │    └─ <b>Look-through</b>     <i>ETF decomposition, effective exposure, residual bucket</i>
+│     ├─ <b>Performance</b>           <i>cumulative, calendar returns, rolling, up/down capture</i>
+│     ├─ <b>Risk</b>                  <i>vol, drawdown, VaR/CVaR, contribution, correlation</i>
+│     │    ├─ <b>Decomposition</b>    <i>MCTR by position / sector / factor vs idiosyncratic</i>
+│     │    └─ <b>Forward risk</b>     <i>IV vs realized, implied range, event risk</i>
+│     ├─ <b>Exposure</b>              <i>sector, industry, asset class, geography, style box</i>
+│     ├─ <b>Scenarios</b>             <i>historical replay + custom shocks</i>
+│     ├─ <b>Income &amp; cost</b>        <i>yield, projected dividends, weighted expense ratio</i>
+│     └─ <b>Activity</b>              <i>version history, transactions, audit trail</i>
+│
+├─ <b>Compare</b>                     <i>subject picker: N portfolios + benchmarks + 13F imports</i>
+│  ├─ <b>Summary</b>                  <i>metric matrix with deltas · the gain/sacrifice verdict</i>
+│  ├─ <b>Performance</b>              <i>overlaid cumulative, relative strength, calendar deltas</i>
+│  ├─ <b>Risk</b>                     <i>side-by-side risk, drawdown overlay, downside behavior</i>
+│  ├─ <b>Attribution</b>              <i>why they differ: allocation vs selection, contributors</i>
+│  ├─ <b>Overlap</b>                  <i>shared holdings, weight overlap %, effective distinctness</i>
+│  ├─ <b>Exposure diff</b>            <i>sector/asset/style deltas</i>
+│  └─ <b>Scenarios</b>                <i>same shock applied to all subjects</i>
+│
+├─ <b>Risk profile</b>                <i>questionnaire → tolerance score → portfolio alignment</i>
+├─ <b>Market</b>                      <i>benchmarks, sectors, vol regime, rates, calendar</i>
+├─ <b>Securities</b> ▸ <b>Security</b>      <i>lookup: profile, history, vol, ownership, seasonality</i>
+├─ <b>Scenario library</b>            <i>manage historical + custom scenario definitions</i>
+├─ <b>Reports</b>                     <i>generated proposals &amp; snapshots</i>
+└─ <b>Settings</b>                    <i>preferences, methodology defaults, data quality panel</i>
+</pre>
+
+      <h3>Cross-cutting UI decisions</h3>
+      <ul>
+        <li><strong>A persistent analysis context bar</strong> — window, return basis, rebalance policy,
+        risk-free source — visible on every analytical page. Every number on screen depends on these four
+        settings; hiding them is how users lose trust in a platform.</li>
+        <li><strong>A methodology drawer</strong> on each metric. Institutional credibility comes from
+        being able to answer "how did you calculate that" in one click, including the window and formula.</li>
+        <li><strong>A data-quality surface</strong> — coverage, effective window, constraining holding,
+        look-through residual, stale flags. Given finding 02, this is not optional polish.</li>
+        <li><strong>Keyboard-first density</strong> — command palette, type-to-add tickers, no modal-heavy
+        flows. Professional tools are operated, not browsed.</li>
+      </ul>
+    </section>
+
+    <!-- ================= 5 ================= -->
+    <section id="model">
+      <span class="sec-num">SECTION 05</span>
+      <h2>Portfolio data model</h2>
+      <p class="lede">Multi-user from the first migration, versioned from the first migration. Both are
+      cheap now and structurally expensive to retrofit.</p>
+
+      <h4>Identity &amp; ownership</h4>
+<pre class="code"><b>user</b>              id, email, name, created_at, preferences_id
+<b>user_preferences</b>  default_window, default_rebalance_policy, default_benchmark_id,
+                  return_basis, risk_free_source, currency, number_format
+<b>client</b>            id, user_id, name, notes            <i>← a label, NOT a login (§12)</i>
+<b>household</b>         id, user_id, name                    <i>← aggregates portfolios</i>
+                  <i>Clients never authenticate. They exist so an advisor can
+                     group portfolios and address a proposal. No auth rows,
+                     no client-facing surface, no invite flow.</i>
+<b>risk_profile</b>      id, subject_type(user|client), subject_id, questionnaire_version,
+                  responses_json, tolerance_score, computed_at</pre>
+
+      <h4>Securities</h4>
+<pre class="code"><b>security</b>          id, ticker, name, short_name,
+                  asset_type(equity|etf|fund|option|cash|crypto|other),
+                  issue_type, exchange, currency, country,
+                  <b>sector_canonical</b>, industry_canonical,
+                  <b>sector_raw</b>, sector_raw_source,        <i>← finding 05</i>
+                  cik, isin, cusip, market_cap, shares_outstanding,
+                  expense_ratio, holdings_count,             <i>← ETFs</i>
+                  <b>ipo_date</b>, delisting_date, is_active,     <i>← window floor</i>
+                  has_options, has_dividend, avg30_volume,
+                  logo_url, updated_at
+<b>sector_map</b>        raw_value, raw_source, canonical_sector, canonical_industry
+<b>security_fundamentals</b>  security_id, as_of, pe, forward_pe, price_to_book, peg,
+                  dividend_yield, profit_margin, roe, roa, ebitda, revenue_ttm
+                  <i>→ backs the style box &amp; quality tilts</i></pre>
+
+      <h4>Portfolios — versioned</h4>
+<pre class="code"><b>portfolio</b>         id, owner_ref(user|client|household), name, description,
+                  <b>construction_mode</b>(weight_model | position_actual),
+                  <b>rebalance_policy</b>(none|monthly|quarterly|annual|threshold),
+                  rebalance_threshold_bps, base_currency,
+                  <b>basis</b>(simulated|actual),                <i>← disclosure flag</i>
+                  benchmark_id, tags[], is_archived, created_at
+<b>portfolio_version</b> id, portfolio_id, version_no, label, note,
+                  created_at, created_by, is_current
+                  <i>→ every analysis pins a version: reproducible &amp; auditable</i>
+<b>position</b>          id, portfolio_version_id, security_id,
+                  <b>target_weight</b>,                          <i>← model mode</i>
+                  <b>quantity</b>, cost_basis_per_share, entry_date,  <i>← actual mode</i>
+                  side(long|short), asset_class_override, notes
+<b>cash_position</b>     portfolio_version_id, currency, amount, yield_assumption
+<b>transaction</b>       id, portfolio_id, security_id, trade_date, settle_date,
+                  type(buy|sell|dividend|split|fee|deposit|withdrawal),
+                  quantity, price, amount, fx_rate
+                  <i>→ enables TWR vs money-weighted return, and tax lots</i>
+<b>tax_lot</b>           id, position_id, open_date, quantity, cost_basis, is_long_term</pre>
+
+      <h4>Benchmarks &amp; comparison</h4>
+<pre class="code"><b>benchmark</b>         id, name, kind(single|blend|custom),
+                  <b>is_proxy</b>, proxy_note,                   <i>← ETF-proxy disclosure</i>
+                  rebalance_policy, is_system, owner_id
+<b>benchmark_component</b>  benchmark_id, security_id, weight
+                  <i>→ 60/40 and custom blends fall out for free</i>
+<b>comparison</b>        id, user_id, name, window_spec, return_basis,
+                  rebalance_override, created_at
+<b>comparison_subject</b>  comparison_id, ordinal,
+                  subject_type(portfolio_version | benchmark | institution_13f),
+                  subject_id</pre>
+
+      <h4>Market data</h4>
+<pre class="code"><b>price_bar</b>         security_id, date, open, high, low, close, volume,
+                  <b>session</b>('r'),                           <i>← finding 01, enforced</i>
+                  <b>adjustment_state</b>(raw|split_adj|total_return|unknown),
+                  source, fetched_at
+                  <i>PK (security_id, date, session) · partitioned by year</i>
+<b>corporate_action</b>  security_id, type(split|dividend), effective_date,
+                  split_factor, amount, amount_is_split_adjusted
+<b>etf_holding</b>       etf_security_id, as_of, constituent_security_id, ticker,
+                  weight, shares, sector_raw
+                  <i>+ residual_weight on the parent — finding 04</i>
+<b>risk_free_rate</b>    date, tenor, rate, source, interpolation_method
+<b>volatility_stat</b>   security_id, date, iv, realized_vol, iv_rank,
+                  implied_move, variance_risk_premium
+<b>data_quality_flag</b> security_id, date_from, date_to, issue, severity, detected_at
+                  <i>→ populated by the reconciliation job (finding 02)</i></pre>
+
+      <h4>Analytics results &amp; scenarios</h4>
+<pre class="code"><b>analysis_run</b>      id, subject_type, subject_id, as_of, window_spec,
+                  <b>config_hash</b>, <b>engine_version</b>, results_json,
+                  computed_at, compute_ms
+                  <i>→ cache key = subject + window + config + engine version.
+                     Also the reproducibility guarantee: a stored number can
+                     always be explained by the exact inputs that produced it.</i>
+<b>scenario</b>          id, name, kind(historical|factor_shock|custom_shock|vol_regime),
+                  definition_json, is_system, owner_id
+<b>scenario_run</b>      id, scenario_id, subject_ref, results_json, computed_at
+<b>alert_rule</b>        id, user_id, subject_ref, kind(drift|risk_threshold|
+                  concentration|drawdown), params_json, is_active
+<b>report</b>            id, user_id, kind(proposal|snapshot), subject_refs[],
+                  rendered_uri, immutable_payload_json, created_at</pre>
+
+      <div class="callout warn">
+        <h5>Two modelling decisions worth defending</h5>
+        <p><strong>Positions hang off a version, not the portfolio.</strong> Editing a portfolio creates a
+        new version rather than mutating rows. This gives you "compare my portfolio today vs. six months
+        ago" for free, makes every stored analysis reproducible, and means a generated proposal can never
+        silently change after it was sent.</p>
+        <p><strong>Both construction modes share one table.</strong> <code>target_weight</code> and
+        <code>quantity</code> coexist, with a check constraint per mode. Model portfolios and real
+        portfolios then flow through <em>identical</em> analytics — the engine only ever sees weights and a
+        return series, so there is no second code path to keep correct.</p>
+      </div>
+    </section>
+
+    <!-- ================= 6 ================= -->
+    <section id="analytics">
+      <span class="sec-num">SECTION 06</span>
+      <h2>Analytics catalog &amp; data requirements</h2>
+      <p class="lede">Everything the engine computes, what each metric needs, and whether the data exists.
+      <span class="pill p-ok">have</span> verified available ·
+      <span class="pill p-calc">derive</span> computed in-house from available inputs ·
+      <span class="pill p-warn">partial</span> possible with a documented caveat ·
+      <span class="pill p-crit">gap</span> needs another source.</p>
+
+      <h3>Foundation: how a portfolio becomes a return series</h3>
+      <p>Every metric below depends on this one step, so it's worth stating precisely. Given positions and a
+      rebalance policy, the engine produces a single daily return series:</p>
+<pre class="code">1. resolve constituents        (look-through optional)
+2. fetch daily bars            filter session == 'r'          <i>finding 01</i>
+3. align to common calendar    window floor = max(ipo_date)   <i>§2</i>
+4. compute asset returns       simple; log where compounding demands it
+5. apply weights over time     per rebalance_policy           <i>§2</i>
+6. → portfolio daily return series + weight history</pre>
+      <p>Steps 3 and 5 are where naive implementations go wrong, which is why both are explicit
+      parameters recorded on every result rather than implicit defaults.</p>
+
+      <h4>Return &amp; performance</h4>
+      <div class="tw">
+        <table>
+          <thead><tr><th>Metric</th><th>Method</th><th>Inputs</th><th>Status</th></tr></thead>
+          <tbody>
+            <tr><td>Cumulative return</td><td>∏(1+rₜ) − 1</td><td>daily series</td><td><span class="pill p-calc">derive</span></td></tr>
+            <tr><td>Annualized return (CAGR)</td><td>(1+R)<sup>252/n</sup> − 1</td><td>daily series</td><td><span class="pill p-calc">derive</span></td></tr>
+            <tr><td>Daily / monthly / annual returns</td><td>resample &amp; compound</td><td>daily series</td><td><span class="pill p-calc">derive</span></td></tr>
+            <tr><td>Calendar-year table</td><td>per-year compounding vs benchmark</td><td>daily series ×2</td><td><span class="pill p-calc">derive</span></td></tr>
+            <tr><td>Rolling returns (1/3/5y)</td><td>rolling windows</td><td>daily series</td><td><span class="pill p-calc">derive</span></td></tr>
+            <tr><td>Best / worst periods</td><td>ranked window scan</td><td>daily series</td><td><span class="pill p-calc">derive</span></td></tr>
+            <tr><td>Time-weighted return</td><td>sub-period chaining across flows</td><td>transactions</td><td><span class="pill p-warn">partial</span> needs history</td></tr>
+            <tr><td>Money-weighted return (IRR)</td><td>solve NPV = 0</td><td>transactions</td><td><span class="pill p-warn">partial</span></td></tr>
+            <tr><td>Up / down capture</td><td>mean portfolio return in up vs down benchmark days</td><td>series ×2</td><td><span class="pill p-calc">derive</span></td></tr>
+            <tr><td>Hit rate, win/loss streaks</td><td>sign counts</td><td>daily series</td><td><span class="pill p-calc">derive</span></td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h4>Risk &amp; distribution</h4>
+      <div class="tw">
+        <table>
+          <thead><tr><th>Metric</th><th>Method</th><th>Inputs</th><th>Status</th></tr></thead>
+          <tbody>
+            <tr><td>Volatility (annualized)</td><td>σ<sub>daily</sub> × √252</td><td>daily series</td><td><span class="pill p-calc">derive</span></td></tr>
+            <tr><td>Downside deviation</td><td>σ of returns below MAR</td><td>daily series</td><td><span class="pill p-calc">derive</span></td></tr>
+            <tr><td>VaR (95/99)</td><td>historical percentile + parametric + Cornish-Fisher</td><td>daily series</td><td><span class="pill p-calc">derive</span></td></tr>
+            <tr><td>CVaR / expected shortfall</td><td>mean of tail beyond VaR</td><td>daily series</td><td><span class="pill p-calc">derive</span></td></tr>
+            <tr><td>Skewness, kurtosis</td><td>3rd / 4th moments</td><td>daily series</td><td><span class="pill p-calc">derive</span></td></tr>
+            <tr><td>Max drawdown, duration, recovery</td><td>running peak / underwater curve</td><td>daily series</td><td><span class="pill p-calc">derive</span></td></tr>
+            <tr><td>Top-N drawdown table</td><td>peak-trough-recovery episode detection</td><td>daily series</td><td><span class="pill p-calc">derive</span></td></tr>
+            <tr><td>Ulcer &amp; pain index</td><td>RMS / mean of drawdown depth</td><td>daily series</td><td><span class="pill p-calc">derive</span></td></tr>
+            <tr><td>Beta, up/down beta</td><td>OLS vs benchmark, conditional splits</td><td>series ×2</td><td><span class="pill p-calc">derive</span> <em>not vendor beta</em></td></tr>
+            <tr><td>Alpha (Jensen), R², tracking error</td><td>regression residuals</td><td>series ×2 + rf</td><td><span class="pill p-calc">derive</span></td></tr>
+            <tr><td>Rolling beta / vol / correlation</td><td>rolling windows</td><td>series ×2</td><td><span class="pill p-calc">derive</span></td></tr>
+            <tr><td>Sharpe, Sortino, Treynor, Calmar, Omega, Info ratio</td><td>standard definitions</td><td>series + <b>rf</b></td><td><span class="pill p-ok">have</span> rf from <code>/economy</code></td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h4>Concentration, diversification &amp; risk decomposition</h4>
+      <div class="tw">
+        <table>
+          <thead><tr><th>Metric</th><th>Method</th><th>Inputs</th><th>Status</th></tr></thead>
+          <tbody>
+            <tr><td>Top-N weight, weight distribution</td><td>sorted weights</td><td>weights</td><td><span class="pill p-ok">have</span></td></tr>
+            <tr><td>HHI &amp; effective number of holdings</td><td>Σwᵢ² ; 1/HHI</td><td>weights</td><td><span class="pill p-calc">derive</span></td></tr>
+            <tr><td>Correlation / covariance matrix</td><td>pairwise on aligned returns</td><td>asset return matrix</td><td><span class="pill p-calc">derive</span> <em>vendor endpoint unusable</em></td></tr>
+            <tr><td>Average pairwise correlation</td><td>mean off-diagonal</td><td>matrix</td><td><span class="pill p-calc">derive</span></td></tr>
+            <tr><td><strong>Conditional correlation</strong></td><td>correlation within worst decile of benchmark days</td><td>matrix + benchmark</td><td><span class="pill p-calc">derive</span> <em>high value</em></td></tr>
+            <tr><td>Diversification ratio</td><td>(Σwᵢσᵢ) / σ<sub>portfolio</sub></td><td>matrix + weights</td><td><span class="pill p-calc">derive</span></td></tr>
+            <tr><td>Principal-component concentration</td><td>eigen-decomposition; % variance in PC1</td><td>covariance</td><td><span class="pill p-calc">derive</span></td></tr>
+            <tr><td><strong>Marginal contribution to risk</strong></td><td>MCTRᵢ = (Σw)ᵢ / σ<sub>p</sub></td><td>covariance + weights</td><td><span class="pill p-calc">derive</span></td></tr>
+            <tr><td><strong>% risk contribution vs % weight</strong></td><td>wᵢ·MCTRᵢ / σ<sub>p</sub></td><td>covariance + weights</td><td><span class="pill p-calc">derive</span> <em>the "where is risk coming from" chart</em></td></tr>
+            <tr><td>Risk contribution by sector / asset class</td><td>aggregate CTR by grouping</td><td>+ canonical sector</td><td><span class="pill p-ok">have</span></td></tr>
+            <tr><td>Systematic vs idiosyncratic split</td><td>β²σ²<sub>m</sub> vs residual variance</td><td>series ×2</td><td><span class="pill p-calc">derive</span></td></tr>
+            <tr><td>Liquidity: days-to-liquidate</td><td>position shares ÷ <code>avg30_volume</code></td><td>quantity + volume</td><td><span class="pill p-ok">have</span></td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h4>Exposure &amp; composition</h4>
+      <div class="tw">
+        <table>
+          <thead><tr><th>Metric</th><th>Source</th><th>Status</th></tr></thead>
+          <tbody>
+            <tr><td>Sector / industry exposure</td><td><code>/screener/stocks</code> (bulk), <code>/companies/{t}/profile</code> → canonical map</td><td><span class="pill p-ok">have</span></td></tr>
+            <tr><td>Asset-class exposure</td><td><code>issue_type</code> + <code>/companies/listings.asset_type</code></td><td><span class="pill p-ok">have</span></td></tr>
+            <tr><td>Geographic exposure</td><td><code>profile.country</code>; <code>/etfs/{t}/weights.country</code></td><td><span class="pill p-ok">have</span></td></tr>
+            <tr><td>Market-cap buckets</td><td><code>marketcap</code></td><td><span class="pill p-ok">have</span></td></tr>
+            <tr><td>Style box (value/growth × size)</td><td><code>price_to_book</code>, <code>pe_ratio</code>, <code>market_cap</code></td><td><span class="pill p-warn">partial</span> proxy, not a licensed style model</td></tr>
+            <tr><td><strong>ETF look-through exposure</strong></td><td><code>/etfs/{t}/holdings</code> recursive + residual bucket</td><td><span class="pill p-warn">partial</span> top 250 only</td></tr>
+            <tr><td>Effective single-name exposure</td><td>direct + look-through aggregation</td><td><span class="pill p-warn">partial</span></td></tr>
+            <tr><td>True factor exposures (size/value/mom/quality)</td><td>regression on factor return series</td><td><span class="pill p-crit">gap</span> needs Ken French or ETF proxies</td></tr>
+            <tr><td>Currency exposure</td><td><code>profile.currency</code>; <code>/api/forex/*</code></td><td><span class="pill p-warn">partial</span> USD-only v1</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h4>Forward-looking risk — the differentiator</h4>
+      <p>Nitrogen's risk number is computed from historical return distributions. Every metric here is
+      <em>market-priced expectation</em> instead, which is strictly more information and is available to us
+      because UW is an options-first provider.</p>
+      <div class="tw">
+        <table>
+          <thead><tr><th>Metric</th><th>Source</th><th>Status</th></tr></thead>
+          <tbody>
+            <tr><td>Weighted portfolio implied volatility</td><td><code>/screener/stocks.iv30d</code> (bulk) + weights</td><td><span class="pill p-ok">have</span></td></tr>
+            <tr><td>IV vs realized vol spread per position</td><td><code>/stock/{t}/volatility/realized</code> — 251-day dual series</td><td><span class="pill p-ok">have</span></td></tr>
+            <tr><td>Variance risk premium</td><td><code>/stock/{t}/volatility/variance-risk-premium</code></td><td><span class="pill p-ok">have</span></td></tr>
+            <tr><td>IV rank percentile</td><td><code>/stock/{t}/iv-rank</code></td><td><span class="pill p-ok">have</span></td></tr>
+            <tr><td><strong>Implied probable range</strong></td><td>weighted <code>implied_move</code> + correlation matrix</td><td><span class="pill p-calc">derive</span></td></tr>
+            <tr><td>Downside skew (crash pricing)</td><td><code>/stock/{t}/historical-risk-reversal-skew</code></td><td><span class="pill p-ok">have</span></td></tr>
+            <tr><td>Earnings-event weight-at-risk</td><td><code>next_earnings_date</code> + implied move + weight</td><td><span class="pill p-ok">have</span></td></tr>
+            <tr><td>Market vol regime</td><td><code>/volatility/vix-term-structure</code></td><td><span class="pill p-ok">have</span> <em>VIX series itself unavailable</em></td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h4>Income, cost &amp; context</h4>
+      <div class="tw">
+        <table>
+          <thead><tr><th>Metric</th><th>Source</th><th>Status</th></tr></thead>
+          <tbody>
+            <tr><td>Portfolio yield &amp; projected income</td><td><code>/companies/{t}/dividends</code> (split-adjust amounts first)</td><td><span class="pill p-ok">have</span></td></tr>
+            <tr><td>Weighted expense ratio</td><td><code>/etfs/{t}/info.expense_ratio</code></td><td><span class="pill p-ok">have</span></td></tr>
+            <tr><td>Dividend growth</td><td>dividend history</td><td><span class="pill p-ok">have</span></td></tr>
+            <tr><td>Seasonality</td><td><code>/seasonality/{t}/monthly</code> — 19y of per-month stats</td><td><span class="pill p-ok">have</span></td></tr>
+            <tr><td>Institutional context / 13F comparison</td><td><code>/institution/{name}/holdings</code></td><td><span class="pill p-ok">have</span></td></tr>
+            <tr><td>Unrealized gain / tax transition cost</td><td>user cost basis + tax lots</td><td><span class="pill p-warn">partial</span> user-entered</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- ================= 7 ================= -->
+    <section id="compare">
+      <span class="sec-num">SECTION 07</span>
+      <h2>The comparison engine</h2>
+      <p class="lede">You called this the most important part, and named the exact question it must answer:
+      <em>what am I gaining and what am I sacrificing?</em> A metric table side-by-side does not answer that
+      — it shows differences without explaining them. Three layers do.</p>
+
+      <div class="grid2">
+        <div class="card">
+          <h4>Layer 1 · Alignment</h4>
+          <p>Before any number, force all subjects onto one footing:</p>
+          <ul>
+            <li>shared window = intersection of histories</li>
+            <li>identical return basis and risk-free source</li>
+            <li>declared rebalance policy per subject</li>
+            <li>the constraining holding, named in the UI</li>
+          </ul>
+          <p style="color:var(--muted);font-size:13px;">Unaligned comparison is the most common way these
+          tools mislead. This layer is what makes the rest trustworthy.</p>
+        </div>
+        <div class="card">
+          <h4>Layer 2 · Difference</h4>
+          <p>Absolute and relative deltas across every §6 metric, plus:</p>
+          <ul>
+            <li>overlaid cumulative + relative strength line</li>
+            <li>drawdown overlay — whose troughs are deeper and longer</li>
+            <li>downside behavior: capture, CVaR, conditional correlation</li>
+            <li>exposure and concentration deltas</li>
+            <li><strong>overlap</strong>: shared names and weight intersection</li>
+          </ul>
+        </div>
+        <div class="card">
+          <h4>Layer 3 · Explanation</h4>
+          <p>Why the difference exists, decomposed:</p>
+          <ul>
+            <li><strong>Brinson-Fachler</strong>: allocation vs selection vs interaction, by sector</li>
+            <li>contribution-to-return by position (weight × return)</li>
+            <li>risk-difference decomposition: which positions drive the vol gap</li>
+            <li>systematic vs idiosyncratic split of the difference</li>
+            <li>style / factor tilt differences</li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="callout info">
+        <h5>The verdict panel</h5>
+        <p>The top of the comparison should be a short, generated, plain-language summary built from the
+        layer-3 output — <em>"A returns 2.1%/yr more, and 78% of that comes from a 15% larger NVDA
+        position. You pay for it with 4.3pp more volatility, a 9pp deeper worst drawdown, and top-5
+        concentration of 71% vs 44%."</em> Everything in that sentence is computed, not written. This is the
+        feature that makes the platform feel like judgment rather than a spreadsheet, and it's why layer 3
+        must exist rather than stopping at layer 2.</p>
+      </div>
+    </section>
+
+    <!-- ================= 8 ================= -->
+    <section id="risk">
+      <span class="sec-num">SECTION 08</span>
+      <h2>Risk analysis &amp; the scenario engine</h2>
+
+      <h3>Answering your risk questions</h3>
+      <div class="tw">
+        <table>
+          <thead><tr><th>Your question</th><th>Answered by</th></tr></thead>
+          <tbody>
+            <tr><td>How risky is this portfolio?</td><td>Volatility, VaR/CVaR, drawdown, <strong>risk score</strong> on a 1–99 scale, and the implied forward range</td></tr>
+            <tr><td>Where is that risk coming from?</td><td>% risk contribution vs % weight, per position and per sector</td></tr>
+            <tr><td>Which positions contribute most risk?</td><td>MCTR / CCTR ranked — note this differs from ranking by weight, which is the insight</td></tr>
+            <tr><td>How concentrated is it?</td><td>Top-N, HHI, effective holdings, <strong>plus look-through</strong> so ETF-hidden concentration surfaces</td></tr>
+            <tr><td>How correlated are the holdings?</td><td>Correlation matrix, average pairwise, PC1 share, diversification ratio</td></tr>
+            <tr><td>What happens during market drawdowns?</td><td>Historical replay over the GFC/COVID/2022, down-capture, <strong>conditional correlation</strong></td></tr>
+            <tr><td>How has it behaved in volatile periods?</td><td>Regime analysis: performance conditioned on vol regime and rate direction</td></tr>
+            <tr><td>How does downside compare with another portfolio?</td><td>Comparison §7 layer 2 — CVaR, down-capture, drawdown overlay</td></tr>
+            <tr><td>How would changing an allocation affect risk?</td><td><strong>Marginal risk engine</strong>: recompute σ from the existing covariance matrix as weights change — fast enough to drive a live slider</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>Scenario architecture</h3>
+      <p>You asked for the architecture to anticipate this without full implementation. The design point is
+      that all four scenario kinds reduce to the same output — <strong>a vector of per-security shocks</strong>
+      — so the engine has one execution path and scenario kinds are pluggable definitions.</p>
+
+<pre class="code"><b>Scenario</b> → resolve() → <b>shock vector</b> {security_id: Δ%} → apply(weights) → result
+
+<i>kinds:</i>
+  historical     replay actual returns over a date window       <i>2008-09, COVID, 2022</i>
+  factor_shock   shock a factor, propagate via each holding's   <i>"SPY −10%"</i>
+                 beta to that factor
+  custom_shock   explicit per-security moves, with correlated   <i>"NVDA −20%, SPY −10%"</i>
+                 propagation to unspecified names
+  vol_regime     scale the covariance matrix, re-derive          <i>"vol doubles"</i>
+                 VaR/CVaR/range
+  rate_shock     propagate via rate sensitivity estimated from   <i>"+100bp"</i>
+                 regression on a rate proxy (TLT/IEF)</pre>
+
+      <div class="callout warn">
+        <h5>Two honest constraints</h5>
+        <p><strong>Interest-rate shocks are indirect.</strong> There is no yield series at daily frequency
+        (rates are monthly), so rate sensitivity must be estimated by regressing holdings against a bond-ETF
+        proxy. That's defensible and should be labelled as a proxy, not presented as a duration calculation.</p>
+        <p><strong>Correlated propagation needs a stated assumption.</strong> "NVDA falls 20%" implies moves
+        in AMD and the whole complex. We propagate using the historical covariance matrix, which
+        systematically understates crisis co-movement — precisely because correlations rise in crashes.
+        Offer a stressed-correlation mode and say which is in use.</p>
+      </div>
+
+      <h3>The risk score</h3>
+      <p>Nitrogen's Risk Number is its most recognizable artifact, and it exists to put portfolios and people
+      on one comparable scale. I'd implement an analogue with a stated methodology — a normalized 1–99 mapping
+      of the <strong>95% six-month probable range</strong> — and then improve on it: compute the range
+      <em>twice</em>, once from the historical distribution and once from options-implied volatility, and show
+      both. Where they diverge is itself a signal, and no incumbent shows it.</p>
+    </section>
+
+    <!-- ================= 9 ================= -->
+    <section id="map">
+      <span class="sec-num">SECTION 09</span>
+      <h2>Data source map &amp; gaps</h2>
+      <p class="lede">Which endpoints we depend on, and what genuinely isn't obtainable. Detail in
+      <a href="uw-api-findings.md">uw-api-findings.md</a>.</p>
+
+      <h4>Load-bearing endpoints</h4>
+      <div class="tw">
+        <table>
+          <thead><tr><th>Endpoint</th><th>Role</th><th>Notes</th></tr></thead>
+          <tbody>
+            <tr><td class="mono">/stock/{t}/ohlc/1d</td><td>every return, risk &amp; drawdown metric</td><td>filter <code>session='r'</code>; floor 2006-12-29</td></tr>
+            <tr><td class="mono">/screener/stocks?ticker=…</td><td>bulk enrichment: sector, mktcap, IV, RV</td><td>primary enrichment path</td></tr>
+            <tr><td class="mono">/companies/{t}/profile</td><td>industry, country, fundamentals, style inputs</td><td>3rd sector taxonomy</td></tr>
+            <tr><td class="mono">/companies/listings</td><td>asset type, <b>ipo_date</b>, delisting</td><td>drives window floor</td></tr>
+            <tr><td class="mono">/stock-directory/ticker-exchanges</td><td>universe for autocomplete (18,438)</td><td>cache daily</td></tr>
+            <tr><td class="mono">/etfs/{t}/holdings</td><td>look-through decomposition</td><td>top 250 → residual bucket</td></tr>
+            <tr><td class="mono">/etfs/{t}/info</td><td>expense ratio, AUM, inception</td><td>cost metrics</td></tr>
+            <tr><td class="mono">/economy/treasury-yield · fed-funds</td><td>risk-free rate</td><td>monthly → step to daily</td></tr>
+            <tr><td class="mono">/companies/{t}/splits · /dividends</td><td>reconciliation + income</td><td>dividends split-unadjusted</td></tr>
+            <tr><td class="mono">/stock/{t}/quote</td><td>live price for market value</td><td>never use adjusted history here</td></tr>
+            <tr><td class="mono">/stock/{t}/volatility/*</td><td>forward-looking risk layer</td><td>IV + RV dual series</td></tr>
+            <tr><td class="mono">/institution/{n}/holdings</td><td>13F comparison subjects</td><td>quarterly</td></tr>
+            <tr><td class="mono">/seasonality/{t}/monthly</td><td>seasonality module</td><td>19y</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h4>Gaps requiring another source</h4>
+      <div class="tw">
+        <table>
+          <thead><tr><th>Gap</th><th>Impact</th><th>Plan</th></tr></thead>
+          <tbody>
+            <tr><td>Daily risk-free rate</td><td>minor Sharpe imprecision</td><td>step monthly; FRED <code>DGS3MO</code> later</td></tr>
+            <tr><td>Factor return series</td><td>no true factor attribution</td><td>style-box proxy v1; Ken French later</td></tr>
+            <tr><td>Pre-2007 history</td><td>no dot-com/1987 scenarios</td><td>accept; disclose per scenario</td></tr>
+            <tr><td>ETF holdings past top 250</td><td>look-through residual</td><td>disclose residual weight</td></tr>
+            <tr><td>Point-in-time classifications</td><td>look-ahead bias in historical sector work</td><td>disclose; interface for later swap</td></tr>
+            <tr><td>Mutual funds (non-ETF)</td><td>funds unsupported as holdings</td><td>out of scope v1</td></tr>
+            <tr><td>Bond analytics (duration, YTM, credit)</td><td>fixed income only as price series</td><td>bond ETFs as proxies; disclose</td></tr>
+            <tr><td>Non-USD / FX translation</td><td>USD-only v1</td><td><code>/api/forex/*</code> when needed</td></tr>
+            <tr><td>Cost basis / tax lots</td><td>tax features need input</td><td>user-entered; brokerage import later</td></tr>
+            <tr><td>Official index total-return series</td><td>ETF proxy tracking error</td><td>flag <code>is_proxy</code> on benchmarks</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- ================= 10 ================= -->
+    <section id="tech">
+      <span class="sec-num">SECTION 10</span>
+      <h2>Technical architecture</h2>
+
+      <h3>Recommended stack</h3>
+      <div class="tw">
+        <table>
+          <thead><tr><th>Layer</th><th>Choice</th><th>Why</th></tr></thead>
+          <tbody>
+            <tr><td>Monorepo</td><td>pnpm + Turborepo</td><td>shared contracts, one CI graph</td></tr>
+            <tr><td>Web</td><td>Next.js (App Router), TypeScript, Tailwind, TanStack Query</td><td>server components suit dense read-heavy analytical pages</td></tr>
+            <tr><td>Charts</td><td>ECharts or visx</td><td>both handle correlation heatmaps, overlaid drawdowns and large series; Recharts struggles past a few thousand points</td></tr>
+            <tr><td>API / BFF</td><td>Next route handlers, or Fastify if it outgrows them</td><td>composition + caching only, no math</td></tr>
+            <tr><td><strong>Analytics core</strong></td><td><strong>Python · FastAPI · numpy/pandas/scipy/statsmodels</strong></td><td>see decision below</td></tr>
+            <tr><td>Database</td><td>Postgres; <code>price_bar</code> partitioned by year</td><td>TimescaleDB only if bar volume demands it</td></tr>
+            <tr><td>Cache</td><td>Redis — vendor responses + analysis runs</td><td>keyed by config hash</td></tr>
+            <tr><td>Jobs</td><td>nightly price refresh, reconciliation, ETF holdings, rates</td><td>reconciliation is not optional (finding 02)</td></tr>
+            <tr><td>Contracts</td><td>OpenAPI/JSON Schema → generated TS + Python types</td><td>one schema, two languages, no drift</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="callout info">
+        <h5>The one significant stack decision: Python analytics service vs all-TypeScript</h5>
+        <p><strong>I recommend Python for <code>analytics-core</code></strong>, for three reasons that are
+        specific to this product rather than general preference. Covariance matrices, eigen-decomposition,
+        OLS with proper diagnostics, and constrained optimization for an efficient frontier are all
+        first-class in numpy/scipy/statsmodels and all hand-rolled in TypeScript — and every one of them is
+        on your requirements list. Second, the correctness bar here is unusually high: subtle statistical
+        bugs produce plausible numbers, and mature libraries are how you avoid them. Third, it forces the
+        clean boundary you asked for — the engine physically cannot import a React component.</p>
+        <p>The cost is real: two runtimes, two toolchains, cross-language contracts. The all-TypeScript
+        alternative trades that for hand-rolled linear algebra. <strong>Decided: Python</strong> (§12).</p>
+      </div>
+
+      <h3>Numerical discipline</h3>
+      <p>This is where platforms like this quietly fail, so it's a stated policy rather than a convention:</p>
+      <ul>
+        <li><strong>Decimal for money and quantities, float64 for statistics.</strong> Never accumulate
+        money in floats.</li>
+        <li><strong>Explicit conventions, recorded on every result:</strong> 252 trading days, simple vs
+        log compounding, risk-free interpolation method, return basis, rebalance policy.</li>
+        <li><strong>Golden-file tests</strong> against hand-verified fixtures, plus property tests
+        (a portfolio of one asset must reproduce that asset's metrics exactly; weights summing to 1 with
+        identical assets must reproduce the asset).</li>
+        <li><strong>Versioned engine.</strong> <code>engine_version</code> is stored with every result, so
+        a number can always be reproduced or explained even after the engine changes.</li>
+        <li><strong>Deterministic:</strong> same inputs, same config → byte-identical output. Seeded
+        Monte Carlo.</li>
+      </ul>
+
+      <h3>Caching &amp; performance</h3>
+      <p>The expensive path is a 30-position portfolio over 19 years: ~30 vendor calls, then a 30×30
+      covariance matrix over ~4,900 rows. Both are cheap <em>once</em>. So:</p>
+      <ul>
+        <li>Price bars are fetched once per security per day and stored locally; analytics read the store,
+        never the vendor.</li>
+        <li>Analysis runs are cached on <code>hash(subject_version, window, config, engine_version)</code> —
+        an unchanged portfolio never recomputes.</li>
+        <li>The what-if slider reuses the cached covariance matrix and only re-weights, which is what makes
+        live interaction feasible.</li>
+      </ul>
+    </section>
+
+    <!-- ================= 11 ================= -->
+    <section id="road">
+      <span class="sec-num">SECTION 11</span>
+      <h2>Implementation roadmap</h2>
+      <p class="lede">Sequenced so that each phase is independently useful and the risky work comes early.
+      Phase 0 exists because everything downstream inherits its correctness.</p>
+
+      <div class="phase">
+        <div class="phase-head"><span class="phase-id">PHASE 0</span><span class="phase-name">Data spine</span><span class="phase-ships"><span class="pill p-ok">complete · 101 tests passing</span></span></div>
+        <div class="phase-body">
+          <ul>
+            <li>✅ Postgres 17 schema applied — 30 tables covering securities, price bars, corporate
+            actions, classifications, portfolios, versions, benchmarks, analysis runs</li>
+            <li>✅ <strong>Idempotent persistence</strong>: 44,577 bars, 745 corporate actions, 539 rate
+            observations stored; re-ingest converges rather than duplicating</li>
+            <li>✅ UW client: typed, retrying, rate-header aware, single vendor boundary</li>
+            <li>✅ <strong>Normalization</strong>: session filtering, calendar alignment, canonical sector
+            map across all three vendor taxonomies</li>
+            <li>✅ <strong>Reconciliation</strong>: two-detector adjustment-basis classifier, resolved
+            without any external data source</li>
+            <li>✅ <strong>Bad-bar repair</strong>: unplanned, but the NVDA defect made it mandatory</li>
+            <li>✅ Risk-free curve (539 monthly obs back to 1981), security master, universe load</li>
+          </ul>
+          <div class="exit"><b>Exit met:</b> verified total-return series across a 9-security basket over
+          <b>19.4 years</b>, every CAGR independently sanity-checked (SPY 11.13%, QQQ 16.40%, IWM 8.59%,
+          AAPL 26.47%, MSFT 17.27%, NVDA 35.88%, KO 10.03%, JNJ 10.42%, BRK.B 10.96%). Adjustment basis
+          proven per security; unclassifiable securities raise rather than degrade.
+          <code>verify_data_spine</code> → PASS, <code>verify_database</code> → PASS.</div>
+          <div class="exit" style="border-top-style:solid;"><b>Two idempotency bugs found by re-running
+          ingest</b> — both schema properties invisible to unit tests. Splits duplicated because
+          <code>corporate_action</code>'s uniqueness included <code>amount</code>, which is
+          <code>NULL</code> for splits, and Postgres' default <code>NULLS DISTINCT</code> means NULL never
+          conflicts (caught by the row count moving 745 → 749, exactly AAPL's four splits). And open
+          data-quality flags accumulated, reading 6 problems where there were 2. Fixed in migrations
+          <code>001</code> / <code>002</code> and regression-tested against a real database.</div>
+        </div>
+      </div>
+
+      <div class="phase">
+        <div class="phase-head"><span class="phase-id">PHASE 1</span><span class="phase-name">Portfolio builder</span><span class="phase-ships">first usable slice</span></div>
+        <div class="phase-body">
+          <ul>
+            <li>CRUD + versioning + duplication; weight and position modes</li>
+            <li>Validation: weights total 100%, unknown tickers, insufficient history warnings</li>
+            <li>Ticker autocomplete; bulk enrichment on add; paste/CSV import</li>
+            <li>Holdings table; Dashboard shell</li>
+          </ul>
+          <div class="exit"><b>Exit:</b> create, edit, duplicate and save portfolios; positions enriched and valued.</div>
+        </div>
+      </div>
+
+      <div class="phase">
+        <div class="phase-head"><span class="phase-id">PHASE 2</span><span class="phase-name">Analytics engine v1</span><span class="phase-ships">the core value</span></div>
+        <div class="phase-body">
+          <ul>
+            <li>Weights + rebalance policy → portfolio return series</li>
+            <li>Return, risk, drawdown, risk-adjusted metric families (§6)</li>
+            <li>Exposure &amp; concentration; contributors and detractors</li>
+            <li>Performance and Risk pages; methodology drawer; analysis context bar</li>
+          </ul>
+          <div class="exit"><b>Exit:</b> a complete single-portfolio analysis, every metric traceable to inputs.</div>
+        </div>
+      </div>
+
+      <div class="phase">
+        <div class="phase-head"><span class="phase-id">PHASE 3</span><span class="phase-name">Benchmarks &amp; comparison</span><span class="phase-ships">the headline feature</span></div>
+        <div class="phase-body">
+          <ul>
+            <li>Benchmark registry incl. blends; proxy disclosure</li>
+            <li>Alignment layer; N-subject comparison (portfolios + benchmarks)</li>
+            <li>Beta/alpha/tracking error/capture; drawdown overlay</li>
+            <li>Brinson attribution; overlap analysis; <strong>verdict panel</strong></li>
+          </ul>
+          <div class="exit"><b>Exit:</b> A vs B vs benchmark, with a computed explanation of why they differ.</div>
+        </div>
+      </div>
+
+      <div class="phase">
+        <div class="phase-head"><span class="phase-id">PHASE 4</span><span class="phase-name">Deep risk</span><span class="phase-ships"></span></div>
+        <div class="phase-body">
+          <ul>
+            <li>Covariance/correlation matrices; MCTR/CCTR decomposition</li>
+            <li>Conditional correlation; PCA concentration; systematic vs idiosyncratic</li>
+            <li><strong>ETF look-through</strong> with residual disclosure</li>
+            <li><strong>Marginal what-if engine</strong> driving live sliders</li>
+            <li>Forward-risk layer: IV vs RV, implied range, event risk</li>
+          </ul>
+          <div class="exit"><b>Exit:</b> "where is my risk coming from" answered at position, sector and factor level.</div>
+        </div>
+      </div>
+
+      <div class="phase">
+        <div class="phase-head"><span class="phase-id">PHASE 5</span><span class="phase-name">Risk score &amp; alignment</span><span class="phase-ships">closes the Nitrogen loop</span></div>
+        <div class="phase-body">
+          <ul>
+            <li>Risk questionnaire → tolerance score</li>
+            <li>Portfolio risk score (historical + implied probable range)</li>
+            <li>Alignment view: person vs portfolio, and the gap</li>
+          </ul>
+          <div class="exit"><b>Exit:</b> the app can say "this portfolio fits this investor" — §2's missing loop.</div>
+        </div>
+      </div>
+
+      <div class="phase">
+        <div class="phase-head"><span class="phase-id">PHASE 6</span><span class="phase-name">Scenarios &amp; stress</span><span class="phase-ships"></span></div>
+        <div class="phase-body">
+          <ul>
+            <li>Scenario registry; historical replay library (GFC, COVID, 2022, rate regimes)</li>
+            <li>Custom per-security shocks with correlated propagation</li>
+            <li>Factor, vol-regime and rate-proxy shocks; stressed-correlation mode</li>
+            <li>Scenario comparison across subjects</li>
+          </ul>
+          <div class="exit"><b>Exit:</b> "NVDA −20%, SPY −10%, vol up" answered for one or many portfolios.</div>
+        </div>
+      </div>
+
+      <div class="phase">
+        <div class="phase-head"><span class="phase-id">PHASE 7</span><span class="phase-name">Deliverables &amp; monitoring</span><span class="phase-ships"></span></div>
+        <div class="phase-body">
+          <ul>
+            <li>Proposal/report generation with immutable snapshots</li>
+            <li>Drift &amp; threshold alerts; trade blotter for A→B</li>
+            <li>Income/cost module; tax transition cost; Monte Carlo goal projection</li>
+          </ul>
+          <div class="exit"><b>Exit:</b> analysis leaves the screen and there's a reason to come back.</div>
+        </div>
+      </div>
+
+      <div class="phase">
+        <div class="phase-head"><span class="phase-id">PHASE 8</span><span class="phase-name">Platform hardening</span><span class="phase-ships">multi-user for real</span></div>
+        <div class="phase-body">
+          <ul>
+            <li>Auth, sessions, <strong>roles &amp; permissions</strong>, row-level authorization, tenant isolation, audit</li>
+            <li>Optimizer (max-Sharpe / min-variance / risk parity)</li>
+            <li>Public analytics API + <strong>MCP server</strong> for agent access</li>
+            <li>Options positions with Greeks; multi-currency</li>
+          </ul>
+          <div class="exit"><b>Exit:</b> publishable multi-tenant product. Security work lands here by your instruction — the data model already anticipates it.</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= 12 ================= -->
+    <section id="dec">
+      <span class="sec-num">SECTION 12</span>
+      <h2>Open decisions</h2>
+      <p class="lede">Resolved 2026-08-17. These are now constraints on the build, not options.</p>
+
+      <div class="tw">
+        <table>
+          <thead><tr><th>#</th><th>Decision</th><th>Consequence for the build</th></tr></thead>
+          <tbody>
+            <tr>
+              <td class="mono">1</td>
+              <td><strong>Python analytics service</strong> <span class="pill p-ok">decided</span></td>
+              <td>FastAPI + numpy/pandas/scipy/statsmodels for <code>analytics-core</code>; Next.js for the
+              app; OpenAPI-generated types across the boundary. Engine stays pure and I/O-free so the same
+              code serves the app, a future public API, and an MCP surface.</td>
+            </tr>
+            <tr>
+              <td class="mono">2</td>
+              <td><strong>Advisor tool — clients are shown output, never given access</strong> <span class="pill p-ok">decided</span></td>
+              <td>Users are PMs and advisors. <code>client</code> and <code>household</code> exist as
+              <em>grouping labels</em> with no authentication, no invite flow and no client-facing surface.
+              Because output <em>is</em> shown to clients, two things stay in scope: <strong>proposal
+              documents</strong> (Phase 7) and <strong>hypothetical-performance labelling</strong>
+              (structural, from Phase 2). <strong>Roles and permissions are deferred</strong> to Phase 8
+              with the rest of the security work — the ownership columns are in place from migration one so
+              that lands as policy, not a schema rewrite.</td>
+            </tr>
+            <tr>
+              <td class="mono">3</td>
+              <td><strong>Total return, with reconciliation</strong> <span class="pill p-ok">decided</span></td>
+              <td>Makes the Phase 0 reconciliation job <strong>load-bearing rather than defensive</strong>:
+              before any total-return series is trusted, the job must establish per security whether the
+              vendor series already embeds dividends (finding 02) so we never double-count. Securities that
+              fail reconciliation are flagged and excluded from total-return analytics rather than silently
+              approximated.</td>
+            </tr>
+            <tr>
+              <td class="mono">4</td>
+              <td><strong>Build Phases 0–3, then review</strong> <span class="pill p-ok">decided</span></td>
+              <td>Scope is the full loop: data spine → builder → analytics → benchmarks &amp; comparison with
+              attribution. Phases 4–8 stay as written but are not planned in detail until we've used 0–3.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>Closed during Phase 0</h3>
+      <ul>
+        <li><strong>An independent price source for reconciliation</strong> — <span class="pill p-ok">not
+        needed</span>. The two-detector approach classifies adjustment basis from UW data alone, so there is
+        no second vendor dependency and no sampling gap. This was the one item I expected to cost money.</li>
+      </ul>
+
+      <h3>Environment — all Phase 1 prerequisites now installed</h3>
+      <div class="tw">
+        <table>
+          <thead><tr><th>Component</th><th>Version</th><th>Note</th></tr></thead>
+          <tbody>
+            <tr><td>Python</td><td class="mono">3.14.7</td><td>venv at <code>venv/</code>, package installed editable with all extras</td></tr>
+            <tr><td>PostgreSQL</td><td class="mono">17.11</td><td>service <code>postgresql-x64-17</code>, database <code>ramos</code>, 30 tables, pgcrypto enabled</td></tr>
+            <tr><td>Node.js</td><td class="mono">24.19.0 LTS</td><td>npm 11.17.0 — ready for the Phase 1 web app</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>One host quirk worth recording: this machine sits behind a <strong>TLS-inspecting proxy</strong>.
+      Python must use the Windows certificate store (<code>truststore</code>, wired in via
+      <code>RAMOS_USE_OS_TRUSTSTORE</code>) or every HTTPS call fails
+      <code>CERTIFICATE_VERIFY_FAILED</code>. Verification is never disabled. The same proxy breaks winget's
+      <code>msstore</code> source, so tool installs need <code>--source winget</code>.</p>
+
+      <h3>Still genuinely open</h3>
+      <ul>
+        <li><strong>Full-universe reconciliation sweep.</strong> The classifier and bad-bar detector are
+        validated on nine securities. Running them across the ~18k universe will surface more defect
+        patterns and populate the data-quality surface. Worth doing as Phase 1 groundwork, since a portfolio
+        builder will pull arbitrary tickers and NVDA suggests more defects exist.</li>
+        <li><strong><code>ipo_date</code> is not yet ingested.</strong> It's in the schema and available from
+        <code>/companies/listings</code>, but the ingest job doesn't populate it. Since it sets the window
+        floor for every multi-asset portfolio, it should land before the builder does.</li>
+        <li><strong>Risk-score scale calibration.</strong> A 1–99 mapping needs anchor points chosen so the
+        numbers are stable and intuitive; worth deciding with a real portfolio in front of us in Phase 5.</li>
+      </ul>
+
+      <hr class="soft" />
+      <p style="font-family:var(--mono);font-size:11.5px;color:var(--muted);max-width:74ch;">
+        This document is the design of record. Companion: <a href="uw-api-findings.md">docs/uw-api-findings.md</a>
+        — verified API behavior, gotchas and reproduction steps. No application code has been written yet,
+        by design.
+      </p>
+    </section>
+  </main>
+</div>

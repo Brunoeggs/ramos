@@ -1,0 +1,28 @@
+# secrets
+.env
+.env.local
+*.pem
+
+# python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+dist/
+build/
+
+# node (web app, later phases)
+node_modules/
+.next/
+out/
+
+# local data / caches
+data/
+*.sqlite
+*.db
+.cache/
+scratch/
