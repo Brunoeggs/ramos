@@ -1,0 +1,335 @@
+#!/usr/bin/env bash
+#
+# Provision a fresh Ubuntu 24.04 EC2 instance to run Ramos.
+#
+# Run over SSM Session Manager, not from user-data. User-data output goes to a
+# console log nobody reads, and a script that fails halfway through it leaves an
+# instance that looks up and is not. This is meant to be watched.
+#
+#     aws ssm start-session --target i-0123456789abcdef0
+#     sudo -i
+#     git clone <repo> /opt/ramos && cd /opt/ramos
+#     bash deploy/aws/bootstrap.sh
+#
+# It is idempotent: every step checks before acting, so a re-run after a fixed
+# failure resumes rather than duplicating.
+#
+# WHAT IT DOES NOT DO, on purpose:
+#   - create the database roles          (needs the RDS master password)
+#   - write the SSM parameters           (needs the secrets)
+#   - create the Cloudflare tunnel       (needs your Cloudflare login)
+#   - run migrations                     (needs ramos_owner's credential)
+# Those are steps 5-9 of deploy/aws/README.md and each needs a human decision.
+
+set -euo pipefail
+
+REPO="${RAMOS_REPO:-/opt/ramos}"
+DATA_DIR="${RAMOS_DATA_DIR:-/var/lib/ramos/data}"
+PY="${RAMOS_PYTHON:-python3.12}"
+
+step() { printf '\n\033[36m[%s]\033[0m %s\n' "$1" "$2"; }
+ok()   { printf '      \033[32m%s\033[0m\n' "$*"; }
+die()  { printf '      \033[31m%s\033[0m\n' "$*" >&2; exit 1; }
+
+run() {
+    # Run a command, DIE if it fails, and echo its first line of output.
+    #
+    # This exists because `ok "$(some --version)"` silently swallows failure:
+    # the simple command `set -e` sees is `ok`, whose own exit status is
+    # printf's zero, so the inner substitution's failure is discarded entirely.
+    # There is not even a $? left for anyone to check by hand.
+    #
+    # That is not academic here. Every version line in this script sits
+    # immediately after an idempotency gate of the form
+    # `if ! command -v x; then install x; fi` -- and `command -v` only proves a
+    # file exists and is executable, not that it RUNS. A partially-installed or
+    # corrupted binary from an interrupted earlier run passes the gate, is
+    # skipped, then fails to execute -- and its error text gets printed in
+    # green as `ok`, on a script whose header says it is meant to be watched.
+    local out
+    out=$("$@" 2>&1) || die "$1 failed: $(printf '%s' "$out" | head -2)"
+    printf '%s' "$out" | head -1
+}
+
+[ "$(id -u)" -eq 0 ] || die "run this as root (sudo -i)"
+[ -d "$REPO" ] || die "$REPO does not exist -- clone the repository there first"
+
+# ---------------------------------------------------------------- packages
+step 1 "System packages"
+export DEBIAN_FRONTEND=noninteractive
+
+# NOTE, recorded rather than worked around: `apt-get update` exits 0 as long as
+# ANY index refreshed, printing only a `W:` for the rest. `set -e` therefore
+# gives no protection against a stale or unreachable mirror here; the install
+# below is what actually fails, and it fails loudly.
+apt-get update -qq
+
+# PostgreSQL client SEVENTEEN, from PGDG.
+#
+# Ubuntu 24.04 shipped before PostgreSQL 17 and its own repositories stop at
+# postgresql-client-16. `pg_dump` REFUSES a server whose major version is newer
+# than its own -- it is a hard error, not a warning -- and the RDS instance this
+# template creates is 17. With the distribution package, every nightly run of
+# backup-logical.sh would fail at its first command, forever, until somebody
+# noticed the one thing nobody looks at until they need it.
+install -d -m 0755 /usr/share/postgresql-common/pgdg
+curl -fsS --max-time 30 -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
+    https://www.postgresql.org/media/keys/ACCC4CF8.asc \
+    || die "could not fetch the PGDG signing key"
+echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] \
+https://apt.postgresql.org/pub/repos/apt $(. /etc/os-release && echo "$VERSION_CODENAME")-pgdg main" \
+    > /etc/apt/sources.list.d/pgdg.list
+apt-get update -qq
+
+apt-get install -y -qq \
+    "${PY}" "${PY}-venv" "${PY}-dev" \
+    build-essential libpq-dev postgresql-client-17 \
+    curl ca-certificates unzip git jq
+ok "installed; $(run "$PY" --version)"
+
+# Prove the client is new enough, rather than trusting the package name -- an
+# apt operation months from now can downgrade it.
+pg_major=$(pg_dump --version | sed -E 's/.*[^0-9]([0-9]+)\.[0-9]+.*/\1/')
+[ -n "$pg_major" ] && [ "$pg_major" -ge 17 ] \
+    || die "pg_dump is v${pg_major:-unknown}; it must be >= 17 or it will refuse the RDS server"
+ok "pg_dump is v${pg_major}"
+
+# The project declares requires-python >=3.11. This codebase has already been
+# bitten once by a construct that was a SyntaxError on 3.11 and legal on 3.14,
+# invisible because the development interpreter was the newer one -- so the
+# version the suite runs on here is load-bearing, not incidental.
+"$PY" -c 'import sys; assert sys.version_info >= (3, 11), sys.version' \
+    || die "$PY is older than 3.11"
+
+# ---------------------------------------------------------------- users
+step 2 "Service accounts"
+# No login shell, no home directory, no password. These accounts exist to own a
+# process and nothing else.
+id ramos >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin ramos
+id cloudflared >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin cloudflared
+
+# A THIRD account, and it is a security boundary rather than tidiness.
+#
+# `ramos_backup` is a BYPASSRLS database role: its credential reads every
+# tenant's rows unscoped, which is strictly more than the application itself
+# can do (`ramos_app` is NOBYPASSRLS). If the internet-facing process could read
+# that credential off its own disk, the S3 permission split -- PutObject but
+# never GetObject -- would be worth nothing: a compromise would not need the
+# backups, it would open a direct unscoped connection and take a live copy.
+id ramosbackup >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin ramosbackup
+ok "ramos, cloudflared, ramosbackup"
+
+# ---------------------------------------------------------------- filesystem
+step 3 "Directories and permissions"
+#
+# This replaces the `icacls` block from the Windows deployment. The property
+# being enforced is the same one: on the filesystem, the tenant separation of
+# the Bloomberg master workbooks is the operating system's, because Postgres
+# row-level security has no jurisdiction over a directory.
+#
+# 0700 owned by ramos. Not 0750 with a group: nothing else needs to read these,
+# and a group that exists is a group somebody gets added to.
+install -d -o ramos -g ramos -m 0700 /var/lib/ramos
+install -d -o ramos -g ramos -m 0700 "$DATA_DIR"
+install -d -o root  -g root  -m 0755 /etc/ramos
+install -d -o root  -g cloudflared -m 0750 /etc/cloudflared
+
+# The backup user's own tree. 0700 and NOT under /var/lib/ramos: a dump written
+# where the `ramos` user can read it is every tenant's rows sitting beside the
+# process most likely to be compromised.
+install -d -o ramosbackup -g ramosbackup -m 0700 /var/lib/ramos-backups
+ok "$DATA_DIR is 0700 ramos:ramos; /var/lib/ramos-backups is 0700 ramosbackup"
+
+# Prove it, rather than trusting that `install` did what was asked. This is the
+# replacement for the Windows `icacls` block, and icacls is precisely the tool
+# that taught this codebase to read state back: it exits non-zero having changed
+# nothing while printing "Successfully processed 0 files".
+mode=$(stat -c '%a %U' "$DATA_DIR")
+[ "$mode" = "700 ramos" ] || die "$DATA_DIR is '$mode', expected '700 ramos'"
+mode=$(stat -c '%a %U' /var/lib/ramos-backups)
+[ "$mode" = "700 ramosbackup" ] || die "/var/lib/ramos-backups is '$mode', expected '700 ramosbackup'"
+sudo -u ramos test -r /var/lib/ramos-backups \
+    && die "the ramos user can read /var/lib/ramos-backups; the backup boundary is not in place"
+ok "verified: the application user cannot read the backup directory"
+
+# /opt/ramos is code. The service mounts it read-only anyway
+# (ProtectSystem=strict), but a deploy user that cannot be tricked into writing
+# it is one layer further back.
+chown -R root:root "$REPO"
+find "$REPO" -type d -exec chmod 755 {} +
+find "$REPO" -type f -exec chmod 644 {} +
+chmod 755 "$REPO"/deploy/aws/*.sh
+ok "$REPO is root-owned and world-readable"
+
+# ---------------------------------------------------------------- python env
+step 4 "Virtual environment and dependencies"
+if [ ! -x "$REPO/venv/bin/python" ]; then
+    "$PY" -m venv "$REPO/venv"
+fi
+"$REPO/venv/bin/python" -m pip install --quiet --upgrade pip
+
+# From the LOCK, then the application with --no-deps. That second flag is what
+# makes the lock binding rather than advisory: without it pip re-resolves the
+# open-ended ranges in pyproject.toml and installs whatever is newest today.
+"$REPO/venv/bin/python" -m pip install --quiet -r "$REPO/requirements-production.txt"
+"$REPO/venv/bin/python" -m pip install --quiet --no-deps -e "$REPO/services/analytics"
+ok "installed from requirements-production.txt"
+
+# The ARM check. Every wheel in the lock publishes an aarch64 build, but that is
+# a claim about PyPI on the day this was written, not a measurement of today.
+"$REPO/venv/bin/python" - <<'PY' || die "a dependency failed to import -- if this is aarch64, redeploy on t3.medium (x86)"
+import importlib, platform, sys
+mods = ["psycopg", "fastapi", "uvicorn", "starlette", "argon2", "openpyxl", "httpx", "truststore"]
+for m in mods:
+    importlib.import_module(m)
+print(f"      all {len(mods)} imported on {platform.machine()} / {platform.python_version()}")
+PY
+
+# Precompile bytecode NOW, while the filesystem is still writable.
+#
+# ramos.service sets ProtectSystem=strict, which makes /opt/ramos read-only for
+# the service -- and the application is installed with `pip install -e`, so its
+# own modules have no `.pyc` until something imports them. CPython does not
+# error on an unwritable __pycache__; it silently recompiles every module on
+# every start, forever. Invisible, and it makes a restart slower than it should
+# be for a reason nothing reports.
+#
+# `|| true` because compileall exits non-zero if ANY file fails to compile, and
+# a dependency shipping a Python-2 or otherwise unparseable sample file is not a
+# reason to fail provisioning. The imports above are what proves the code that
+# matters is sound.
+"$REPO/venv/bin/python" -m compileall -q "$REPO/services/analytics/src" >/dev/null 2>&1 || true
+pyc=$(find "$REPO/services/analytics/src" -name '*.pyc' | wc -l)
+[ "$pyc" -gt 100 ] || die "only ${pyc} bytecode files were written; the service would recompile on every start"
+ok "precompiled ${pyc} modules"
+
+# ---------------------------------------------------------------- RDS CA
+step 5 "RDS certificate bundle"
+# sslmode=verify-full in DATABASE_URL needs a root the client trusts. Without
+# this file libpq cannot verify the server and `verify-full` fails closed --
+# which is the correct direction, and reads as "the database is down".
+CA=/etc/ramos/rds-ca.pem
+if [ ! -s "$CA" ]; then
+    curl -fsS --max-time 30 -o "$CA" \
+        https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem \
+        || die "could not download the RDS CA bundle"
+fi
+chmod 0644 "$CA"
+
+# Structural, not a substring. `[ ! -s ]` above only catches an EMPTY file, and
+# `grep -q "BEGIN CERTIFICATE"` only proves that string appears somewhere -- a
+# download truncated partway through the first certificate satisfies both, then
+# defers the real failure to a `sslmode=verify-full` handshake error at
+# application startup, which reads as "the database is down".
+begins=$(grep -c -- "-----BEGIN CERTIFICATE-----" "$CA" || true)
+ends=$(grep -c -- "-----END CERTIFICATE-----" "$CA" || true)
+[ "$begins" -ge 1 ] || die "$CA contains no certificate; delete it and re-run"
+[ "$begins" -eq "$ends" ] \
+    || die "$CA has ${begins} BEGIN and ${ends} END markers -- it is truncated. Delete it and re-run."
+# And let openssl agree that the first one actually parses.
+openssl x509 -in "$CA" -noout -subject >/dev/null 2>&1 \
+    || die "$CA does not parse as a certificate"
+ok "$CA (${begins} certificates, parses)"
+
+# ---------------------------------------------------------------- aws cli
+step 6 "AWS CLI"
+if ! command -v aws >/dev/null 2>&1; then
+    arch=$(uname -m)
+    case "$arch" in
+        aarch64) url=https://awscli.amazonaws.com/awscli-exe-linux-aarch64.zip ;;
+        x86_64)  url=https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip ;;
+        *) die "unknown architecture $arch" ;;
+    esac
+    tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+    curl -fsS --max-time 120 -o "$tmp/awscli.zip" "$url"
+    unzip -q "$tmp/awscli.zip" -d "$tmp"
+    "$tmp/aws/install" --update >/dev/null
+    rm -rf "$tmp"; trap - EXIT
+fi
+ok "$(run aws --version)"
+
+# ---------------------------------------------------------------- cloudflared
+step 7 "cloudflared"
+if ! command -v cloudflared >/dev/null 2>&1; then
+    arch=$(dpkg --print-architecture)
+    curl -fsS --max-time 120 -o /tmp/cloudflared.deb \
+        "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${arch}.deb"
+    dpkg -i /tmp/cloudflared.deb
+    rm -f /tmp/cloudflared.deb
+fi
+ok "$(run cloudflared --version)"
+
+# ---------------------------------------------------------------- units
+step 8 "systemd units"
+install -m 0644 "$REPO/deploy/aws/ramos-secrets.service" /etc/systemd/system/
+install -m 0644 "$REPO/deploy/aws/ramos.service"         /etc/systemd/system/
+install -m 0644 "$REPO/deploy/aws/cloudflared.service"   /etc/systemd/system/
+systemctl daemon-reload
+ok "installed (not started -- configuration comes first)"
+
+if [ ! -f /etc/ramos/production.env ]; then
+    install -m 0644 -o root -g root \
+        "$REPO/deploy/aws/production.env.example" /etc/ramos/production.env
+    ok "seeded /etc/ramos/production.env -- YOU MUST SET THE HOSTNAME IN IT"
+fi
+
+# ---------------------------------------------------------------- cloudwatch
+step 9 "CloudWatch agent"
+# `dpkg -l <pkg>` exits 0 for ANY package dpkg knows about, including one in
+# `rc` state -- removed, config files remaining. A previously-removed-but-not-
+# purged agent would satisfy that gate and never be reinstalled. `^ii` is the
+# only state that means installed. Same class of bug as icacls answering a
+# weaker question than the one being asked.
+if ! dpkg -l amazon-cloudwatch-agent 2>/dev/null | grep -q '^ii'; then
+    arch=$(dpkg --print-architecture)
+    curl -fsS --max-time 120 -o /tmp/cwa.deb \
+        "https://amazoncloudwatch-agent.s3.amazonaws.com/ubuntu/${arch}/latest/amazon-cloudwatch-agent.deb"
+    dpkg -i -E /tmp/cwa.deb
+    rm -f /tmp/cwa.deb
+fi
+install -m 0644 "$REPO/deploy/aws/cloudwatch-agent.json" \
+    /opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json
+/opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl \
+    -a fetch-config -m ec2 -s \
+    -c file:/opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json >/dev/null \
+    || die "the CloudWatch agent refused its configuration"
+
+# "Installed and told to start" is not "running". The -ctl wrapper returning 0
+# says its own invocation worked, not that the daemon survived parsing the
+# config. Ask systemd.
+systemctl is-active --quiet amazon-cloudwatch-agent \
+    || die "the CloudWatch agent is not running: journalctl -u amazon-cloudwatch-agent"
+
+# And the log source has to exist, or the agent tails nothing forever. Ubuntu
+# forwards journald to rsyslog by default; if that has been turned off, this
+# config ships no application logs at all and says so nowhere.
+[ -s /var/log/syslog ] \
+    || die "/var/log/syslog is missing or empty -- rsyslog is not running, so no logs will reach CloudWatch"
+ok "agent is running; /var/log/syslog and disk metrics are shipping"
+
+# ---------------------------------------------------------------- done
+cat <<EOF
+
+$(printf '\033[32m')Base provisioning complete.$(printf '\033[0m')
+
+The instance CANNOT serve yet, deliberately. Four things need a human:
+
+  1. /etc/ramos/production.env       -- set RAMOS_ALLOWED_HOSTS to the real
+                                        hostname. The application refuses to
+                                        start while the placeholder is there.
+
+  2. SSM parameters                  -- /ramos/production/RAMOS_SESSION_SECRET
+                                        /ramos/production/DATABASE_URL
+                                        /ramos/production/UW_API_KEY
+                                        (README.md step 6)
+
+  3. Database roles and migrations   -- README.md steps 5 and 7. Run the
+                                        migrations as ramos_owner, never as
+                                        the RDS master user: the tables must
+                                        not end up owned by the master.
+
+  4. The Cloudflare tunnel           -- README.md step 8.
+
+Then:  systemctl enable --now ramos-secrets ramos cloudflared
+Check: curl -sS localhost:8000/api/health     (expect {"status":"ok"})
+EOF

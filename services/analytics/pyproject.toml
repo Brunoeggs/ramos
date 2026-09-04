@@ -14,11 +14,56 @@ dependencies = [
     "statsmodels>=0.14",
     "httpx>=0.27",
     "truststore>=0.9",
+    # Password hashing. A core dependency rather than one of `api`'s, because
+    # `platform/credentials.py` imports it at module scope and *every* entry
+    # point that establishes an identity goes through that module — the web app,
+    # the MCP server, and `jobs.bootstrap`, which is how the first account is
+    # created and therefore the first thing a new deployment runs.
+    #
+    # It was previously imported and never declared. Everything worked, because
+    # this venv happened to have it; a clean `pip install -e .[api,db]` produced
+    # an application that started, served, and raised ImportError the first time
+    # anybody tried to sign in. An undeclared dependency is not a missing feature,
+    # it is a deployment that fails on its first real use.
+    "argon2-cffi>=23.1",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0", "pytest-cov>=5.0"]
-api = ["fastapi>=0.115", "uvicorn>=0.30", "pydantic>=2.9"]
+# openpyxl is a *test* dependency, not a runtime one. `ramos.export` writes the
+# client workbook with the standard library alone — `zipfile` plus targeted edits
+# to four XML parts — because a library that re-serializes the whole package
+# silently drops the template's logo and its thirteen shapes. openpyxl is here so
+# the suite can read the result back with something other than the code that
+# wrote it; verifying with the writer proves only that it is self-consistent.
+dev = ["pytest>=8.0", "pytest-cov>=5.0", "openpyxl>=3.1", "pyyaml>=6.0"]
+# pyyaml is a TEST-ONLY tool and is deliberately absent from
+# requirements-production.txt: it parses deploy/aws/infrastructure.yaml in
+# tests/test_aws_deployment.py, and the application imports it nowhere. It is
+# declared here rather than left to `importorskip` alone so the template
+# assertions cannot quietly stop running on a machine that never installed it.
+# openpyxl is *also* a runtime dependency now, for exactly one file: the master
+# Bloomberg enrichment workbook (`ramos/enrichment/workbook.py`). That workbook is
+# authored by Ramos from nothing -- no template, no logo, no shapes, no styles to
+# preserve -- so none of the reasons above apply to it, and reading a *cached*
+# formula result is precisely what `data_only=True` exists for. Hand-rolling a
+# second OOXML reader to avoid a dependency the suite already carries would be
+# more code and more risk for no benefit.
+#
+# The client-export path is unaffected and must stay so: `ramos/export/ooxml.py`
+# imports nothing but the standard library, and a test asserts it.
+#
+# Its own extra rather than a hard dependency, so a deployment that never opens
+# the admin enrichment screen need not install it; the import is guarded and says
+# what to install.
+enrichment = ["openpyxl>=3.1"]
+# python-multipart is what parses the builder's form posts. Without it the screens 404
+# at the point of saving rather than at startup, which is a confusing way to find out.
+api = [
+    "fastapi>=0.115",
+    "uvicorn>=0.30",
+    "pydantic>=2.9",
+    "python-multipart>=0.0.9",
+]
 db = ["sqlalchemy>=2.0", "psycopg[binary]>=3.2"]
 
 [tool.setuptools.packages.find]

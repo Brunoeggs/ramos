@@ -1,0 +1,147 @@
+# The Ramos application, as a systemd service. Replaces the NSSM installation
+# from the Windows deployment (scripts/deploy-elevated.ps1, step 8).
+#
+# Install:  see deploy/aws/README.md
+# Logs:     journalctl -u ramos -f        (and CloudWatch, via the agent)
+# Restart:  systemctl restart ramos
+
+[Unit]
+Description=Ramos portfolio construction and risk analytics
+Documentation=file:///opt/ramos/docs/deployment-aws.md
+After=network-online.target ramos-secrets.service
+Wants=network-online.target
+# Requires=, not Wants=: without the secrets the application refuses to start
+# anyway (config.check_startup), and a unit that fails for want of a file is
+# harder to read than one that was never allowed to try.
+Requires=ramos-secrets.service
+
+[Service]
+Type=exec
+User=ramos
+Group=ramos
+WorkingDirectory=/opt/ramos
+
+# Non-secret settings are baked here; secrets come from the tmpfs file the
+# preceding unit wrote. The leading `-` on neither: both must exist. A missing
+# production.env is a misconfiguration, not a default to be silently accepted.
+EnvironmentFile=/etc/ramos/production.env
+EnvironmentFile=/run/ramos/env
+
+# --- the command -----------------------------------------------------------
+#
+# TWO WORKERS, not one, and not `--reload`.
+#
+# Every request-scoped piece of state in this application is in Postgres or in a
+# per-request ContextVar, so a second process shares nothing that could fall out
+# of step with the first:
+#
+#   - the login throttle counts rows in `login_attempt`   (db/platform.py)
+#   - the public-API rate limit counts rows in `audit_event`  (api/publicapi.py)
+#   - the vendor-refresh cooldown and the enrichment sync each take a
+#     `pg_try_advisory_xact_lock`                          (db/refresh.py,
+#                                                           db/enrichment.py)
+#   - sessions are rows in `user_session`; the CSRF token is an HMAC over
+#     RAMOS_SESSION_SECRET, which is why that variable is mandatory here --
+#     with a per-process key the two workers would reject each other's forms
+#     intermittently rather than plainly (config.require_session_secret)
+#   - the tenant scope is a ContextVar the middleware sets per request
+#
+# There is no module-level mutable state and no lru_cache anywhere in
+# `services/analytics/src/ramos` -- checked, not assumed.
+#
+# Two rather than more because the analytics are single-threaded pure Python
+# (a cockpit build is ~875 ms of one core) and the instance has 2 vCPUs. Raising
+# this above the vCPU count buys queueing, not throughput.
+#
+# To go back to the single process this ran as on Windows, drop `--workers 2`.
+#
+# `--no-proxy-headers` IS LOAD-BEARING. Do not "fix" it by turning it on.
+#
+# uvicorn's proxy-header handling rewrites `scope["client"]` from
+# X-Forwarded-For. This application resolves the caller's address itself, in
+# `api/security.py::_client_ip`, and does so deliberately conservatively:
+# CF-Connecting-IP is read because Cloudflare OVERWRITES it, X-Forwarded-For is
+# ignored unless RAMOS_TRUST_FORWARDED_FOR is on, and the last resort is the
+# socket peer -- which that function's own comment calls "the one address
+# nobody can assert".
+#
+# cloudflared sets X-Forwarded-For too. So enabling uvicorn's rewrite would
+# replace the socket peer with a header value BEFORE the application ever looks,
+# turning the one unforgeable fallback into an attacker-chosen string and
+# defeating the per-source half of the login throttle -- silently, with the
+# application's own logic still looking correct.
+ExecStart=/opt/ramos/venv/bin/python -m uvicorn ramos.api.app:app \
+    --host 127.0.0.1 \
+    --port 8000 \
+    --workers 2 \
+    --no-proxy-headers \
+    --no-server-header \
+    --timeout-keep-alive 30
+
+# --- binding ---------------------------------------------------------------
+#
+# 127.0.0.1 ONLY. cloudflared connects over loopback; nothing else may reach
+# this port. The security group is the second layer and the two are independent
+# on purpose -- a security-group edit made for some other reason must not be
+# able to expose the application.
+
+# --- restart policy --------------------------------------------------------
+Restart=on-failure
+RestartSec=5s
+# Five failures inside a minute is a broken deployment, not a transient fault.
+# Stopping lets the CloudWatch alarm fire on the unit being inactive; an endless
+# restart loop looks healthy to anything that only counts restarts.
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+# --- hardening -------------------------------------------------------------
+#
+# This process reads code, writes one data directory, and talks to Postgres and
+# two HTTPS hosts. Everything below is a capability it does not need.
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+# The Bloomberg master workbook and any future on-disk state. The ONLY path
+# this service may write; ProtectSystem=strict makes the rest of the filesystem
+# read-only, /opt/ramos included.
+ReadWritePaths=/var/lib/ramos
+# AF_UNIX is needed for DNS resolution via nsswitch on some images.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+# `MemoryDenyWriteExecute` is deliberately NOT set: CPython's own allocator and
+# several C extensions in this dependency set (psycopg's binary build among
+# them) map writable-executable pages, and the flag turns that into a crash at
+# import rather than a security property.
+
+# --- resource bounds -------------------------------------------------------
+#
+# The measured resident set is ~108 MB per worker at import and a few hundred
+# more under a cockpit build. 1.5 GB across the unit leaves headroom on a 4 GB
+# instance for Postgres client buffers and the page cache, and turns a runaway
+# into a killed worker that systemd restarts rather than an OOM that takes the
+# sshd/SSM agent down with it.
+MemoryMax=1500M
+TasksMax=256
+
+# --- logging ---------------------------------------------------------------
+# journald, which the CloudWatch agent reads. No log files on the volume, so
+# nothing to rotate and nothing to fill the disk.
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=ramos
+
+[Install]
+WantedBy=multi-user.target

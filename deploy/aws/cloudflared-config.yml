@@ -1,0 +1,57 @@
+# Cloudflare Tunnel configuration for Ramos on Linux/EC2.
+#
+# Install to /etc/cloudflared/config.yml, owned root:cloudflared, mode 0640.
+#
+# Replace RAMOS_TUNNEL_UUID with the id printed by:
+#     cloudflared tunnel create ramos-production
+# and RAMOS_PUBLIC_HOSTNAME with the production hostname.
+#
+# This file names a hostname, a UUID and a loopback port. It contains NO
+# credentials: those live in the JSON file `cloudflared tunnel create` writes,
+# which is a bearer credential for the tunnel and must stay out of git. On this
+# instance it belongs at /etc/cloudflared/<uuid>.json, 0600, owned by the
+# cloudflared user.
+#
+# This is the Linux counterpart of cloudflared/config.yml, which points at a
+# Windows user profile. Both are kept: that one still serves the development
+# workstation if a tunnel is ever wanted there.
+
+tunnel: RAMOS_TUNNEL_UUID
+credentials-file: /etc/cloudflared/RAMOS_TUNNEL_UUID.json
+
+# Prometheus-style metrics on loopback. Nothing scrapes them by default; it is
+# here because `cloudflared tunnel info` and a health probe both need somewhere
+# to look when the tunnel is up but the hostname is not resolving, and choosing
+# the port now beats choosing it during an incident.
+metrics: 127.0.0.1:20241
+
+ingress:
+  - hostname: RAMOS_PUBLIC_HOSTNAME
+    service: http://127.0.0.1:8000
+    originRequest:
+      # cloudflared forwards the browser's own Host header by default, which is
+      # what RAMOS_ALLOWED_HOSTS is matched against. Do NOT set httpHostHeader
+      # here: overriding it to 127.0.0.1 makes every request fail the
+      # application's host check, with a 421 that reads like a tunnel fault.
+      connectTimeout: 30s
+      # The origin is loopback plaintext, so there is no origin certificate to
+      # verify and nothing for this setting to relax. Left at the safe value so
+      # that if the origin ever becomes a real TLS endpoint it is not silently
+      # unverified.
+      noTLSVerify: false
+      # A cockpit render is ~1.35 s and a batch export of every active model is
+      # measured in tens of seconds -- it refreshes the vendor's prices for the
+      # union of every holding before it writes the first sheet. Cloudflare's
+      # own edge timeout (100 s on the free and Pro plans) is the real ceiling;
+      # this only stops cloudflared giving up before the edge does.
+      #
+      # `httpHostHeader` is deliberately ABSENT rather than set to "". An empty
+      # value is still a value: cloudflared would override the Host header with
+      # it, and the application would refuse every request. Omitting the key is
+      # what makes the browser's own Host survive to RAMOS_ALLOWED_HOSTS.
+      disableChunkedEncoding: false
+
+  # The catch-all is required -- cloudflared refuses to start without a final
+  # rule that has no hostname. 404 rather than a proxy: a permissive fallback
+  # here turns the tunnel into a general-purpose route into this instance.
+  - service: http_status:404

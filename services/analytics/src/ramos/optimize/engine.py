@@ -1,0 +1,506 @@
+"""The service that turns one `RiskState` into one proposal.
+
+Pure and I/O-free, like every other engine here. It takes the Phase 4 risk state
+the Risk screen already renders, a set of constraints and — for maximum Sharpe
+only — an explicit expected-return vector, and returns an `OptimizationProposal`.
+
+**There is no second covariance engine** (§45). This module computes no
+covariance, chooses no window, and resolves no weights. `state.covariance` is the
+matrix the Risk screen shows, `state.weights` are the signed NAV fractions Phase 4
+resolved, and the proposal's "before" volatility comes from
+`risk.decomposition.volatility_of` — the same function, on the same state, that
+produces the number on the screen next door. A test asserts this module never
+imports `covariance_matrix`.
+
+Three things it deliberately does not do:
+
+* **derive an expected return.** Maximum Sharpe without an explicit vector is
+  refused by status, never filled in from a trailing CAGR (§46, and Phase 7's rule
+  that a realized return is what happened rather than what will).
+* **optimise a book it does not support.** Risk parity on a long/short portfolio
+  is refused rather than solved with the signs discarded — equalising a negative
+  contribution against a positive one requires ignoring the sign that carries the
+  meaning, which is Phase 4's rule restated.
+* **return the starting portfolio and call it optimised** (§52). Every failure
+  path returns a `refusal`, which carries no allocations at all.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import time
+from collections.abc import Mapping
+
+from ramos.optimize import solver
+from ramos.optimize.types import (
+    Allocation,
+    Constraints,
+    ExpectedReturns,
+    Objective,
+    OptimizationProposal,
+    OptimizationStatus,
+    ReturnSource,
+    refusal,
+)
+from ramos.risk.decomposition import volatility_of
+from ramos.risk.matrix import validity
+from ramos.risk.types import MatrixStatus
+from ramos.risk.types import RiskState
+
+#: Bumped when a change here alters a proposal. Stamped into `config_hash`.
+OPTIMIZER_VERSION = "1.0.0"
+
+#: Below this a weight is not a position. A 0.0004% holding is a rounding artefact
+#: of the projection, and showing it as a trade instruction is noise.
+MINIMUM_WEIGHT = 5e-5
+
+
+def optimize(
+    state: RiskState,
+    objective: Objective,
+    *,
+    constraints: Constraints | None = None,
+    expected: ExpectedReturns | None = None,
+    risk_free_rate: float = 0.0,
+    portfolio_id: str = "",
+    portfolio_version_no: int | None = None,
+) -> OptimizationProposal:
+    """Optimise one book. One `RiskState` in, one proposal out."""
+    started = time.perf_counter()
+    rules = constraints or Constraints()
+    stamp = {
+        "portfolio_id": portfolio_id,
+        "portfolio_version_no": portfolio_version_no,
+        # The Phase 4 stamp of the covariance being optimised against, so a
+        # proposal is tied to the exact risk model that produced it rather than to
+        # "the risk screen, some time".
+        "risk_config_hash": state.conventions.config_hash(),
+        "window_start": state.days[0].isoformat() if state.days else "",
+        "window_end": state.days[-1].isoformat() if state.days else "",
+        "observations": state.observations,
+    }
+
+    def no(status: OptimizationStatus, message: str) -> OptimizationProposal:
+        return refusal(objective, status, message, constraints=rules, **stamp)
+
+    # ------------------------------------------------------ is there a model?
+    if not state.is_ok or state.covariance is None:
+        return no(
+            OptimizationStatus.RISK_UNAVAILABLE,
+            state.message
+            or "The risk model for this portfolio is unavailable, so there is "
+            "nothing to optimise against.",
+        )
+
+    # Annualized, once, and everything downstream is on that basis.
+    #
+    # `RiskState.covariance` is periodic — Phase 4's rule is that periodic and
+    # annualized covariance are different types and mixing them is a factor of 252.
+    # This engine mixes exactly that: the expected returns a user types are annual,
+    # and `volatility_of` reports an annualized figure, so a Sharpe ratio built
+    # against the periodic matrix divides an annual excess return by a *daily*
+    # volatility. The first version did, and reported a Sharpe of 5.05 where the
+    # true figure was 0.32 — a factor of sqrt(252), large enough to look like a
+    # different asset class rather than like a bug.
+    #
+    # The optimal weights were unaffected, which is what makes it dangerous:
+    # scaling a covariance by a constant does not move the argmin of a variance or
+    # the argmax of a Sharpe ratio, so every allocation looked right while every
+    # ratio beside it was wrong. `annualize()` is idempotent, so this is safe
+    # whatever basis the caller's state arrived on.
+    covariance = state.covariance.annualize()
+    order = len(state.tickers)
+    if order < 2:
+        return no(
+            OptimizationStatus.UNSUPPORTED_PORTFOLIO,
+            "Optimisation needs at least two holdings. With one, every allocation "
+            "that satisfies the constraints is the same allocation.",
+        )
+
+    measured = validity(covariance)
+    if measured.status is not MatrixStatus.OK:
+        # **A stricter bar than the Risk screen's, deliberately.**
+        #
+        # Phase 4 treats NEAR_SINGULAR as usable, and for reporting it is: the
+        # volatility of a given weight vector is a well-defined number whatever the
+        # matrix's condition. Optimising is a different question. A degenerate
+        # direction is a direction along which the objective does not change, so
+        # the "optimal" weights are arbitrary within it — and arbitrary in a way
+        # that a fourth decimal place of price data will flip, producing a
+        # completely different allocation from the same portfolio tomorrow.
+        #
+        # Reporting a risk figure from such a matrix is honest; proposing a
+        # portfolio from it is not. Measured, never repaired: there is no shrinkage
+        # here and no nearest-PSD projection, because either would return confident
+        # weights describing a covariance nobody supplied.
+        detail = (
+            f"{measured.degenerate_directions} of {order} directions carry no "
+            "independent risk"
+            if measured.degenerate_directions
+            else f"the matrix is {measured.status.value.replace('_', ' ')}"
+        )
+        return no(
+            OptimizationStatus.SINGULAR_COVARIANCE,
+            f"This covariance cannot support an optimisation: {detail}. Along a "
+            "direction with no variance the objective is flat, so the weights "
+            "would be arbitrary — and would change completely on the next price "
+            "update. Nothing here adjusts a matrix to make it solvable. Usually "
+            "this means two holdings move identically over the window, or one has "
+            "no price variation in it.",
+        )
+
+    if state.observations < 2 * order:
+        return no(
+            OptimizationStatus.INSUFFICIENT_HISTORY,
+            f"{state.observations} observations for {order} holdings. A covariance "
+            f"needs at least {2 * order} to be estimated rather than fitted.",
+        )
+
+    # ----------------------------------------------------- what may it change?
+    current = list(state.weights)
+
+    if rules.min_weight > 0.0 and not rules.long_only:
+        # A minimum weight on a book that may hold shorts is a floor on |w|, which
+        # is not a box constraint and cannot be expressed in the feasible set this
+        # solver uses. The first version silently dropped it while
+        # `Constraints.active` went on reporting it as applied — a proposal whose
+        # own stamp asserted a constraint that was never enforced.
+        return no(
+            OptimizationStatus.UNSUPPORTED_PORTFOLIO,
+            "A minimum weight per holding cannot be combined with short positions: "
+            "the minimum would be a floor on position *size*, which is not a range "
+            "of weights and is not something this optimiser can solve. Either set "
+            "long-only, or drop the minimum.",
+        )
+
+    try:
+        box = _box(state, rules)
+    except solver.Infeasible as exc:
+        return no(
+            OptimizationStatus.INFEASIBLE,
+            f"These constraints cannot all be satisfied at once: {exc}.",
+        )
+
+    # Risk parity is defined for a long-only book, and the test is whether the
+    # *feasible set* admits a short — not whether the `long_only` flag is set. A
+    # locked holding takes the weight it already has, whatever the flag says, so a
+    # pinned hedge slipped past the first version of this check and the solver
+    # equalised contributions around a negative coordinate.
+    if objective is Objective.RISK_PARITY and any(low < 0.0 for low in box.lower):
+        return no(
+            OptimizationStatus.UNSUPPORTED_PORTFOLIO,
+            "Risk parity is defined for a long-only book, and these constraints "
+            "allow a short position. A short's risk contribution is negative, and "
+            "making a negative contribution equal to a positive one means "
+            "discarding the sign that says it is a hedge.",
+        )
+
+    expected_vector: list[float] | None = None
+    if objective.needs_expected_returns:
+        if expected is None:
+            return no(
+                OptimizationStatus.MISSING_EXPECTED_RETURNS,
+                "Maximum Sharpe needs an expected return for every holding. This "
+                "system has no expected-return model and will not stand a trailing "
+                "return in for one — a realized return is what happened, not a "
+                "forecast. Supply the assumptions and they will be stamped on the "
+                "result.",
+            )
+        expected_vector = expected.vector(state.tickers)
+        if expected_vector is None:
+            missing = [t for t in state.tickers if t not in expected.values]
+            return no(
+                OptimizationStatus.MISSING_EXPECTED_RETURNS,
+                "No expected return supplied for "
+                + ", ".join(missing[:6])
+                + ("…" if len(missing) > 6 else "")
+                + ". A missing assumption is not a zero one, and filling it in "
+                "would assert that holding returns nothing.",
+            )
+
+    # ------------------------------------------------------------------ solve
+    try:
+        if objective is Objective.MIN_VARIANCE:
+            solution = solver.minimum_variance(covariance, box)
+        elif objective is Objective.RISK_PARITY:
+            budget = [1.0 / order] * order
+            solution = solver.risk_parity(covariance, box, budget)
+        else:
+            assert expected_vector is not None
+            solution = solver.maximum_sharpe(
+                covariance, box, expected_vector, risk_free_rate
+            )
+    except solver.Infeasible as exc:
+        return no(OptimizationStatus.INFEASIBLE, str(exc))
+    except (ValueError, ZeroDivisionError, OverflowError) as exc:
+        return no(
+            OptimizationStatus.SOLVER_FAILED,
+            f"The solver could not produce an allocation: {exc}",
+        )
+
+    proposed = [0.0 if abs(w) < MINIMUM_WEIGHT else w for w in solution.weights]
+
+    if any(not math.isfinite(w) for w in proposed):
+        # A non-finite weight is a solver failure, not a portfolio. Caught here so
+        # it never reaches a payload — Starlette encodes with allow_nan=False and
+        # the result would be a bare 500 rather than a wrong number.
+        return no(
+            OptimizationStatus.SOLVER_FAILED,
+            "The solver produced a weight that is not a number.",
+        )
+
+    warnings: list[str] = []
+    if not solution.converged:
+        warnings.append(
+            f"The solver stopped after {solution.iterations} iterations without "
+            "settling. The allocation below satisfies every constraint but may not "
+            "be the best one available."
+        )
+
+    # ------------------------------------------------- measure both portfolios
+    before_vol = volatility_of(state)
+    # Cash is the residual, exactly as Phase 4 defines it: `1 - Sigma w`. A cash
+    # floor shows up here as a smaller weight total, not as a separate term.
+    after_state = state.with_weights(
+        proposed,
+        cash_weight=1.0 - math.fsum(proposed),
+        derived_from="optimizer",
+    )
+    after_vol = volatility_of(after_state)
+
+    contributions = solver.contributions(proposed, covariance)
+    total_contribution = math.fsum(contributions)
+
+    gross = math.fsum(abs(w) for w in proposed)
+    if rules.leverage_cap is not None and gross > rules.leverage_cap + 1e-9:
+        return no(
+            OptimizationStatus.INFEASIBLE,
+            f"The best allocation found uses {gross:.1%} gross exposure, above the "
+            f"{rules.leverage_cap:.0%} ceiling. Raise the ceiling or relax the "
+            "per-holding bounds.",
+        )
+
+    turnover = 0.5 * math.fsum(abs(p - c) for p, c in zip(proposed, current))
+    if rules.turnover_limit is not None and turnover > rules.turnover_limit + 1e-9:
+        return no(
+            OptimizationStatus.INFEASIBLE,
+            f"Reaching this allocation would turn over {turnover:.1%} of the book, "
+            f"above the {rules.turnover_limit:.1%} limit. Nothing here trims the "
+            "trade list to fit — a partial move to an optimum is not an optimum.",
+        )
+
+    before_return = after_return = before_sharpe = after_sharpe = None
+    if expected_vector is not None:
+        before_return = math.fsum(w * m for w, m in zip(current, expected_vector))
+        after_return = math.fsum(w * m for w, m in zip(proposed, expected_vector))
+        before_sharpe = solver.sharpe_of(current, covariance, expected_vector, risk_free_rate)
+        after_sharpe = solver.sharpe_of(proposed, covariance, expected_vector, risk_free_rate)
+
+    allocations = tuple(
+        Allocation(
+            ticker=ticker,
+            current_weight=current[i],
+            proposed_weight=proposed[i],
+            risk_contribution=contributions[i],
+            risk_share=(
+                contributions[i] / total_contribution
+                if abs(total_contribution) > 1e-15
+                else None
+            ),
+            expected_return=expected_vector[i] if expected_vector else None,
+            locked=ticker in rules.locked,
+        )
+        for i, ticker in enumerate(state.tickers)
+    )
+
+    findings = _findings(
+        objective, allocations, before_vol, after_vol, contributions, rules, turnover
+    )
+
+    return OptimizationProposal(
+        objective=objective,
+        status=OptimizationStatus.OK,
+        allocations=allocations,
+        cash_weight=1.0 - math.fsum(proposed),
+        current_volatility=before_vol,
+        proposed_volatility=after_vol,
+        current_expected_return=before_return,
+        proposed_expected_return=after_return,
+        current_sharpe=before_sharpe,
+        proposed_sharpe=after_sharpe,
+        turnover=turnover,
+        gross_exposure=gross,
+        constraints=rules,
+        return_source=expected.source if expected else None,
+        risk_free_rate=risk_free_rate if expected_vector is not None else None,
+        iterations=solution.iterations,
+        converged=solution.converged,
+        message="",
+        findings=findings,
+        warnings=tuple(warnings),
+        config_hash=config_hash(objective, rules, expected, risk_free_rate, stamp),
+        compute_ms=int((time.perf_counter() - started) * 1000),
+        **stamp,
+    )
+
+
+def _box(state: RiskState, rules: Constraints) -> solver.Box:
+    """Fold every constraint into a box plus one equality.
+
+    A locked holding gets identical bounds at the weight it already has, which is
+    both how it is enforced and why it needs no separate handling anywhere else.
+    """
+    total = 1.0 - rules.cash_floor
+    lower: list[float] = []
+    upper: list[float] = []
+    for i, ticker in enumerate(state.tickers):
+        if ticker in rules.locked:
+            held = state.weights[i]
+            lower.append(held)
+            upper.append(held)
+            continue
+        if rules.long_only:
+            lower.append(max(0.0, rules.min_weight))
+        else:
+            # Symmetric bound when shorts are permitted: the maximum size applies
+            # to a short leg as well as a long one.
+            lower.append(-rules.max_weight)
+        upper.append(rules.max_weight)
+    return solver.Box(tuple(lower), tuple(upper), total)
+
+
+def _findings(
+    objective: Objective,
+    allocations: tuple[Allocation, ...],
+    before: float | None,
+    after: float | None,
+    contributions: list[float],
+    rules: Constraints,
+    turnover: float,
+) -> tuple[dict[str, str], ...]:
+    """Deterministic observations. No free-form prose, no model-written sentences.
+
+    Same rule as every earlier phase: a finding is a code and a fixed sentence
+    built from measured numbers, so two identical runs say identical things and a
+    reader can tell a finding from an opinion.
+    """
+    out: list[dict[str, str]] = []
+
+    if before is not None and after is not None:
+        if after > before:
+            out.append(
+                {
+                    "code": "risk_increased",
+                    "text": (
+                        f"This allocation is more volatile than the current one — "
+                        f"{after:.2%} against {before:.2%}. That is expected when the "
+                        f"objective is not minimum variance."
+                    ),
+                }
+            )
+        elif before - after > 0.0001:
+            out.append(
+                {
+                    "code": "risk_reduced",
+                    "text": (
+                        f"Modeled volatility falls from {before:.2%} to {after:.2%}. "
+                        "Modeled, at fixed weights — not what the book actually did."
+                    ),
+                }
+            )
+
+    if turnover > 0.30:
+        out.append(
+            {
+                "code": "large_turnover",
+                "text": (
+                    f"Reaching this allocation means trading {turnover:.1%} of the "
+                    "book one way. No cost, tax or market-impact estimate is applied "
+                    "to that anywhere in this system."
+                ),
+            }
+        )
+
+    dropped = [a.ticker for a in allocations if a.current_weight != 0 and a.proposed_weight == 0]
+    if dropped:
+        out.append(
+            {
+                "code": "positions_removed",
+                "text": (
+                    f"{len(dropped)} holding(s) go to zero: "
+                    + ", ".join(dropped[:8])
+                    + ("…" if len(dropped) > 8 else "")
+                    + "."
+                ),
+            }
+        )
+
+    at_cap = [
+        a.ticker
+        for a in allocations
+        if not a.locked and abs(a.proposed_weight - rules.max_weight) < 1e-6
+    ]
+    if at_cap:
+        out.append(
+            {
+                "code": "cap_binding",
+                "text": (
+                    f"{len(at_cap)} holding(s) sit exactly on the {rules.max_weight:.0%} "
+                    "cap, so the cap — not the model — chose their size."
+                ),
+            }
+        )
+
+    if objective is Objective.RISK_PARITY and contributions:
+        spread = max(contributions) - min(contributions)
+        scale = max(abs(c) for c in contributions) or 1.0
+        if spread / scale > 0.01:
+            out.append(
+                {
+                    "code": "parity_not_reached",
+                    "text": (
+                        "Risk contributions are not equal — a constraint prevented "
+                        "it. What is shown is the parity solution scaled into the "
+                        "bounds, which is a feasible allocation and not necessarily "
+                        "the closest feasible one to equal risk. It is not risk "
+                        "parity."
+                    ),
+                }
+            )
+
+    return tuple(out)
+
+
+def config_hash(
+    objective: Objective,
+    rules: Constraints,
+    expected: ExpectedReturns | None,
+    risk_free_rate: float,
+    stamp: Mapping[str, object],
+) -> str:
+    """Everything that changes the answer, in one identifier.
+
+    Includes the expected-return *values*, not merely their source: two max-Sharpe
+    runs differing only in an assumption must not share a hash, or the stamp would
+    say two different proposals were the same computation.
+    """
+    payload = {
+        "optimizer_version": OPTIMIZER_VERSION,
+        "objective": objective.value,
+        "constraints": rules.as_dict(),
+        "risk_free_rate": round(risk_free_rate, 10),
+        "expected_source": expected.source.value if expected else None,
+        "expected": (
+            {k: round(v, 10) for k, v in sorted(expected.values.items())}
+            if expected
+            else None
+        ),
+        "risk_config_hash": stamp.get("risk_config_hash", ""),
+        "window": [stamp.get("window_start", ""), stamp.get("window_end", "")],
+        "observations": stamp.get("observations", 0),
+    }
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()[:32]

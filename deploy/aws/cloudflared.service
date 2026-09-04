@@ -1,0 +1,62 @@
+# The Cloudflare tunnel, as a systemd service.
+#
+# `cloudflared service install` writes its own unit. This one is here instead so
+# the tunnel's configuration is reviewable in the repository alongside
+# ramos.service, and so it runs as an unprivileged user rather than root -- the
+# generated unit runs as root, which a process whose whole job is to relay
+# loopback HTTP does not need.
+#
+# The credentials file is NOT in this repository and must never be. It is
+# written by `cloudflared tunnel create` and is a bearer credential for the
+# tunnel. Keep it 0600, owned by the cloudflared user, under /etc/cloudflared.
+
+[Unit]
+Description=Cloudflare Tunnel for Ramos
+Documentation=file:///opt/ramos/docs/deployment-aws.md
+After=network-online.target ramos.service
+Wants=network-online.target
+# Wants=, not Requires=. cloudflared retries the origin on its own, so a tunnel
+# that outlives a brief application restart shows Cloudflare's own 502 rather
+# than dropping the DNS-facing end of the connection entirely.
+Wants=ramos.service
+
+[Service]
+Type=notify
+User=cloudflared
+Group=cloudflared
+
+ExecStart=/usr/bin/cloudflared --no-autoupdate --config /etc/cloudflared/config.yml tunnel run
+
+Restart=on-failure
+RestartSec=5s
+
+# --- hardening -------------------------------------------------------------
+# Reads one config file and one credentials file; opens outbound connections to
+# Cloudflare and to 127.0.0.1:8000. Nothing else.
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+# No capabilities at all: cloudflared binds nothing and listens on no port.
+# `--no-autoupdate` matters here -- the self-updater would try to replace its
+# own binary under a read-only /usr, and the failure is silent. Updates come
+# through the package manager, where they are visible and revertible.
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=cloudflared
+
+[Install]
+WantedBy=multi-user.target

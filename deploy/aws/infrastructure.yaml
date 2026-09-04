@@ -1,0 +1,807 @@
+AWSTemplateFormatVersion: "2010-09-09"
+
+Description: >-
+  Ramos production infrastructure: one EC2 instance behind a Cloudflare Tunnel,
+  a private RDS PostgreSQL instance, and the IAM, KMS and S3 resources they
+  need. No security group permits any inbound connection; the only ways in are
+  the Cloudflare tunnel (to the application) and SSM Session Manager (to a
+  shell), both of which the instance opens outward and neither of which is a
+  listening port.
+
+# =============================================================================
+# READ THIS BEFORE DEPLOYING
+#
+# This template is AUTHORED AND REVIEWED BUT NOT EXECUTED. Nobody has run it.
+# Deploy it into a scratch account or with `aws cloudformation deploy
+# --no-execute-changeset` first and read the change set.
+#
+# WHAT IT DELIBERATELY DOES NOT DO
+#   - It creates no Cloudflare resources. The tunnel, its credential and the
+#     DNS record are made with the `cloudflared` CLI against your Cloudflare
+#     account; there is no AWS API for them.
+#   - It does not put the database password in the template or its outputs.
+#     RDS generates it into a Secrets Manager secret it manages
+#     (ManageMasterUserPassword), and the application's own DATABASE_URL is a
+#     separate SSM parameter you write by hand -- see README.md step 6.
+#   - It creates no NAT Gateway. See the SubnetPublic comment for why the
+#     instance sits in a public subnet with no inbound rules instead.
+#
+# THE ONE THING TO CHECK BEFORE YOU TRUST IT
+#   `AllowedValues` and instance types are region-dependent. db.t4g.micro and
+#   t4g.small exist in every commercial region at time of writing; a Local Zone
+#   or an opt-in region may not have them.
+# =============================================================================
+
+Parameters:
+
+  ProjectName:
+    Type: String
+    Default: ramos
+    Description: Prefix for every resource name and tag.
+    AllowedPattern: "^[a-z][a-z0-9-]{1,20}$"
+
+  VpcCidr:
+    Type: String
+    Default: 10.42.0.0/16
+
+  InstanceType:
+    Type: String
+    Default: t4g.medium
+    Description: >-
+      ARM (Graviton) by default: ~20% cheaper than the x86 equivalent and every
+      wheel in requirements-production.txt publishes an aarch64 manylinux build.
+      VERIFY THAT by running the suite on the instance before cutover; if
+      anything fails to build, t3.medium is the x86 fallback at about $6/month
+      more. 4 GB rather than 2: two uvicorn workers at ~108 MB resident each,
+      several hundred more under a cockpit build, plus the page cache.
+    AllowedValues: [t4g.small, t4g.medium, t4g.large, t3.small, t3.medium, t3.large]
+
+  DBInstanceClass:
+    Type: String
+    Default: db.t4g.micro
+    Description: >-
+      The database is 85 MB and its largest table is 99k price bars. micro is
+      not a compromise at this size. Watch FreeableMemory and step up if the
+      buffer cache stops holding the working set.
+    AllowedValues: [db.t4g.micro, db.t4g.small, db.t4g.medium]
+
+  DBAllocatedStorage:
+    Type: Number
+    Default: 20
+    MinValue: 20
+    # Capped below the hardcoded MaxAllocatedStorage of 100 below. RDS
+    # requires MaxAllocatedStorage > AllocatedStorage, so allowing 200 here let
+    # an operator pick a documented, allowed value that RDS then rejects at
+    # creation -- a stack failure caused by the template's own parameter range.
+    MaxValue: 99
+    Description: GiB. 20 is the gp3 minimum and ~235x the current 85 MB database.
+
+  DBBackupRetentionDays:
+    Type: Number
+    Default: 14
+    MinValue: 7
+    MaxValue: 35
+    Description: >-
+      Enables point-in-time recovery to any second in this window. 0 would
+      disable automated backups entirely, which is why the minimum here is 7
+      rather than 0 -- a template that can be deployed with backups off is a
+      template that eventually is.
+
+  SSHKeyName:
+    Type: String
+    Default: ""
+    Description: >-
+      LEAVE EMPTY. Administration is via SSM Session Manager, which needs no
+      key, no open port and no bastion, and logs every session. A key name here
+      only matters if you also add an inbound rule, which this template does
+      not. It exists so that "we could not get in" never becomes a reason to
+      open port 22 in a hurry.
+
+  LatestAmiIdArm:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/canonical/ubuntu/server/24.04/stable/current/arm64/hvm/ebs-gp3/ami-id
+    Description: >-
+      Ubuntu 24.04 LTS (arm64), resolved at deploy time from the public SSM
+      parameter Canonical publishes. Ubuntu rather than Amazon Linux 2023
+      because 24.04 ships Python 3.12 as the system interpreter, and AL2023
+      ships 3.9 -- below this project's requires-python of 3.11.
+
+  LatestAmiIdX86:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id
+
+  UseArm:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Must agree with InstanceType. t4g.* is ARM; t3.* is x86.
+
+  AlarmEmail:
+    Type: String
+    Default: ""
+    Description: >-
+      Address for CloudWatch alarms. Leave empty to skip the SNS topic. If set,
+      AWS sends a subscription confirmation that MUST be clicked -- an
+      unconfirmed subscription looks configured and delivers nothing.
+
+Conditions:
+  IsArm: !Equals [!Ref UseArm, "true"]
+  HasAlarmEmail: !Not [!Equals [!Ref AlarmEmail, ""]]
+
+Resources:
+
+  # ===========================================================================
+  # Network
+  #
+  # Two private subnets for RDS (a DB subnet group requires two AZs even for a
+  # single-AZ instance) and one public subnet for the application instance.
+  #
+  # WHY THE APPLICATION IS IN A *PUBLIC* SUBNET.
+  #   It needs outbound HTTPS -- to Cloudflare for the tunnel, to
+  #   api.unusualwhales.com for market data, and to the SSM and CloudWatch
+  #   endpoints. A private subnet would need a NAT Gateway at ~$32/month plus
+  #   $0.045/GB, against ~$3.60/month for the public IPv4 this uses instead.
+  #
+  #   "Public subnet" describes the ROUTE TABLE, not reachability. The instance
+  #   has a routable address and NOTHING can reach it: its security group has
+  #   no inbound rule at all, so every unsolicited packet is dropped at the
+  #   hypervisor. cloudflared and the SSM agent both dial out; neither listens.
+  #
+  #   The honest cost of this choice is that the instance has a public address
+  #   at all, so a security-group edit made for some other reason could expose
+  #   it -- whereas in a private subnet it could not be exposed by a
+  #   security-group edit alone. That is the trade, and it is why uvicorn also
+  #   binds 127.0.0.1: two independent controls, not one.
+  # ===========================================================================
+
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Ref VpcCidr
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags: [{Key: Name, Value: !Sub "${ProjectName}-vpc"}]
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags: [{Key: Name, Value: !Sub "${ProjectName}-igw"}]
+
+  AttachGateway:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref InternetGateway
+
+  SubnetPublic:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: !Select [0, !Cidr [!Ref VpcCidr, 4, 8]]
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+      Tags: [{Key: Name, Value: !Sub "${ProjectName}-public-a"}]
+
+  SubnetPrivateA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: !Select [1, !Cidr [!Ref VpcCidr, 4, 8]]
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: false
+      Tags: [{Key: Name, Value: !Sub "${ProjectName}-private-a"}]
+
+  SubnetPrivateB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: !Select [2, !Cidr [!Ref VpcCidr, 4, 8]]
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      MapPublicIpOnLaunch: false
+      Tags: [{Key: Name, Value: !Sub "${ProjectName}-private-b"}]
+
+  RouteTablePublic:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{Key: Name, Value: !Sub "${ProjectName}-rt-public"}]
+
+  RouteDefault:
+    Type: AWS::EC2::Route
+    DependsOn: AttachGateway
+    Properties:
+      RouteTableId: !Ref RouteTablePublic
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  RouteAssocPublic:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref SubnetPublic
+      RouteTableId: !Ref RouteTablePublic
+
+  # The private subnets get NO default route. That is what makes them private,
+  # and it is why the database cannot reach the Internet even if something
+  # inside it tried.
+  RouteTablePrivate:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{Key: Name, Value: !Sub "${ProjectName}-rt-private"}]
+
+  RouteAssocPrivateA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref SubnetPrivateA, RouteTableId: !Ref RouteTablePrivate}
+
+  RouteAssocPrivateB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref SubnetPrivateB, RouteTableId: !Ref RouteTablePrivate}
+
+  # ===========================================================================
+  # Security groups
+  # ===========================================================================
+
+  AppSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: >-
+        Ramos application. NO INBOUND RULES -- this is deliberate and is the
+        whole design. cloudflared dials out to Cloudflare; the SSM agent dials
+        out to Systems Manager. Nothing connects in. Adding an inbound rule
+        here, for any reason, undoes the primary control.
+      VpcId: !Ref Vpc
+      # SecurityGroupIngress is absent, not empty: an empty list and a missing
+      # key behave the same, but the absence reads as intent to a reviewer.
+      SecurityGroupEgress:
+        # DNS. THIS IS NOT OPTIONAL AND ITS ABSENCE IS SILENT.
+        #
+        # Specifying SecurityGroupEgress at all REPLACES the default allow-all
+        # outbound rule. Queries to the Amazon-provided resolver at VPC base+2
+        # are ordinary network flows subject to this security group -- they are
+        # NOT exempt the way 169.254.169.254 is. Without these two rules the
+        # stack deploys cleanly and the instance cannot resolve a single
+        # hostname: apt fails, every curl in bootstrap.sh fails, cloudflared
+        # cannot reach Cloudflare's edge, and the application cannot reach
+        # api.unusualwhales.com. A completely non-functional instance from a
+        # template that reported success.
+        #
+        # TCP as well as UDP: a response larger than 512 bytes falls back to TCP.
+        - IpProtocol: udp
+          FromPort: 53
+          ToPort: 53
+          CidrIp: 0.0.0.0/0
+          Description: DNS to the VPC resolver
+        - IpProtocol: tcp
+          FromPort: 53
+          ToPort: 53
+          CidrIp: 0.0.0.0/0
+          Description: DNS over TCP, for responses above 512 bytes
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+          Description: Cloudflare tunnel, Unusual Whales, SSM, CloudWatch, S3, apt
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+          Description: apt repositories and CRL/OCSP fetches
+        - IpProtocol: udp
+          FromPort: 7844
+          ToPort: 7844
+          CidrIp: 0.0.0.0/0
+          Description: >-
+            cloudflared's QUIC transport. Without this it silently falls back to
+            HTTP/2 over 443 -- which works, and is slower, and gives no signal
+            that it happened.
+        - IpProtocol: tcp
+          FromPort: 7844
+          ToPort: 7844
+          CidrIp: 0.0.0.0/0
+          Description: cloudflared HTTP/2 fallback transport
+      Tags: [{Key: Name, Value: !Sub "${ProjectName}-app-sg"}]
+
+  DBSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: >-
+        PostgreSQL, reachable only from the application security group. Not from
+        a CIDR -- from the security group itself, so it keeps being correct when
+        the instance is replaced and its address changes.
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          SourceSecurityGroupId: !Ref AppSecurityGroup
+          Description: Ramos application
+      Tags: [{Key: Name, Value: !Sub "${ProjectName}-db-sg"}]
+
+  # ===========================================================================
+  # KMS
+  #
+  # A customer-managed key rather than the aws/ebs and aws/rds defaults, for one
+  # reason that matters: an AWS-managed key's policy cannot be edited, so it
+  # cannot be used to deny access. With this key, revoking a compromised role's
+  # decrypt permission is a policy edit rather than a data migration.
+  # Cost: $1/month for the key, plus $0.03 per 10,000 requests.
+  # ===========================================================================
+
+  EncryptionKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: !Sub "${ProjectName} EBS, RDS and S3 encryption"
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AccountRoot
+            Effect: Allow
+            Principal: {AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root"}
+            Action: "kms:*"
+            Resource: "*"
+          # RDS is the one service here that genuinely needs kms:CreateGrant --
+          # it creates grants for its own encrypted-storage machinery. S3 SSE-KMS
+          # and CloudWatch Logs do not use the grant mechanism at all, so they
+          # get the data-key actions only.
+          - Sid: AllowRds
+            Effect: Allow
+            Principal: {Service: rds.amazonaws.com}
+            Action: [kms:Encrypt, kms:Decrypt, kms:ReEncrypt*, kms:GenerateDataKey*, kms:DescribeKey, kms:CreateGrant]
+            Resource: "*"
+            # Without this, another account's RDS instance could name this key's
+            # ARN and ride the service-principal trust -- the confused-deputy
+            # pattern. Low likelihood, one line, and every compliance review
+            # asks for it.
+            Condition:
+              StringEquals: {"aws:SourceAccount": !Ref "AWS::AccountId"}
+          - Sid: AllowS3AndSns
+            Effect: Allow
+            Principal:
+              Service: [s3.amazonaws.com, sns.amazonaws.com, cloudwatch.amazonaws.com, events.amazonaws.com]
+            Action: [kms:Encrypt, kms:Decrypt, kms:ReEncrypt*, kms:GenerateDataKey*, kms:DescribeKey]
+            Resource: "*"
+            Condition:
+              StringEquals: {"aws:SourceAccount": !Ref "AWS::AccountId"}
+          # CloudWatch Logs requires the REGION-SCOPED principal for a
+          # CMK-encrypted log group, not the bare global form. With the wrong
+          # one, AppLogGroup fails to create and the whole stack rolls back.
+          # No SourceAccount condition here: Logs uses `kms:EncryptionContext`
+          # rather than aws:SourceAccount, and adding the wrong condition is how
+          # this statement stops matching at all.
+          - Sid: AllowCloudWatchLogs
+            Effect: Allow
+            Principal: {Service: !Sub "logs.${AWS::Region}.amazonaws.com"}
+            Action: [kms:Encrypt, kms:Decrypt, kms:ReEncrypt*, kms:GenerateDataKey*, kms:DescribeKey]
+            Resource: "*"
+            Condition:
+              ArnLike:
+                "kms:EncryptionContext:aws:logs:arn": !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:*"
+      Tags: [{Key: Name, Value: !Sub "${ProjectName}-key"}]
+
+  EncryptionKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub "alias/${ProjectName}"
+      TargetKeyId: !Ref EncryptionKey
+
+  # ===========================================================================
+  # IAM -- least privilege, resource-scoped
+  # ===========================================================================
+
+  InstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-instance"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ec2.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        # The ONLY AWS-managed policy used. It is what makes Session Manager
+        # work without an open SSH port, and writing an equivalent by hand is
+        # how a console session stops working after an AWS-side API change.
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore"
+      Policies:
+        - PolicyName: read-own-secrets
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [ssm:GetParameter, ssm:GetParameters]
+                # Scoped to this deployment's prefix. NOT ssm:* on "*", which is
+                # read access to every parameter in the account.
+                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${ProjectName}/production/*"
+              - Effect: Allow
+                Action: kms:Decrypt
+                Resource: !GetAtt EncryptionKey.Arn
+                Condition:
+                  StringEquals:
+                    "kms:ViaService": !Sub "ssm.${AWS::Region}.amazonaws.com"
+        - PolicyName: write-own-logs
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents, logs:DescribeLogStreams]
+                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/${ProjectName}/*"
+              - Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: "*"
+                Condition:
+                  StringEquals:
+                    "cloudwatch:namespace": !Sub "${ProjectName}"
+        - PolicyName: backup-bucket
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # Put and list only. No GetObject and no DeleteObject: an instance
+              # that can read its own backups is an instance an attacker reads
+              # every tenant's data from without touching the database, and one
+              # that can delete them is one step from ransomware. Restores are
+              # performed by an operator, not by the application host.
+              #
+              # NOTE for anyone tempted to add GetObject: `s3api head-object`
+              # needs it -- HeadObject has no separate IAM action and is
+              # authorised by s3:GetObject. That is why backup-logical.sh
+              # verifies its upload with `list-objects-v2`, which returns the
+              # object's Size and needs only ListBucket. Keeping the control
+              # cost one different CLI call, not a compromise.
+              - Effect: Allow
+                Action: s3:PutObject
+                # Prefix-scoped. If the Bloomberg master workbook ever lands in
+                # this bucket under decision N1, an unrelated grant here must
+                # not silently become write access to that data path too.
+                Resource: !Sub "${BackupBucket.Arn}/postgres/*"
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt BackupBucket.Arn
+                Condition:
+                  StringLike: {"s3:prefix": "postgres/*"}
+              - Effect: Allow
+                Action: [kms:GenerateDataKey, kms:Encrypt]
+                Resource: !GetAtt EncryptionKey.Arn
+      Tags: [{Key: Name, Value: !Sub "${ProjectName}-instance"}]
+
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref InstanceRole]
+
+  # ===========================================================================
+  # S3 -- logical backups and, if Option A is chosen, the Bloomberg master
+  # ===========================================================================
+
+  BackupBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub "${ProjectName}-backups-${AWS::AccountId}-${AWS::Region}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID: !GetAtt EncryptionKey.Arn
+            BucketKeyEnabled: true
+      VersioningConfiguration: {Status: Enabled}
+      OwnershipControls:
+        Rules: [{ObjectOwnership: BucketOwnerEnforced}]
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-old-logical-dumps
+            Status: Enabled
+            Prefix: postgres/
+            ExpirationInDays: 90
+            NoncurrentVersionExpirationInDays: 30
+          - Id: abort-incomplete-uploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload: {DaysAfterInitiation: 7}
+      Tags: [{Key: Name, Value: !Sub "${ProjectName}-backups"}]
+
+  BackupBucketTlsOnly:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref BackupBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyPlaintextTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt BackupBucket.Arn
+              - !Sub "${BackupBucket.Arn}/*"
+            Condition:
+              Bool: {"aws:SecureTransport": false}
+
+  # ===========================================================================
+  # RDS PostgreSQL
+  # ===========================================================================
+
+  DBSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: !Sub "${ProjectName} private subnets"
+      SubnetIds: [!Ref SubnetPrivateA, !Ref SubnetPrivateB]
+
+  DBParameterGroup:
+    Type: AWS::RDS::DBParameterGroup
+    Properties:
+      Description: !Sub "${ProjectName} PostgreSQL 17"
+      Family: postgres17
+      Parameters:
+        # Refuse any connection that is not TLS. The application's DATABASE_URL
+        # additionally sets sslmode=verify-full, which is the half that checks
+        # the certificate -- this half stops a misconfigured client connecting
+        # in the clear at all. Both are needed: either alone is bypassable by
+        # the other end.
+        rds.force_ssl: "1"
+        # Log every DDL and every statement that takes over a second. Not
+        # `all`: this database's ordinary read path is chatty and full
+        # statement logging on a t4g.micro costs more than it tells you.
+        log_statement: "ddl"
+        log_min_duration_statement: "1000"
+        log_connections: "1"
+        log_disconnections: "1"
+
+  Database:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Snapshot
+    UpdateReplacePolicy: Snapshot
+    Properties:
+      DBInstanceIdentifier: !Sub "${ProjectName}-production"
+      DBName: ramos
+      Engine: postgres
+      # MAJOR version only. The development machine runs 17.11, so 17 is the
+      # line whose migrations and FORCE RLS behaviour are already proven.
+      #
+      # Deliberately not pinned to a minor: RDS offers a different set of minor
+      # versions in each region and retires them over time, so an exact pin is
+      # a deploy that fails in one region and works in another, for a reason
+      # nothing in the template explains. Given "17", RDS selects its current
+      # default minor and AutoMinorVersionUpgrade keeps it there. A MAJOR
+      # upgrade remains a deliberate act, which is the property worth having.
+      EngineVersion: "17"
+      DBInstanceClass: !Ref DBInstanceClass
+      AllocatedStorage: !Ref DBAllocatedStorage
+      MaxAllocatedStorage: 100
+      StorageType: gp3
+      StorageEncrypted: true
+      KmsKeyId: !GetAtt EncryptionKey.Arn
+
+      MasterUsername: ramos_master
+      # RDS generates the password into a Secrets Manager secret it owns and
+      # rotates. It is never in this template, never in an output, and never in
+      # the CloudFormation event log. This is the ONE place Secrets Manager is
+      # used, because RDS integrates with it directly and nothing else does.
+      ManageMasterUserPassword: true
+      MasterUserSecret: {KmsKeyId: !GetAtt EncryptionKey.Arn}
+
+      DBSubnetGroupName: !Ref DBSubnetGroup
+      VPCSecurityGroups: [!GetAtt DBSecurityGroup.GroupId]
+      DBParameterGroupName: !Ref DBParameterGroup
+
+      # The single most important line in this template.
+      PubliclyAccessible: false
+
+      # Single-AZ. Multi-AZ doubles the database cost for automatic failover;
+      # this is an internal tool for one firm whose stated recovery need is a
+      # verified restore, not seconds of downtime. Point-in-time recovery gives
+      # the durability; Multi-AZ would give availability. Say which you are
+      # buying. Flip to true when someone can state the outage cost.
+      MultiAZ: false
+
+      BackupRetentionPeriod: !Ref DBBackupRetentionDays
+      PreferredBackupWindow: "03:00-04:00"
+      PreferredMaintenanceWindow: "sun:04:30-sun:05:30"
+      CopyTagsToSnapshot: true
+      DeletionProtection: true
+
+      AutoMinorVersionUpgrade: true
+      EnableCloudwatchLogsExports: [postgresql, upgrade]
+      EnablePerformanceInsights: true
+      PerformanceInsightsRetentionPeriod: 7
+      PerformanceInsightsKMSKeyId: !GetAtt EncryptionKey.Arn
+      Tags: [{Key: Name, Value: !Sub "${ProjectName}-production"}]
+
+  # ===========================================================================
+  # EC2
+  # ===========================================================================
+
+  AppInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !If [IsArm, !Ref LatestAmiIdArm, !Ref LatestAmiIdX86]
+      InstanceType: !Ref InstanceType
+      IamInstanceProfile: !Ref InstanceProfile
+      SubnetId: !Ref SubnetPublic
+      SecurityGroupIds: [!GetAtt AppSecurityGroup.GroupId]
+      # NOTE: `ProjectName` is used for resource names and the CloudWatch
+      # namespace, but two files outside this template hardcode "ramos" --
+      # `cloudwatch-agent.json`'s namespace and `fetch-secrets.sh`'s
+      # RAMOS_SSM_PREFIX default. Changing ProjectName without also editing
+      # those gives silent alarms and an application that cannot find its
+      # secrets. Both are overridable (the script reads RAMOS_SSM_PREFIX from
+      # the unit), but neither is derived automatically.
+      #
+      # KeyName is deliberately ABSENT. Administration is SSM Session Manager,
+      # which needs no key and no open port. An instance with no key pair
+      # cannot be reached by SSH even if a security-group rule were added by
+      # mistake, which makes the absence a control rather than an omission.
+      # `SSHKeyName` is accepted as a parameter and intentionally unused -- see
+      # its description.
+      Monitoring: true
+      BlockDeviceMappings:
+        - DeviceName: /dev/sda1
+          Ebs:
+            VolumeSize: 30
+            VolumeType: gp3
+            Encrypted: true
+            KmsKeyId: !GetAtt EncryptionKey.Arn
+            DeleteOnTermination: true
+      MetadataOptions:
+        # IMDSv2 required. IMDSv1 answers an unauthenticated GET, so any
+        # server-side request forgery in the application returns the instance
+        # role's credentials. This is the single highest-value EC2 setting.
+        HttpTokens: required
+        HttpPutResponseHopLimit: 1
+        HttpEndpoint: enabled
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          # Minimal first boot. The real provisioning is deploy/aws/bootstrap.sh,
+          # run by an operator over SSM, because a user-data script that fails
+          # halfway leaves an instance that looks up and is not -- and its
+          # output goes to a console log nobody reads.
+          set -euxo pipefail
+          apt-get update
+          apt-get install -y unzip curl ca-certificates
+          echo "ramos: base image ready. Connect with SSM and run bootstrap.sh." \
+            > /etc/motd
+      Tags:
+        - {Key: Name, Value: !Sub "${ProjectName}-app"}
+        - {Key: Backup, Value: daily}
+
+  # ===========================================================================
+  # Monitoring
+  # ===========================================================================
+
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Condition: HasAlarmEmail
+    Properties:
+      TopicName: !Sub "${ProjectName}-alarms"
+      KmsMasterKeyId: !Ref EncryptionKey
+      Subscription: [{Protocol: email, Endpoint: !Ref AlarmEmail}]
+
+  AlarmInstanceStatus:
+    Type: AWS::CloudWatch::Alarm
+    Condition: HasAlarmEmail
+    Properties:
+      AlarmName: !Sub "${ProjectName}-instance-unhealthy"
+      AlarmDescription: EC2 or system status check failing for 2 minutes.
+      Namespace: AWS/EC2
+      MetricName: StatusCheckFailed
+      Dimensions: [{Name: InstanceId, Value: !Ref AppInstance}]
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref AlarmTopic]
+
+  AlarmDiskSpace:
+    Type: AWS::CloudWatch::Alarm
+    Condition: HasAlarmEmail
+    Properties:
+      AlarmName: !Sub "${ProjectName}-disk-nearly-full"
+      AlarmDescription: >-
+        Root volume above 85%. Published by the CloudWatch agent, so this alarm
+        treats missing data as breaching -- an agent that stopped reporting is
+        itself the thing worth knowing about.
+      Namespace: !Ref ProjectName
+      MetricName: disk_used_percent
+      # WITHOUT THESE THE ALARM IS PERMANENTLY IN ALARM.
+      #
+      # A CloudWatch alarm with no Dimensions binds to the zero-dimension
+      # signature of the metric name, which the agent never publishes -- it
+      # emits InstanceId (append_dimensions) plus the disk plugin's own path.
+      # No data point ever arrives, TreatMissingData: breaching fires on the
+      # first evaluation, and it never clears. A "disk nearly full" email that
+      # arrives every day from day one is one nobody reads on the day the disk
+      # is actually full.
+      #
+      # Verify against a real agent before trusting it: the disk plugin's
+      # dimension set varies with the config, and the alarm must match it
+      # exactly. `aws cloudwatch list-metrics --namespace ramos` shows what is
+      # really being published.
+      Dimensions:
+        - {Name: InstanceId, Value: !Ref AppInstance}
+        - {Name: path, Value: "/"}
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 85
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref AlarmTopic]
+
+  AlarmDbStorage:
+    Type: AWS::CloudWatch::Alarm
+    Condition: HasAlarmEmail
+    Properties:
+      AlarmName: !Sub "${ProjectName}-db-storage-low"
+      Namespace: AWS/RDS
+      MetricName: FreeStorageSpace
+      Dimensions: [{Name: DBInstanceIdentifier, Value: !Ref Database}]
+      Statistic: Minimum
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 2000000000
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref AlarmTopic]
+
+  AlarmDbCpu:
+    Type: AWS::CloudWatch::Alarm
+    Condition: HasAlarmEmail
+    Properties:
+      AlarmName: !Sub "${ProjectName}-db-cpu-high"
+      Namespace: AWS/RDS
+      MetricName: CPUUtilization
+      Dimensions: [{Name: DBInstanceIdentifier, Value: !Ref Database}]
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 3
+      Threshold: 80
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+
+  AppLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/${ProjectName}/app"
+      RetentionInDays: 30
+      KmsKeyId: !GetAtt EncryptionKey.Arn
+
+Outputs:
+
+  InstanceId:
+    Description: Connect with `aws ssm start-session --target <this>`
+    Value: !Ref AppInstance
+
+  DatabaseEndpoint:
+    Description: >-
+      Host for DATABASE_URL. Reachable only from the app security group.
+    Value: !GetAtt Database.Endpoint.Address
+
+  DatabaseMasterSecretArn:
+    Description: >-
+      The RDS-managed master password. Read it with
+      `aws secretsmanager get-secret-value --secret-id <this>` when creating the
+      ramos_owner / ramos_app / ramos_backup roles. It is NOT the credential the
+      application uses.
+    Value: !GetAtt Database.MasterUserSecret.SecretArn
+
+  BackupBucketName:
+    Value: !Ref BackupBucket
+
+  KmsKeyArn:
+    Value: !GetAtt EncryptionKey.Arn
+
+  SsmParameterPrefix:
+    Description: Where fetch-secrets.sh looks. Create the three parameters here.
+    Value: !Sub "/${ProjectName}/production"

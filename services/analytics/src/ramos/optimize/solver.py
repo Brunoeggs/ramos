@@ -1,0 +1,491 @@
+"""The numerical core of the optimizer. Pure, no numpy, no new dependency.
+
+Three objectives, one feasible set. The feasible set is the interesting part:
+every constraint the optimizer supports — per-security bounds, long-only, a cash
+floor, locked holdings, a leverage ceiling — reduces to a box `l ≤ w ≤ u` plus one
+equality `Σw = T`. That is a set with an exact projection, computable by bisection
+on a single Lagrange multiplier, and having an exact projection is what lets a
+plain projected-gradient method be trusted here: every iterate is *feasible*, not
+merely converging toward feasibility, so a run that is stopped early still returns
+a portfolio that honours its constraints rather than one that nearly does.
+
+**Why not a solver library.** The brief permits adding one and warns against a
+hand-written substitute for a well-tested dependency (§54). scipy is already an
+declared dependency of this project, and unused by every engine — Phases 2 to 7
+are builtin floats throughout, for a documented reason: a numpy scalar survives
+every arithmetic check in this codebase and then fails at `json.dumps`. Reaching
+for `scipy.optimize` here would put the one numerical path that produces a
+*proposal* on a different substrate from the risk model it is optimizing against,
+and would convert `Metric.of`'s finite-check into a type check nobody wrote.
+
+The problems are also small: an optimizer here runs over the holdings of one
+portfolio — eight in the book this was built against, tens at most. The measured
+cost is in the methodology. The formulations below are standard and each is
+checked against an independently-derived closed form in
+`test_optimizer_numerics.py`, which is the answer to "how do you know the
+hand-written one is right".
+
+**No repair, anywhere.** A covariance that `risk.matrix.validity` calls unusable
+is refused, not shrunk toward one that would solve. A constraint set with no
+feasible point is reported infeasible, not relaxed until it has one. Both are
+Phase 4 rules and Phase 8 does not get an exemption from them because its output
+looks like advice.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Sequence
+from dataclasses import dataclass
+
+from ramos.risk.matrix import RiskMatrix
+
+#: Feasibility slack. A weight vector whose sum is within this of its target is
+#: treated as summing exactly; below it the difference is float noise rather than
+#: a portfolio decision.
+TOLERANCE = 1e-10
+
+#: Bisection steps for the projection. Each halves the bracket, so 100 takes a
+#: bracket of any realistic width below 1e-28 — far past the point where the
+#: result stops changing in double precision.
+PROJECTION_STEPS = 100
+
+#: Iteration ceilings. Reached rather than exceeded means "did not converge",
+#: which is a reported status and never a returned answer.
+MAX_GRADIENT_STEPS = 5000
+MAX_COORDINATE_SWEEPS = 1000
+
+#: Convergence: the largest single-weight move in one iteration.
+CONVERGENCE = 1e-12
+
+#: Ceiling on the descent step.
+#:
+#: Without one, `step *= 1.6` on every successful iteration compounds without
+#: bound: about fifteen hundred consecutive successes take it past the largest
+#: representable float, and `inf * 0.5` is still `inf` — so the backtracking loop
+#: then evaluates the same clamped vertex sixty times and can never probe a
+#: smaller step. If that vertex failed to improve, the method concluded "no
+#: downhill step of any size exists" and reported convergence at a point it had
+#: never properly examined.
+#:
+#: The weaker form matters more than the overflow: sixty halvings recover a factor
+#: of 2^60, so a step that has ballooned further than that beyond the locally
+#: appropriate scale cannot be brought back inside one iteration. A ceiling keeps
+#: the whole range reachable.
+MAX_STEP = 1e6
+
+
+class Infeasible(ValueError):
+    """The constraint set contains no point. Raised, never quietly relaxed."""
+
+
+@dataclass(frozen=True, slots=True)
+class Box:
+    """`l ≤ w ≤ u`, and `Σw = total`. The whole feasible set.
+
+    Every supported constraint folds into this. A locked holding is a bound whose
+    lower and upper are equal; long-only is a lower bound of zero; a cash floor is
+    a total below one.
+
+    A leverage ceiling is the exception: it bounds the sum of *magnitudes*, which is
+    not a box constraint. For a long-only book it is implied by the total; for a
+    long/short one it is checked after solving, in `optimize.engine`, which refuses
+    the proposal as infeasible rather than trimming it to fit.
+    """
+
+    lower: tuple[float, ...]
+    upper: tuple[float, ...]
+    total: float = 1.0
+
+    def __post_init__(self) -> None:
+        if len(self.lower) != len(self.upper):
+            raise ValueError("bounds must be the same length")
+        for low, high in zip(self.lower, self.upper):
+            if not (math.isfinite(low) and math.isfinite(high)):
+                raise ValueError("bounds must be finite")
+            if low > high + TOLERANCE:
+                raise Infeasible(
+                    f"a minimum weight of {low:.4f} is above its maximum of {high:.4f}"
+                )
+        if math.fsum(self.lower) > self.total + TOLERANCE:
+            raise Infeasible(
+                f"the minimum weights total {math.fsum(self.lower):.4f}, "
+                f"which is more than the {self.total:.4f} available to allocate"
+            )
+        if math.fsum(self.upper) < self.total - TOLERANCE:
+            raise Infeasible(
+                f"the maximum weights total {math.fsum(self.upper):.4f}, "
+                f"which cannot reach the {self.total:.4f} that must be allocated"
+            )
+
+    @property
+    def order(self) -> int:
+        return len(self.lower)
+
+    def start(self) -> list[float]:
+        """A feasible starting point: the lower bounds, with the remainder spread.
+
+        Spread proportionally to the headroom each holding has, so the start is
+        interior wherever the box allows it. Starting at a vertex is legal and
+        makes the first few gradient steps do nothing but walk off it.
+        """
+        weights = list(self.lower)
+        room = [u - l for l, u in zip(self.lower, self.upper)]
+        slack = self.total - math.fsum(weights)
+        headroom = math.fsum(room)
+        if slack > 0 and headroom > 0:
+            for i, r in enumerate(room):
+                weights[i] += slack * (r / headroom)
+        return project(weights, self)
+
+
+def project(weights: Sequence[float], box: Box) -> list[float]:
+    """The closest feasible point to `weights`, in the Euclidean sense.
+
+    Solves `min ‖w − v‖²` subject to `l ≤ w ≤ u`, `Σw = total`. The solution has
+    the form `w_i = clamp(v_i − θ, l_i, u_i)` for one scalar θ, and `Σw(θ)` is
+    non-increasing in θ — so θ is found by bisection, exactly, in a fixed number
+    of steps. This is a standard result and it is what makes every iterate
+    feasible rather than approximately so.
+    """
+    if box.order == 0:
+        return []
+
+    def clamped(theta: float) -> list[float]:
+        return [
+            min(max(v - theta, low), high)
+            for v, low, high in zip(weights, box.lower, box.upper)
+        ]
+
+    # Bracket θ. The extremes are wide enough that every weight is pinned to one
+    # bound or the other, which is where the sum is monotone and the root is caught.
+    span = max(
+        (abs(v) for v in weights), default=1.0
+    ) + max((abs(v) for v in box.upper), default=1.0) + max(
+        (abs(v) for v in box.lower), default=1.0
+    ) + 1.0
+    low, high = -span, span
+
+    for _ in range(PROJECTION_STEPS):
+        mid = 0.5 * (low + high)
+        if math.fsum(clamped(mid)) > box.total:
+            low = mid
+        else:
+            high = mid
+    return clamped(0.5 * (low + high))
+
+
+# --------------------------------------------------------------- matrix helpers
+
+
+def _cells(matrix: RiskMatrix) -> tuple[tuple[float, ...], ...]:
+    return matrix.cells
+
+
+def variance(weights: Sequence[float], cells: Sequence[Sequence[float]]) -> float:
+    """`wᵀΣw`, with `math.fsum` for the accumulation.
+
+    The same reason every other total in this codebase uses it: a naive sum over a
+    thirty-position covariance accumulates rounding that shows up in the last
+    digits of a volatility, and a volatility is compared against another one.
+    """
+    return math.fsum(
+        weights[i] * math.fsum(cells[i][j] * weights[j] for j in range(len(weights)))
+        for i in range(len(weights))
+    )
+
+
+def marginal(weights: Sequence[float], cells: Sequence[Sequence[float]]) -> list[float]:
+    """`Σw` — the gradient of `½wᵀΣw`, and the vector every risk contribution is built from."""
+    return [
+        math.fsum(cells[i][j] * weights[j] for j in range(len(weights)))
+        for i in range(len(weights))
+    ]
+
+
+# ------------------------------------------------------------- projected gradient
+
+
+@dataclass(frozen=True, slots=True)
+class Solution:
+    weights: tuple[float, ...]
+    iterations: int
+    converged: bool
+    objective: float
+
+
+def _descend(
+    box: Box,
+    start: Sequence[float],
+    value,
+    gradient,
+    *,
+    max_steps: int = MAX_GRADIENT_STEPS,
+) -> Solution:
+    """Projected gradient descent with a backtracking step.
+
+    Each iterate is projected back onto the feasible set, so feasibility is a
+    property of every step rather than of the limit. The backtracking guarantees
+    the objective never increases, which means a run that hits the iteration
+    ceiling returns the best feasible point it found rather than wherever it
+    happened to stop.
+    """
+    w = list(start)
+    f = value(w)
+    step = 1.0
+    iterations = 0
+
+    for iterations in range(1, max_steps + 1):
+        g = gradient(w)
+        moved = False
+        # Backtrack until the step actually improves. Twenty halvings takes the
+        # step below 1e-6 of its start; past that the move is smaller than the
+        # convergence threshold anyway.
+        for _ in range(60):
+            trial = project([wi - step * gi for wi, gi in zip(w, g)], box)
+            ft = value(trial)
+            if ft <= f:
+                shift = max(abs(a - b) for a, b in zip(trial, w)) if w else 0.0
+                w, f = trial, ft
+                moved = True
+                if shift < CONVERGENCE:
+                    return Solution(tuple(w), iterations, True, f)
+                # Accelerate while it keeps working, up to a ceiling. See MAX_STEP.
+                step = min(step * 1.6, MAX_STEP)
+                break
+            step *= 0.5
+        if not moved:
+            # No downhill step anywhere between the current size and 2^-60 of it.
+            # For a convex objective that is a stationary point, which is the
+            # minimum. For a non-convex one it is a stationary point and nothing
+            # more, which is why `maximum_sharpe` checks its own answer rather than
+            # trusting this flag — see the caller.
+            return Solution(tuple(w), iterations, True, f)
+
+    return Solution(tuple(w), iterations, False, f)
+
+
+# ------------------------------------------------------------- minimum variance
+
+
+def minimum_variance(covariance: RiskMatrix, box: Box) -> Solution:
+    """Minimise `wᵀΣw` over the feasible set.
+
+    Convex whenever Σ is positive semi-definite, which `risk.matrix.validity`
+    measures and the caller checks before arriving here. The gradient is `2Σw`.
+    """
+    cells = _cells(covariance)
+    return _descend(
+        box,
+        box.start(),
+        lambda w: variance(w, cells),
+        lambda w: [2.0 * m for m in marginal(w, cells)],
+    )
+
+
+def unconstrained_minimum_variance(covariance: RiskMatrix) -> list[float] | None:
+    """The closed form `Σ⁻¹1 / (1ᵀΣ⁻¹1)`, for cross-checking the iterative result.
+
+    Not the production path — it honours no constraint at all, so it can and does
+    return short positions in a long-only request. It exists because a
+    hand-written optimizer needs something independent to be checked against, and
+    an analytic solution derived a different way is the strongest available check.
+    Used by the tests and by `engine` as a sanity assertion when the box turns out
+    not to bind.
+    """
+    from ramos.scenarios.linalg import solve
+
+    order = len(covariance.tickers)
+    ones = [[1.0] for _ in range(order)]
+    solved = solve([list(row) for row in covariance.cells], ones)
+    if solved is None:
+        return None
+    raw = [row[0] for row in solved]
+    total = math.fsum(raw)
+    if abs(total) < TOLERANCE:
+        return None
+    return [v / total for v in raw]
+
+
+# ----------------------------------------------------------------- risk parity
+
+
+def risk_parity(covariance: RiskMatrix, box: Box, budget: Sequence[float]) -> Solution:
+    """Equalise risk contributions, by cyclical coordinate descent.
+
+    Solves the convex surrogate `min ½wᵀΣw − Σ bᵢ ln wᵢ`, whose stationary point
+    has `wᵢ(Σw)ᵢ ∝ bᵢ` — which *is* the equal-contribution condition, since CCTRᵢ
+    is `wᵢ(Σw)ᵢ / σₚ` and σₚ is common to every holding. Each coordinate has a
+    closed-form update: holding the others fixed, the objective in `wᵢ` is
+    `½σᵢᵢwᵢ² + awᵢ − bᵢ ln wᵢ` with `a = Σ_{j≠i} σᵢⱼwⱼ`, whose positive root is
+
+        wᵢ = (−a + √(a² + 4σᵢᵢbᵢ)) / (2σᵢᵢ)
+
+    so the inner step is exact rather than a line search, and the sweep converges
+    quickly.
+
+    **Long-only, and it says so.** The log barrier requires `wᵢ > 0`; risk parity
+    with shorts is not a well-posed problem — a negative contribution can be made
+    equal to a positive one only by ignoring its sign, which is precisely the
+    Phase 4 error of taking absolute values to tidy a chart. `engine` refuses the
+    request rather than solving a different one.
+    """
+    cells = _cells(covariance)
+    order = box.order
+
+    # Start on the ray, not in the box. The surrogate is scale-free — its solution
+    # is a direction, and the sum constraint picks the point along it — so the
+    # descent runs unnormalised and is scaled once at the end.
+    #
+    # The first version rescaled and re-projected on *every* sweep, which fought
+    # the coordinate updates: each sweep moved a weight to its exact conditional
+    # optimum and the rescale immediately moved it somewhere else, so the largest
+    # per-sweep move never settled and the loop ran to its ceiling. It still
+    # returned equal contributions on two assets, which is how it looked correct;
+    # on four correlated assets it returned a spread of 1.8e-2 and a negative
+    # contribution, which is a portfolio nobody asked for.
+    # A coordinate whose bounds pin it — a locked holding — is held at that value
+    # throughout rather than updated and then clamped at the end. Updating it and
+    # projecting afterwards computes the parity of a book that does not exist and
+    # then moves away from it; freezing it computes the parity of the free
+    # holdings *given* the pinned one, which is the question actually being asked.
+    pinned = {
+        i: box.lower[i]
+        for i in range(order)
+        if box.upper[i] - box.lower[i] < TOLERANCE
+    }
+    free = [i for i in range(order) if i not in pinned]
+
+    weights = [pinned.get(i, 1.0 / order) for i in range(order)]
+    iterations = 0
+    converged = False
+
+    for iterations in range(1, MAX_COORDINATE_SWEEPS + 1):
+        largest = 0.0
+        for i in free:
+            own = cells[i][i]
+            if own <= 0.0:
+                # A holding with no variance of its own has no risk to equalise.
+                # Left where it is rather than driven to a bound by a divide.
+                continue
+            others = math.fsum(
+                cells[i][j] * weights[j] for j in range(order) if j != i
+            )
+            root = math.sqrt(others * others + 4.0 * own * budget[i])
+            updated = (-others + root) / (2.0 * own)
+            largest = max(largest, abs(updated - weights[i]))
+            weights[i] = updated
+        if largest < CONVERGENCE:
+            converged = True
+            break
+
+    # Scale the free coordinates to fill whatever the pinned ones leave.
+    pinned_total = math.fsum(pinned.values())
+    free_total = math.fsum(weights[i] for i in free)
+    room = box.total - pinned_total
+    if free_total <= TOLERANCE or room <= 0.0:
+        return Solution(tuple(box.start()), iterations, False, 0.0)
+
+    scaled = [
+        pinned[i] if i in pinned else weights[i] * room / free_total
+        for i in range(order)
+    ]
+    placed = project(scaled, box)
+
+    # Whether the box moved the answer. It matters: risk parity subject to a
+    # binding weight cap is not risk parity, and the caller has to be able to say
+    # so rather than presenting unequal contributions as equal ones.
+    bound = max(abs(a - b) for a, b in zip(scaled, placed)) if order else 0.0
+    return Solution(
+        tuple(placed),
+        iterations,
+        converged and bound < 1e-9,
+        variance(placed, cells),
+    )
+
+
+def contributions(weights: Sequence[float], covariance: RiskMatrix) -> list[float]:
+    """CCTR per holding: `wᵢ(Σw)ᵢ / σₚ`. Signed, exactly as Phase 4 defines it."""
+    cells = _cells(covariance)
+    total = variance(weights, cells)
+    if total <= 0.0:
+        return [0.0] * len(weights)
+    sigma = math.sqrt(total)
+    return [w * m / sigma for w, m in zip(weights, marginal(weights, cells))]
+
+
+# ------------------------------------------------------------------ max Sharpe
+
+
+def maximum_sharpe(
+    covariance: RiskMatrix,
+    box: Box,
+    expected: Sequence[float],
+    risk_free: float,
+) -> Solution:
+    """Maximise `(wᵀμ − r_f) / √(wᵀΣw)` over the feasible set.
+
+    Descends on the negative Sharpe ratio. The ratio is not convex in `w`, but it
+    is quasi-concave on the half-space where the excess return is positive, and
+    the projection keeps every iterate feasible — so the descent finds the
+    maximum whenever one exists inside the constraints.
+
+    `expected` is supplied by the caller and never derived here. There is no
+    expected-return model anywhere in this codebase, deliberately (§46, and the
+    Phase 7 rule that a realized CAGR is what happened rather than what will), so
+    this function takes the assumption as an argument and the engine refuses to
+    run it without one.
+    """
+    cells = _cells(covariance)
+
+    def negative_sharpe(w: Sequence[float]) -> float:
+        var = variance(w, cells)
+        if var <= 0.0:
+            return 0.0
+        return -(math.fsum(wi * mi for wi, mi in zip(w, expected)) - risk_free) / math.sqrt(var)
+
+    def gradient(w: Sequence[float]) -> list[float]:
+        var = variance(w, cells)
+        if var <= 0.0:
+            return [0.0] * len(w)
+        sigma = math.sqrt(var)
+        excess = math.fsum(wi * mi for wi, mi in zip(w, expected)) - risk_free
+        sigma_w = marginal(w, cells)
+        # d/dw of -(μᵀw - rf)/σ  =  -μ/σ + (μᵀw - rf)·Σw/σ³
+        return [
+            -mu / sigma + excess * sw / (sigma**3)
+            for mu, sw in zip(expected, sigma_w)
+        ]
+
+    solution = _descend(box, box.start(), negative_sharpe, gradient)
+
+    # The Sharpe ratio is quasi-concave only where the excess return is positive,
+    # and `box.start()` knows nothing about `expected` — it is built from the
+    # bounds alone, so a descent can begin in, or wander into, the region where
+    # that guarantee does not hold. `_descend` reports a stationary point as
+    # converged because for a convex objective the two are the same thing; here
+    # they are not.
+    #
+    # So the answer is checked rather than trusted: outside the quasi-concave
+    # region the point may be a local stationary point rather than the maximum,
+    # and `converged=False` is what carries that to the caller, which turns it
+    # into a warning on the proposal.
+    excess = math.fsum(w * m for w, m in zip(solution.weights, expected)) - risk_free
+    if excess <= 0.0:
+        return Solution(
+            solution.weights, solution.iterations, False, solution.objective
+        )
+    return solution
+
+
+def sharpe_of(
+    weights: Sequence[float],
+    covariance: RiskMatrix,
+    expected: Sequence[float],
+    risk_free: float,
+) -> float | None:
+    var = variance(weights, _cells(covariance))
+    if var <= 0.0:
+        return None
+    excess = math.fsum(w * m for w, m in zip(weights, expected)) - risk_free
+    return excess / math.sqrt(var)

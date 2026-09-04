@@ -73,10 +73,20 @@ def build_return_series(
             flags.append("source_already_total_return")
         else:
             if not allow_unknown_basis:
+                # Worded for a reader, because this message is not only a
+                # developer's. `build_state` surfaces a refused analysis into
+                # `cockpit.warnings`, which the model screen renders as a callout
+                # and the workbook writes into `Export Details` — so this string
+                # reaches a client-facing sheet. It used to end "pass
+                # allow_unknown_basis=True", which put a Python keyword argument
+                # in front of an advisor and tripped the suite's own
+                # no-snake-case-in-visible-text rule. The caller's escape hatch is
+                # still there and still documented in this function's signature;
+                # it just is not the sentence shown to somebody who cannot use it.
                 raise QuarantinedSeriesError(
-                    f"{ticker}: adjustment basis is UNKNOWN, so a total-return series "
-                    "cannot be built safely. Resolve via reconciliation or pass "
-                    "allow_unknown_basis=True to accept a price-return series."
+                    f"{ticker}: the adjustment basis could not be determined, so a "
+                    "total-return series cannot be built safely. Reconcile this "
+                    "security's basis before analysing a portfolio that holds it."
                 )
             flags.append("unknown_basis_downgraded_to_price_return")
             target_basis = AdjustmentBasis.PRICE_RETURN

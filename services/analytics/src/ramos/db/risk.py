@@ -1,0 +1,448 @@
+"""Reads and writes for the Phase 4 tables: ETF holdings and volatility statistics.
+
+Both tables were declared by the Phase 0 schema — including
+`etf_holding_summary.residual_weight`, which exists precisely because finding 04
+established that the vendor truncates holdings at 250 rows. Neither table had a
+writer until Phase 4; this module is it. No DDL is added.
+
+Batched like `db/analytics.py`: one query per concern over a ticker list, never one
+per security. A portfolio holding three funds should cost three rows of work, not
+three round trips per screen render.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+from collections.abc import Iterable, Mapping, Sequence
+from datetime import date
+from typing import Any
+from uuid import UUID
+
+from ramos.risk.forward import VolatilityPoint
+from ramos.risk.lookthrough import Constituent, FundHoldings
+
+log = logging.getLogger(__name__)
+
+
+# ============================================================ ETF holdings
+
+
+def upsert_country_weights(
+    conn: Any,
+    etf_security_id: UUID,
+    rows: Sequence[Mapping[str, object]],
+    *,
+    as_of: date,
+) -> int:
+    """Store one fund's published country weights, as published.
+
+    Nothing is filtered, aliased or renormalised on the way in. The vendor mixes
+    aggregate rows (`Other`, `Cash`, `N/A`) into the same array as real countries
+    and the array does not always sum to one; which of that is usable is
+    `marketdata.geography`'s decision, made at read time so it can be changed
+    without a re-fetch and so the stored rows keep saying what the vendor said.
+
+    Replace rather than merge, for the reason `upsert_etf_holdings` gives one
+    function up: a country the newer response dropped would otherwise survive
+    beside the ones that replaced it, and the sum this table is read for would be
+    a blend of two fetches.
+    """
+    conn.execute(
+        "DELETE FROM etf_country_weight WHERE etf_security_id = %s AND as_of = %s",
+        (etf_security_id, as_of),
+    )
+    written = 0
+    seen: set[str] = set()
+    for row in rows or ():
+        if not isinstance(row, Mapping):
+            continue
+        name = row.get("country")
+        if name is None:
+            continue
+        label = " ".join(str(name).split())
+        if not label:
+            continue
+        try:
+            weight = float(row.get("weight"))  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(weight) or weight <= 0.0:
+            continue
+        # The primary key is (security, as_of, country) and the vendor has been
+        # seen to repeat a label. Summing here rather than letting the insert
+        # conflict keeps the stored total equal to the published total.
+        if label in seen:
+            conn.execute(
+                "UPDATE etf_country_weight SET weight = weight + %s"
+                " WHERE etf_security_id = %s AND as_of = %s AND country = %s",
+                (weight, etf_security_id, as_of, label),
+            )
+            continue
+        conn.execute(
+            "INSERT INTO etf_country_weight (etf_security_id, as_of, country, weight)"
+            " VALUES (%s, %s, %s, %s)",
+            (etf_security_id, as_of, label, weight),
+        )
+        seen.add(label)
+        written += 1
+    return written
+
+
+def country_weights(
+    conn: Any, tickers: Sequence[str]
+) -> dict[str, list[dict[str, object]]]:
+    """`{ticker: [{"country": ..., "weight": ...}]}` from the newest as-of held.
+
+    Newest per fund, independently: two funds refreshed on different days each
+    report their own latest rather than being forced onto a shared date, which
+    would drop whichever was fetched earlier.
+    """
+    wanted = sorted({t.upper() for t in tickers})
+    if not wanted:
+        return {}
+    rows = conn.execute(
+        """
+        SELECT s.ticker, w.country, w.weight
+          FROM security s
+          JOIN LATERAL (
+                SELECT max(as_of) AS as_of
+                  FROM etf_country_weight
+                 WHERE etf_security_id = s.id
+          ) latest ON latest.as_of IS NOT NULL
+          JOIN etf_country_weight w
+            ON w.etf_security_id = s.id AND w.as_of = latest.as_of
+         WHERE upper(s.ticker) = ANY(%s)
+         ORDER BY s.ticker, w.weight DESC
+        """,
+        (wanted,),
+    ).fetchall()
+    out: dict[str, list[dict[str, object]]] = {}
+    for ticker, country, weight in rows:
+        out.setdefault(str(ticker).upper(), []).append(
+            {"country": country, "weight": float(weight)}
+        )
+    return out
+
+
+def upsert_etf_holdings(
+    conn: Any, etf_security_id: UUID, holdings: FundHoldings
+) -> int:
+    """Store one fund's composition and its residual, for one as-of date.
+
+    The summary row is written even when it is unflattering — especially then.
+    `disclosed_weight` and `residual_weight` are what the vendor actually returned
+    and what it did not, and storing the second is the whole reason the table has
+    that column.
+    """
+    if holdings.as_of is None:
+        log.warning("%s holdings carry no as-of date; not stored", holdings.ticker)
+        return 0
+
+    # Replace rather than merge. `ON CONFLICT DO UPDATE` alone leaves behind any
+    # constituent from an earlier fetch of the same `as_of` that the newer
+    # response dropped, while the summary row beside it is overwritten in full —
+    # so the rows would say one thing about the fund and the aggregate another.
+    conn.execute(
+        "DELETE FROM etf_holding WHERE etf_security_id = %s AND as_of = %s",
+        (etf_security_id, holdings.as_of),
+    )
+
+    written = 0
+    for constituent in holdings.constituents:
+        conn.execute(
+            """
+            INSERT INTO etf_holding (
+                etf_security_id, as_of, constituent_ticker,
+                constituent_security_id, weight, shares, sector_raw
+            )
+            VALUES (
+                %s, %s, %s,
+                (SELECT id FROM security WHERE ticker = %s),
+                %s, NULL, %s
+            )
+            ON CONFLICT (etf_security_id, as_of, constituent_ticker) DO UPDATE SET
+                weight = EXCLUDED.weight,
+                sector_raw = EXCLUDED.sector_raw,
+                constituent_security_id = EXCLUDED.constituent_security_id
+            """,
+            (
+                etf_security_id,
+                holdings.as_of,
+                constituent.ticker,
+                constituent.ticker,
+                constituent.weight,
+                constituent.sector_raw or None,
+            ),
+        )
+        written += 1
+
+    conn.execute(
+        """
+        INSERT INTO etf_holding_summary (
+            etf_security_id, as_of, disclosed_count, reported_count,
+            disclosed_weight, residual_weight
+        )
+        VALUES (%s,%s,%s,%s,%s,%s)
+        ON CONFLICT (etf_security_id, as_of) DO UPDATE SET
+            disclosed_count = EXCLUDED.disclosed_count,
+            reported_count = EXCLUDED.reported_count,
+            disclosed_weight = EXCLUDED.disclosed_weight,
+            residual_weight = EXCLUDED.residual_weight
+        """,
+        (
+            etf_security_id,
+            holdings.as_of,
+            holdings.disclosed_count,
+            holdings.reported_count,
+            holdings.disclosed_weight,
+            holdings.residual_weight,
+        ),
+    )
+    return written
+
+
+def load_fund_holdings(
+    conn: Any, tickers: Sequence[str]
+) -> dict[str, FundHoldings]:
+    """The most recent stored composition for each named fund, in two queries.
+
+    A fund with no stored rows is simply absent from the result, which the
+    look-through layer reads as opaque — the honest state, and different from a
+    fund whose composition is known to be empty.
+    """
+    wanted = sorted({t.upper() for t in tickers})
+    if not wanted:
+        return {}
+
+    summaries = conn.execute(
+        """
+        SELECT DISTINCT ON (s.ticker)
+               s.ticker, h.as_of, h.disclosed_count, h.reported_count,
+               h.disclosed_weight, h.residual_weight
+        FROM etf_holding_summary h
+        JOIN security s ON s.id = h.etf_security_id
+        WHERE s.ticker = ANY(%s)
+        ORDER BY s.ticker, h.as_of DESC
+        """,
+        (wanted,),
+    ).fetchall()
+    if not summaries:
+        return {}
+
+    latest = {row[0]: row[1] for row in summaries}
+
+    rows = conn.execute(
+        """
+        SELECT s.ticker, h.as_of, h.constituent_ticker, h.weight, h.sector_raw,
+               c.asset_type
+        FROM etf_holding h
+        JOIN security s ON s.id = h.etf_security_id
+        LEFT JOIN security c ON c.id = h.constituent_security_id
+        WHERE s.ticker = ANY(%s)
+        ORDER BY s.ticker, h.weight DESC
+        """,
+        (wanted,),
+    ).fetchall()
+
+    grouped: dict[str, list[Constituent]] = {}
+    for ticker, as_of, constituent, weight, sector_raw, asset_type in rows:
+        # Only the as-of the summary named. A fund re-fetched on a later date has
+        # rows for both, and mixing two snapshots would double-count.
+        if latest.get(ticker) != as_of:
+            continue
+        grouped.setdefault(ticker, []).append(
+            Constituent(
+                ticker=constituent,
+                weight=float(weight or 0.0),
+                sector_raw=sector_raw or "",
+                kind=(asset_type or "stock"),
+            )
+        )
+
+    out: dict[str, FundHoldings] = {}
+    for ticker, as_of, disclosed_count, reported_count, disclosed, residual in summaries:
+        constituents = tuple(grouped.get(ticker, ()))
+        out[ticker] = FundHoldings(
+            ticker=ticker,
+            as_of=as_of,
+            constituents=constituents,
+            disclosed_weight=float(disclosed or 0.0),
+            residual_weight=float(residual or 0.0),
+            reported_count=int(reported_count) if reported_count is not None else None,
+            disclosed_count=int(disclosed_count or 0),
+            available=bool(constituents),
+            note="",
+        )
+    return out
+
+
+# ============================================================ volatility
+
+
+def upsert_volatility(
+    conn: Any, security_id: UUID, points: Sequence[VolatilityPoint]
+) -> int:
+    """Store an implied/realized volatility series for one security.
+
+    A point whose realized leg has not completed yet is stored with a NULL
+    realized volatility rather than skipped: the implied figure for that day is
+    real and current, and it is the most useful part of the series. What must not
+    happen is a zero standing in for the missing realized number.
+    """
+    if not points:
+        return 0
+    written = 0
+    for point in points:
+        conn.execute(
+            """
+            INSERT INTO volatility_stat (
+                security_id, day, implied_volatility, realized_volatility,
+                iv_rank, implied_move, variance_risk_premium
+            )
+            VALUES (%s,%s,%s,%s,%s,%s,%s)
+            ON CONFLICT (security_id, day) DO UPDATE SET
+                implied_volatility = EXCLUDED.implied_volatility,
+                realized_volatility = EXCLUDED.realized_volatility,
+                iv_rank = EXCLUDED.iv_rank,
+                implied_move = EXCLUDED.implied_move,
+                variance_risk_premium = EXCLUDED.variance_risk_premium
+            """,
+            (
+                security_id,
+                point.day,
+                point.implied,
+                point.realized,
+                point.iv_rank,
+                point.implied_move,
+                point.variance_risk_premium,
+            ),
+        )
+        written += 1
+    return written
+
+
+def load_volatility(
+    conn: Any, tickers: Sequence[str], *, limit_days: int = 400
+) -> dict[str, list[VolatilityPoint]]:
+    """Stored volatility series for each named security, in one query."""
+    wanted = sorted({t.upper() for t in tickers})
+    if not wanted:
+        return {}
+
+    rows = conn.execute(
+        """
+        SELECT s.ticker, v.day, v.implied_volatility, v.realized_volatility,
+               v.iv_rank, v.implied_move, v.variance_risk_premium
+        FROM volatility_stat v
+        JOIN security s ON s.id = v.security_id
+        WHERE s.ticker = ANY(%s)
+        ORDER BY s.ticker, v.day
+        """,
+        (wanted,),
+    ).fetchall()
+
+    out: dict[str, list[VolatilityPoint]] = {}
+    for ticker, day, implied, realized, rank, move, premium in rows:
+        out.setdefault(ticker, []).append(
+            VolatilityPoint(
+                day=day,
+                implied=float(implied) if implied is not None else None,
+                realized=float(realized) if realized is not None else None,
+                iv_rank=float(rank) if rank is not None else None,
+                implied_move=float(move) if move is not None else None,
+                variance_risk_premium=(
+                    float(premium) if premium is not None else None
+                ),
+            )
+        )
+    for ticker in out:
+        out[ticker] = out[ticker][-limit_days:]
+    return out
+
+
+def security_ids(conn: Any, tickers: Iterable[str]) -> dict[str, UUID]:
+    """Ticker to uuid, in one query. Used by the ingest paths."""
+    wanted = sorted({t.upper() for t in tickers})
+    if not wanted:
+        return {}
+    rows = conn.execute(
+        "SELECT ticker, id FROM security WHERE ticker = ANY(%s)", (wanted,)
+    ).fetchall()
+    return {row[0]: row[1] for row in rows}
+
+
+def etf_tickers(conn: Any, tickers: Iterable[str]) -> list[str]:
+    """Which of these securities the master says are funds."""
+    wanted = sorted({t.upper() for t in tickers})
+    if not wanted:
+        return []
+    rows = conn.execute(
+        """
+        SELECT ticker FROM security
+        WHERE ticker = ANY(%s) AND asset_type IN ('etf','fund')
+        ORDER BY ticker
+        """,
+        (wanted,),
+    ).fetchall()
+    return [row[0] for row in rows]
+
+
+def holdings_coverage(conn: Any) -> list[dict[str, Any]]:
+    """What look-through data is stored, for the data-spine surface."""
+    rows = conn.execute(
+        """
+        SELECT s.ticker, h.as_of, h.disclosed_count, h.reported_count,
+               h.disclosed_weight, h.residual_weight
+        FROM etf_holding_summary h
+        JOIN security s ON s.id = h.etf_security_id
+        ORDER BY s.ticker, h.as_of DESC
+        """
+    ).fetchall()
+    return [
+        {
+            "ticker": row[0],
+            "as_of": row[1],
+            "disclosed_count": row[2],
+            "reported_count": row[3],
+            "disclosed_weight": float(row[4] or 0.0),
+            "residual_weight": float(row[5] or 0.0),
+        }
+        for row in rows
+    ]
+
+
+# The vendor quotes an expense ratio as a **percent** — SPY comes back as
+# '0.0945', meaning 9.45 basis points. Stored as a fraction, because every other
+# rate in this schema is one and a column that held two conventions would be read
+# wrong by whichever caller guessed second. Storing the vendor's number unchanged
+# would report SPY as charging 9.45% a year, a hundredfold error that looks
+# exactly like a calculation.
+#:
+#: Verified against the three funds this database holds: SPY 0.0945%, QQQ 0.20%,
+#: IWM 0.19% — all three the published figure.
+MAX_EXPENSE_PERCENT = 5.0
+
+
+def record_expense_ratio(conn: Any, security_id: Any, raw: Any) -> float | None:
+    """Store one fund's expense ratio, converting percent to a fraction.
+
+    Returns the stored fraction, or None when the vendor sent nothing usable. A
+    value outside `(0, MAX_EXPENSE_PERCENT]` is refused rather than clamped: a
+    negative fee and a 40% fee are both signals that the field means something
+    other than what this function assumes, and guessing which would produce a
+    confident number describing nothing.
+    """
+    if raw is None:
+        return None
+    try:
+        percent = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(percent) or percent <= 0.0 or percent > MAX_EXPENSE_PERCENT:
+        return None
+    fraction = percent / 100.0
+    conn.execute(
+        "UPDATE security SET expense_ratio = %s WHERE id = %s", (fraction, security_id)
+    )
+    return fraction

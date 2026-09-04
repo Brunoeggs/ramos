@@ -254,6 +254,27 @@ matrix with explicit, displayed parameters. Vendor betas may be shown as a cross
      any multi-asset portfolio. Load-bearing for honest comparisons.
   3. `delisting_date` → survivorship-bias handling.
 
+#### 3.4.1 ⚠️ Share-class symbols use a different form here than in candles
+
+The two endpoints do not agree on punctuation for share classes:
+
+| Endpoint | Berkshire class B |
+|---|---|
+| `/api/stock/{ticker}/ohlc/1d` | `BRK.B` — a dot, and the only form that returns bars |
+| `/api/companies/listings` | `BRK-B` — a dash |
+
+Verified: the listings directory contains `BRK-A` and `BRK-B` and no dotted variant
+(14,319 symbols, all with an `ipo_date`). A direct dictionary lookup therefore misses
+**every share class** and silently leaves `ipo_date` NULL — which is not cosmetic, since
+that date is the floor of the common history window for any portfolio holding one.
+
+Symptom to watch for: one security in a basket with a NULL `ipo_date` while every other
+name resolves. That is what surfaced this — BRK.B was the only NULL out of nine.
+
+Handled by `pipeline.securities.listing_for`, which tries the symbol as given, then the
+dash form, then the dot form. Applies to any `.`/`-` class suffix (BF.B, BRK.B, …), not
+just Berkshire.
+
 ---
 
 ## 4. ETF look-through

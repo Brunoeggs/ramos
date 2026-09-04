@@ -1,0 +1,1479 @@
+"""The Scenarios screen: what happened, what if, and what if the model changes.
+
+Presentation only. Every number arrives from `pipeline.scenarios`, which is the
+same payload the JSON routes serve.
+
+**Observed and modeled are separated by the layout, not by a tooltip.** The three
+scenario kinds are three tabs, each result carries a badge naming its evidence in
+words, and the badge sits in the result area rather than beside a control. §55 is
+explicit that this must not depend on hovering, and the reason is plain: a reader
+who takes a modeled shock for a measured one has been told something false by the
+interface, and no tooltip they did not open can have corrected it.
+
+**A replay draws a path; a shock does not.** An instantaneous shock has no history
+between today and itself, and a line drawn across that gap would be a picture of an
+interpolation nobody computed. The shock result gets a table of moves instead,
+because that is what it actually knows.
+
+**Direct and propagated moves never share styling.** A user's assumption and the
+model's inference from it are different kinds of claim, and the security table
+marks each row with which it is.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+from collections.abc import Mapping, Sequence
+from typing import Any
+from urllib.parse import quote
+
+from fastapi import APIRouter, Query, Request
+from fastapi.responses import HTMLResponse
+
+from ramos.api import charts
+from ramos.api import design as d
+from ramos.api import workspace
+from ramos.api.design import esc
+
+log = logging.getLogger(__name__)
+
+router = APIRouter(tags=["screens"])
+
+#: The rail row this screen marks. Phase 9 moved every model-scoped screen
+#: under Models, so the row it lights is Models rather than a row of its own —
+#: the screen's own position is carried by the workspace navigation and the
+#: breadcrumb, which name the model as well as the section.
+SECTION = "models"
+
+#: Machine statuses as sentences. A screen printing `insufficient_coverage` has
+#: leaked storage detail into prose.
+_STATUS_LABEL = {
+    "available": "complete",
+    "partial_coverage": "partial coverage",
+    "insufficient_coverage": "not enough coverage",
+    "insufficient_history": "no history",
+    "ill_conditioned": "cannot be solved",
+    "invalid_matrix": "not a valid matrix",
+    "invalid_scenario": "scenario not valid",
+    "missing_security": "security not held",
+    "unsupported": "not supported",
+    "engine_error": "could not be computed",
+}
+
+#: The evidence badge. Words first, colour second — and the words are the whole
+#: point of the badge, so they are never abbreviated to fit.
+_EVIDENCE = {
+    "observed": ("pos", "Observed historical replay"),
+    "assumed": ("info", "Assumed scenario"),
+    "modeled": ("warn", "Modeled scenario"),
+}
+
+_MOVE_SOURCE = {
+    "direct": ("info", "direct"),
+    "propagated": ("warn", "propagated"),
+    "unchanged": ("quiet", "unchanged"),
+    "unavailable": ("quiet", "not available"),
+}
+
+_TABS = (
+    ("historical", "Historical"),
+    ("shock", "Custom shock"),
+    ("stress", "Stress"),
+)
+
+
+def _conn():
+    from ramos.db.engine import session
+
+    return session()
+
+
+def _label(status: str | None) -> str:
+    return _STATUS_LABEL.get(status or "", "not available")
+
+
+def _evidence_badge(evidence: str | None) -> str:
+    """The single most important label on this screen, stated in words."""
+    tone, text = _EVIDENCE.get(evidence or "", ("quiet", "Not available"))
+    return f'<span class="evidence {tone}">{esc(text)}</span>'
+
+
+# ==================================================================== controls
+
+
+def _current_attr(on: bool) -> str:
+    """`aria-current="page"`, or nothing.
+
+    Extracted from the f-string it used to sit inside: a backslash in an f-string
+    expression is PEP 701 syntax, meaning Python 3.12, and a SyntaxError on the
+    3.11 floor this project declares in pyproject.toml.
+    """
+    return ' aria-current="page"' if on else ""
+
+
+def _tabs(current: str, portfolio_id: str) -> str:
+    """Plain links, so the tabs work with scripting off and are bookmarkable."""
+    items = "".join(
+        f'<a class="seg-item{" on" if key == current else ""}" '
+        f'href="{d.workspace_action("/scenarios", "/scenarios")}'
+        f'?portfolio={esc(portfolio_id)}&amp;mode={key}"'
+        f"{_current_attr(key == current)}>{esc(label)}</a>"
+        for key, label in _TABS
+    )
+    return f'<nav class="segmented" aria-label="Scenario kind">{items}</nav>'
+
+
+def _selector(portfolios: list[dict[str, Any]], current: str, mode: str) -> str:
+    # Phase 9: suppressed inside a model workspace — the rail and the breadcrumb
+    # already name the model, and a second selector lets one page disagree with
+    # itself about which model its figures belong to.
+    if workspace.active() is not None:
+        return ""
+    if len(portfolios) < 2:
+        return ""
+    # `aria-current` as well as the filled style: which portfolio is selected was
+    # carried by colour alone, so a reader who cannot see the fill had no way to
+    # tell which of these links they were already on.
+    return "".join(
+        f'<a class="btn sm{" primary" if str(p["id"]) == current else ""}" '
+        f'href="/scenarios?portfolio={esc(str(p["id"]))}&amp;mode={esc(mode)}"'
+        + (' aria-current="page"' if str(p["id"]) == current else "")
+        + f">{esc(p['name'])}</a>"
+        for p in portfolios
+    )
+
+
+# ===================================================================== the path
+
+
+def _path_chart(payload: dict[str, Any]) -> str:
+    """The replayed wealth path.
+
+    The SVG idiom `api/analytics.py` and `api/comparison.py` already use — a
+    polyline over a 100x40 viewBox, no library, computed points rather than a
+    smoothed impression of them. A third near-identical copy rather than a shared
+    primitive, matching what those two screens do today; factoring all three into
+    `design.py` would touch two working screens for no behaviour change.
+    """
+    path = payload.get("path") or []
+    days = payload.get("path_days") or []
+    if len(path) < 2:
+        return ""
+
+    low, high = min(path), max(path)
+    span = (high - low) or 1.0
+    n = len(path) - 1
+
+    def y(v: float) -> float:
+        return 38 - (v - low) / span * 34
+
+    line = " ".join(f"{i / n * 100:.3f},{y(v):.3f}" for i, v in enumerate(path))
+    area = f"0,40 {line} 100,40"
+    base = (
+        f'<line class="base" x1="0" y1="{y(1.0):.3f}" x2="100" y2="{y(1.0):.3f}"/>'
+        if low <= 1.0 <= high
+        else ""
+    )
+    trough = min(range(len(path)), key=lambda i: path[i])
+
+    start_day = days[0] if days else ""
+    end_day = days[-1] if days else ""
+    return (
+        '<div class="series">'
+        '<div class="series-head">'
+        f'<span class="series-now">{d.pct(path[-1] - 1.0)}</span>'
+        f'<span class="series-when">value of 1.00 invested at the window\'s start '
+        f"&middot; {d.day(end_day)}</span></div>"
+        '<svg viewBox="0 0 100 40" preserveAspectRatio="none" role="img" '
+        f'aria-label="Replayed value from {d.day(start_day)} to {d.day(end_day)}, '
+        f'lowest {low:.3f} and ending at {path[-1]:.3f}">'
+        f'<polygon class="area" points="{area}"/>{base}'
+        f'<polyline class="line" points="{line}"/>'
+        "</svg>"
+        '<div class="series-scale">'
+        f"<span>{d.day(start_day)}</span>"
+        f"<span>lowest {low:.3f}"
+        + (f" on {d.day(days[trough])}" if days else "")
+        + "</span>"
+        f"<span>ended {path[-1]:.3f}</span>"
+        f"<span>{d.day(end_day)}</span></div></div>"
+    )
+
+
+# ================================================================ replay result
+
+
+def _replay(payload: dict[str, Any], definition: dict[str, Any]) -> str:
+    window = definition.get("window") or {}
+    status = payload.get("status")
+
+    head = (
+        _evidence_badge(payload.get("evidence"))
+        + '<p class="evidence-note">These are measured returns from stored history. '
+        "They describe how the holdings in this portfolio <em>today</em> behaved over "
+        "that period — not what the portfolio held at the time, and not a forecast.</p>"
+    )
+
+    if status not in ("available", "partial_coverage"):
+        return d.section(
+            head
+            + d.callout(
+                esc(payload.get("note") or "This window could not be replayed."),
+                tone="warn",
+                icon_name="alert",
+            )
+            + _coverage_table(payload),
+            heading=window.get("name") or "Replay",
+            meta=f'<span class="chip quiet">{esc(_label(status))}</span>',
+        )
+
+    cumulative = payload.get("cumulative_return")
+    cells = [
+        d.figure(
+            "Return over the window",
+            d.pct(cumulative),
+            tone="neg" if (cumulative or 0) < 0 else "pos",
+            lead=True,
+            note="measured",
+        ),
+        d.figure("Deepest fall", d.pct(payload.get("max_drawdown")), tone="neg"),
+        d.figure("Worst session", d.pct(payload.get("worst_day"))),
+        d.figure("Best session", d.pct(payload.get("best_day"))),
+        d.figure("Volatility then", d.pct(payload.get("volatility"))),
+        d.figure(
+            "Sessions",
+            d.count(payload.get("sessions")),
+            note=(
+                f"of {payload.get('expected_sessions')}"
+                if payload.get("window_narrowed")
+                else ""
+            ),
+        ),
+    ]
+
+    warnings = "".join(
+        d.callout(esc(w), tone="warn", icon_name="alert")
+        for w in payload.get("warnings", [])
+    )
+
+    findings = "".join(
+        "<li>"
+        f"<b>{esc(f['text'])}</b>"
+        + (f'<span class="metric-why">{esc(f["detail"])}</span>' if f.get("detail") else "")
+        + "</li>"
+        for f in payload.get("findings", [])
+    )
+
+    return d.section(
+        head
+        + d.figures(cells)
+        + _path_chart(payload)
+        + warnings
+        + (f'<ul class="findings">{findings}</ul>' if findings else "")
+        + _coverage_table(payload)
+        + _contribution_table(payload),
+        heading=window.get("name") or "Replay",
+        meta=(
+            f'<span class="chip quiet">{esc(_label(status))}</span>'
+            f'<span class="meta-dates">{esc(payload.get("effective_start") or "")}'
+            f" to {esc(payload.get('effective_end') or '')}</span>"
+        ),
+        note=esc(window.get("rationale") or ""),
+    )
+
+
+# ==================================================== the benchmark comparison
+
+
+#: How many comparison subjects the screen offers. One model plus three
+#: benchmarks, matching `pipeline.scenarios.MAX_SCENARIO_SUBJECTS` -- and the cap
+#: is about the chart rather than the engine, which takes any number. Past four
+#: lines on one pair of axes a reader stops being able to follow any of them.
+MAX_COMPARISONS = 3
+
+
+def _names(items: Sequence[str]) -> str:
+    """A readable list. Two names get "and"; more get commas and a final "and".
+
+    A local copy. `pipeline.scenarios` has its own for its own sentences, and a
+    screen reaching into a pipeline's private helper is a coupling that outlives
+    whatever made it convenient.
+    """
+    items = list(items)
+    if not items:
+        return ""
+    if len(items) == 1:
+        return items[0]
+    if len(items) == 2:
+        return f"{items[0]} and {items[1]}"
+    return f"{', '.join(items[:-1])} and {items[-1]}"
+
+
+def _comparison_controls(
+    portfolio_id: str,
+    scenario_key: str,
+    chosen: Sequence[str],
+    offered: Sequence[Mapping[str, Any]],
+) -> str:
+    """Which benchmarks are on the chart, and how to change them.
+
+    Real links carrying the whole selection in the query string, never a control
+    that needs scripting. So the page works with JavaScript off, every state is
+    bookmarkable, and the back button does what a reader expects -- the rule
+    `api/stats.py`'s own selectors already follow.
+
+    Each offered benchmark is a toggle: on the chart, its link removes it; off, its
+    link adds it. One link per benchmark rather than an add menu plus a remove
+    button, because a toggle cannot get into a state where the two disagree.
+    """
+    if not offered:
+        return ""
+
+    picked = list(chosen)
+
+    def href(keys: Sequence[str]) -> str:
+        parts = [f"portfolio={quote(portfolio_id)}", "mode=historical",
+                 f"scenario={quote(scenario_key)}"]
+        parts += [f"benchmark={quote(k)}" for k in keys]
+        return "/scenarios?" + "&amp;".join(parts)
+
+    chips = []
+    for item in offered:
+        key = str(item["key"])
+        on = key in picked
+        if on:
+            wanted = [k for k in picked if k != key]
+            verb = "Remove"
+        else:
+            # Silently ignoring a click past the cap would look broken. The link
+            # is rendered as disabled instead, with the reason on it.
+            if len(picked) >= MAX_COMPARISONS:
+                chips.append(
+                    f'<span class="chip quiet" '
+                    f'title="The chart carries {MAX_COMPARISONS} comparisons. '
+                    f'Remove one to add another.">{esc(str(item["name"]))}</span>'
+                )
+                continue
+            wanted = picked + [key]
+            verb = "Add"
+        chips.append(
+            # `aria-current`, not `aria-pressed` -- see the note in
+            # `api/stats.py::_perf_subjects`. A link cannot carry a button state.
+            f'<a class="chip{" on" if on else ""}" href="{href(wanted)}"'
+            + (' aria-current="true"' if on else "")
+            + f'>{esc(str(item["name"]))}'
+            f'<span class="u-sr"> — {verb} this comparison</span></a>'
+        )
+
+    return (
+        '<div class="cmp-pick">'
+        '<span class="cmp-pick-label">Compare to</span>'
+        f'<div class="cmp-pick-set">{"".join(chips)}</div>'
+        "</div>"
+    )
+
+
+def _unavailable_subject(subject: Mapping[str, Any]) -> str:
+    """A subject with no line, named, with its coverage and the holdings to blame.
+
+    §1 of the brief asks for exactly this and it is worth saying why it matters: a
+    model missing from a chart looks identical to a model nobody asked for. The
+    coverage figure and the tickers turn "nothing here" into "this much of the
+    book existed, and these are the holdings that did not".
+
+    **Nothing is normalized or proxied to fill the gap.** The holdings named below
+    had not listed; substituting an index for them would produce a line that looks
+    like a measurement and is not one.
+    """
+    gross = subject.get("coverage_gross")
+    late = subject.get("late_holdings") or []
+    lines = []
+    if gross is not None:
+        lines.append(
+            f'<p class="cov-line"><b>{esc(d.pct(gross))}</b> of gross exposure '
+            f"had history over this window.</p>"
+        )
+    if late:
+        names = _names([str(x) for x in late])
+        one = len(late) == 1
+        # `late_total` is the true count and `late_holdings` is capped at eight.
+        # Naming eight of eleven and stopping reads as "these are the holdings",
+        # which is the same silent-truncation defect the ribbon diagram's own
+        # `hidden_holdings` exists to avoid.
+        total = int(subject.get("late_total") or len(late))
+        more = (
+            f" {esc(d.count(total - len(late)))} more are not named here."
+            if total > len(late)
+            else ""
+        )
+        lines.append(
+            f'<p class="cov-line">{esc(names)} had not yet listed, so '
+            f"{'it' if one else 'they'} cannot be replayed.{more}</p>"
+        )
+    why = str(subject.get("why") or "")
+    if why:
+        lines.append(f'<p class="cov-line quiet">{esc(why)}</p>')
+    return (
+        '<div class="cov-out">'
+        f'<p class="cov-head">{esc(str(subject.get("label") or "This model"))}'
+        f' &middot; <span class="cov-tag">replay unavailable</span></p>'
+        + "".join(lines)
+        + "</div>"
+    )
+
+
+#: The comparison rows, and what each one is. Only fields the scenario engine
+#: actually produces -- §9 of the brief -- so nothing here can be a figure this
+#: system does not hold.
+_SUMMARY_ROWS: tuple[tuple[str, str, str], ...] = (
+    ("cumulative_return", "Scenario return", "pct"),
+    ("max_drawdown", "Max drawdown", "pct"),
+    ("worst_day", "Worst session", "pct"),
+    ("volatility", "Volatility, annualized", "pct"),
+    ("trough_day", "Trough", "day"),
+    ("recovered_on", "Regained the level", "day"),
+    ("sessions", "Sessions", "count"),
+    ("coverage_gross", "Gross coverage", "pct"),
+)
+
+
+def _comparison_summary(subjects: Sequence[Mapping[str, Any]]) -> str:
+    """One column per subject, one row per figure. A table, not a row of cards.
+
+    Cards were the first shape and were wrong for this: eight figures across four
+    subjects is thirty-two cards, and the comparison a reader wants is *along* a
+    row. A dense table is also what this dashboard is already made of.
+    """
+    drawn = [s for s in subjects if s.get("points")]
+    if len(drawn) < 2:
+        return ""
+
+    head = (
+        "<tr><th>Figure</th>"
+        + "".join(
+            f'<th class="num">{esc(str(s["label"]))}</th>' for s in drawn
+        )
+        + "</tr>"
+    )
+    body = []
+    for field, label, kind in _SUMMARY_ROWS:
+        cells = []
+        for s in drawn:
+            value = s.get(field)
+            if value is None:
+                cells.append(
+                    f'<td class="num">{d.absent("the engine reports none for this subject")}</td>'
+                )
+            elif kind == "pct":
+                cells.append(f'<td class="num">{esc(d.pct(value))}</td>')
+            elif kind == "day":
+                cells.append(f'<td class="num">{esc(d.day(value))}</td>')
+            else:
+                cells.append(f'<td class="num">{esc(d.count(value))}</td>')
+        body.append(f"<tr><th>{esc(label)}</th>{''.join(cells)}</tr>")
+
+    return d.table(
+        head,
+        "".join(body),
+        caption="Every figure is the scenario engine's own for that subject, "
+        "measured over the same requested window",
+    )
+
+
+def _comparison(
+    comparison: Mapping[str, Any],
+    portfolio_id: str,
+    scenario_key: str,
+    offered: Sequence[Mapping[str, Any]],
+) -> str:
+    """The model against its benchmarks, over one scenario window."""
+    subjects = list(comparison.get("subjects") or [])
+    controls = _comparison_controls(
+        portfolio_id, scenario_key, comparison.get("requested_benchmarks") or [], offered
+    )
+
+    if comparison.get("refused") and not comparison.get("drawn"):
+        return d.section(
+            controls + d.callout(esc(str(comparison["refused"])), tone="warn",
+                                 icon_name="alert"),
+            heading="Comparison",
+        )
+
+    scenario = comparison.get("scenario") or {}
+    chart = charts.line_chart(
+        subjects,
+        id="scenario-cmp",
+        label=f"Cumulative return through {scenario.get('name') or 'this window'}",
+        caption=(
+            ""
+            if comparison.get("aligned")
+            else "The subjects do not all cover the same sessions, so their totals "
+            "are not measured over identical periods; each one's own window is in "
+            "the table."
+        ),
+        note="Cumulative return by session, per subject",
+    )
+
+    absent_models = [
+        _unavailable_subject(s)
+        for s in subjects
+        if not s.get("points") and s.get("kind") == "model"
+    ]
+
+    note = str(scenario.get("recovery_note") or "")
+    return d.section(
+        controls
+        + "".join(absent_models)
+        + chart
+        + _comparison_summary(subjects),
+        heading="Model against the market",
+        meta=(
+            f'<span class="chip quiet">{esc(d.count(comparison.get("drawn")))} '
+            f"lines</span>"
+        ),
+        note=esc(note),
+    )
+
+
+def _coverage_table(payload: dict[str, Any]) -> str:
+    coverage = payload.get("coverage") or {}
+    holdings = coverage.get("holdings") or []
+    if not holdings:
+        return ""
+
+    rows = "".join(
+        "<tr>"
+        f'<td class="mono">{esc(h["ticker"])}</td>'
+        f'<td class="num">{d.pct(h["weight"])}</td>'
+        + (
+            '<td><span class="chip pos">has history</span></td>'
+            if h["covered"]
+            else '<td><span class="chip warn">no history</span></td>'
+        )
+        + f'<td class="num">{d.count(h["sessions"]) if h["sessions"] else d.DASH}</td>'
+        + f'<td class="wrap">{esc(h.get("reason") or "")}</td>'
+        "</tr>"
+        for h in holdings
+    )
+
+    summary = (
+        f'<p class="note">This window covers '
+        f'<b>{d.pct(coverage.get("gross_share"))}</b> of gross exposure and '
+        f'<b>{d.pct(coverage.get("net_share"))}</b> of net. Both are shown because a '
+        "book with shorts can be almost fully covered on net while most of its risk "
+        "sits in holdings the window cannot speak for. Nothing is proxied, "
+        "forward-filled or given a substitute return.</p>"
+    )
+
+    return d.section(
+        d.table(
+            "<tr><th>Holding</th><th class=\"num\">Weight</th><th>Coverage</th>"
+            '<th class="num">Sessions</th><th class="wrap">Note</th></tr>',
+            rows,
+        )
+        + summary,
+        heading="What this window can speak for",
+    )
+
+
+def _contribution_table(payload: dict[str, Any]) -> str:
+    rows_in = payload.get("contributions") or []
+    if not rows_in:
+        return ""
+    ordered = sorted(rows_in, key=lambda c: (c.get("contribution") or 0.0))
+    rows = "".join(
+        "<tr>"
+        f'<td class="mono">{esc(c["ticker"])}</td>'
+        f'<td class="num">{d.pct(c.get("weight"))}</td>'
+        f'<td class="num">{d.pct(c.get("move"))}</td>'
+        f'<td class="num">{d.pct(c.get("contribution"))}</td>'
+        "</tr>"
+        for c in ordered
+    )
+    return d.section(
+        d.table(
+            '<tr><th>Holding</th><th class="num">Average weight</th>'
+            '<th class="num">Its own return</th>'
+            '<th class="num">Contribution</th></tr>',
+            rows,
+        ),
+        heading="Where the result came from",
+        note=(
+            "Carino-linked contributions, the same calculation the Analytics screen "
+            "uses. They sum to the window's return."
+        ),
+    )
+
+
+# ================================================================= shock result
+
+
+def _shock(payload: dict[str, Any], definition: dict[str, Any]) -> str:
+    status = payload.get("status")
+    propagated = (payload.get("propagation") or "none") != "none"
+
+    head = _evidence_badge(payload.get("evidence")) + (
+        '<p class="evidence-note">The moves you named are assumptions, exact as '
+        "entered. Everything else is this model's conditional estimate from "
+        "relationships measured over the risk window — the part most likely to be "
+        "wrong, and marked as such in the table below.</p>"
+        if propagated
+        else '<p class="evidence-note">Only the securities you named move. This is '
+        "arithmetic on your assumption, with no model between the two, and it "
+        "carries no view on how likely the assumption is.</p>"
+    )
+
+    if status not in ("available", "partial_coverage"):
+        return d.section(
+            head
+            + d.callout(
+                esc(payload.get("note") or "This scenario could not be computed."),
+                tone="warn",
+                icon_name="alert",
+            ),
+            heading="Immediate impact",
+            meta=f'<span class="chip quiet">{esc(_label(status))}</span>',
+        )
+
+    impact = payload.get("impact")
+    cells = [
+        d.figure(
+            "Portfolio impact",
+            d.pct(impact),
+            tone="neg" if (impact or 0) < 0 else "pos",
+            lead=True,
+            note="modeled" if propagated else "assumed",
+        )
+    ]
+    if propagated:
+        cells.append(
+            d.figure("From your assumptions", d.pct(payload.get("direct_impact")))
+        )
+        cells.append(
+            d.figure("From the model", d.pct(payload.get("propagated_impact")))
+        )
+    cells.append(d.figure("Cash", d.pct(payload.get("cash_weight"))))
+
+    diagnostics = payload.get("diagnostics") or {}
+    if diagnostics.get("observations"):
+        cells.append(
+            d.figure("Sessions behind the model", d.count(diagnostics["observations"]))
+        )
+
+    warnings = "".join(
+        d.callout(esc(w), tone="warn", icon_name="alert")
+        for w in payload.get("warnings", [])
+    )
+    findings = "".join(
+        "<li>"
+        f"<b>{esc(f['text'])}</b>"
+        + (f'<span class="metric-why">{esc(f["detail"])}</span>' if f.get("detail") else "")
+        + "</li>"
+        for f in payload.get("findings", [])
+    )
+
+    return d.section(
+        head
+        + d.figures(cells)
+        + warnings
+        + (f'<ul class="findings">{findings}</ul>' if findings else "")
+        + _moves_table(payload)
+        + _diagnostics(payload),
+        heading="Immediate impact",
+        meta=f'<span class="chip quiet">{esc(_label(status))}</span>',
+    )
+
+
+def _moves_table(payload: dict[str, Any]) -> str:
+    """Every security, its move, and — decisively — where the move came from."""
+    moves = payload.get("moves") or []
+    if not moves:
+        return ""
+    ordered = sorted(
+        moves,
+        key=lambda m: (
+            m.get("source") == "unchanged",
+            m.get("contribution") if m.get("contribution") is not None else 0.0,
+        ),
+    )
+    rows = ""
+    for m in ordered:
+        tone, text = _MOVE_SOURCE.get(m.get("source") or "", ("quiet", "unknown"))
+        coefficient = m.get("coefficient")
+        rows += (
+            f'<tr class="move-{esc(m.get("source") or "unchanged")}">'
+            f'<td class="mono">{esc(m["ticker"])}</td>'
+            f'<td class="num">{d.pct(m.get("weight"))}</td>'
+            f'<td class="num">{d.pct(m.get("move"))}</td>'
+            f'<td><span class="chip {tone}">{esc(text)}</span></td>'
+            f'<td class="num">{d.ratio(coefficient) if coefficient is not None else d.DASH}</td>'
+            f'<td class="num">{d.pct(m.get("contribution"))}</td>'
+            f'<td class="wrap">{esc(m.get("note") or "")}</td>'
+            "</tr>"
+        )
+    return d.section(
+        d.table(
+            '<tr><th>Holding</th><th class="num">Exposure</th>'
+            '<th class="num">Move</th><th>Source</th>'
+            '<th class="num">Sensitivity</th>'
+            '<th class="num">Contribution</th><th class="wrap">Note</th></tr>',
+            rows,
+        ),
+        heading="Every holding, and why it moved",
+        note=(
+            "A direct move is an assumption you supplied. A propagated move is this "
+            "model's estimate. They are different kinds of claim and are never shown "
+            "as the same one."
+        ),
+    )
+
+
+def _diagnostics(payload: dict[str, Any]) -> str:
+    diagnostics = payload.get("diagnostics") or {}
+    if not diagnostics.get("observations") and not diagnostics.get("condition_number"):
+        return ""
+    pairs = [
+        ("Sessions", d.count(diagnostics.get("observations"))),
+        ("Window", f"{diagnostics.get('window_start') or d.DASH} to {diagnostics.get('window_end') or d.DASH}"),
+        ("Securities named", d.count(diagnostics.get("shocked_count"))),
+        ("Securities estimated", d.count(diagnostics.get("propagated_count"))),
+    ]
+    condition = diagnostics.get("condition_number")
+    if condition is not None:
+        pairs.append(("Matrix condition", f"{condition:,.0f}"))
+    share = diagnostics.get("direct_share")
+    if share is not None:
+        pairs.append(("From your assumptions", d.pct(share)))
+
+    rows = "".join(
+        f"<tr><th>{esc(k)}</th><td>{v}</td></tr>" for k, v in pairs
+    )
+    return d.section(
+        d.table("", rows, kv=True),
+        heading="What the estimate rests on",
+        note=(
+            "Facts about the sample rather than a confidence percentage. This model "
+            "has no basis for a probability and does not invent one."
+        ),
+    )
+
+
+# ================================================================ stress result
+
+
+def _stress(payload: dict[str, Any]) -> str:
+    status = payload.get("status")
+    assumptions = payload.get("assumptions") or {}
+
+    head = _evidence_badge(payload.get("evidence")) + (
+        '<p class="evidence-note">This changes the risk model\'s own assumptions. '
+        "It says how much the portfolio <em>could</em> move, and nothing at all about "
+        "which direction — so there is no loss figure here, and one would have to be "
+        "invented to show it.</p>"
+    )
+
+    if status != "available":
+        return d.section(
+            head
+            + d.callout(
+                esc(payload.get("note") or "This stress could not be computed."),
+                tone="warn",
+                icon_name="alert",
+            ),
+            heading="Stressed risk",
+            meta=f'<span class="chip quiet">{esc(_label(status))}</span>',
+        )
+
+    base = payload.get("base_volatility")
+    stressed = payload.get("stressed_volatility")
+    change = payload.get("volatility_change")
+
+    cells = [
+        d.figure("Modeled volatility now", d.pct(base), lead=True),
+        d.figure("Under this stress", d.pct(stressed), tone="neg"),
+        d.figure(
+            "Change",
+            f'{"+" if (change or 0) > 0 else ""}{d.pct(change)}',
+            tone="neg" if (change or 0) > 0 else "pos",
+        ),
+        d.figure(
+            "Volatility multiplier",
+            f"{assumptions.get('volatility_multiplier', 1):g}×",
+            note=f"covariance ×{assumptions.get('covariance_multiplier', 1):g}",
+        ),
+        d.figure(
+            "Correlation convergence",
+            d.pct(assumptions.get("correlation_convergence")),
+        ),
+    ]
+
+    warnings = "".join(
+        d.callout(esc(w), tone="warn", icon_name="alert")
+        for w in payload.get("warnings", [])
+    )
+    findings = "".join(
+        "<li>"
+        f"<b>{esc(f['text'])}</b>"
+        + (f'<span class="metric-why">{esc(f["detail"])}</span>' if f.get("detail") else "")
+        + "</li>"
+        for f in payload.get("findings", [])
+    )
+
+    return d.section(
+        head
+        + d.figures(cells)
+        + warnings
+        + (f'<ul class="findings">{findings}</ul>' if findings else "")
+        + _stress_table(payload),
+        heading="Stressed risk",
+        meta=f'<span class="chip quiet">{esc(_label(status))}</span>',
+    )
+
+
+def _stress_table(payload: dict[str, Any]) -> str:
+    rows_in = payload.get("contributions") or []
+    if not rows_in:
+        return ""
+    rows = "".join(
+        "<tr>"
+        f'<td class="mono">{esc(c["ticker"])}</td>'
+        f'<td class="num">{d.pct(c.get("weight"))}</td>'
+        f'<td class="num">{d.pct(c.get("base_component"))}</td>'
+        f'<td class="num">{d.pct(c.get("stressed_component"))}</td>'
+        f'<td class="num">{d.pct(c.get("base_share"))}</td>'
+        f'<td class="num">{d.pct(c.get("stressed_share"))}</td>'
+        "</tr>"
+        for c in rows_in
+    )
+    return d.section(
+        d.table(
+            '<tr><th>Holding</th><th class="num">Weight</th>'
+            '<th class="num">Risk now</th><th class="num">Risk stressed</th>'
+            '<th class="num">Share now</th><th class="num">Share stressed</th></tr>',
+            rows,
+        ),
+        heading="Where the stressed risk sits",
+        note=(
+            "Contributions carry their sign: a hedge's contribution is negative and "
+            "a share can exceed 100%. They are not made positive to tidy the column."
+        ),
+    )
+
+
+# ======================================================================== forms
+
+
+def _historical_form(
+    catalogue: dict[str, Any],
+    portfolio_id: str,
+    chosen: str,
+    benchmarks: Sequence[str] = (),
+) -> str:
+    """The shipped windows as links, each stating why its dates are its dates.
+
+    **Each link carries the chosen comparisons.** These cards were built here and
+    the comparison chips in `_comparison_controls`, and only the chips named the
+    `benchmark` parameter -- so a reader who had turned on two comparisons for the
+    2008 replay and then clicked the 2020 window to see the same book there lost
+    both, falling back to the default single line with nothing saying so. Moving
+    between windows is the whole point of having several.
+    """
+    keep = "".join(f"&amp;benchmark={esc(str(b))}" for b in benchmarks)
+    items = ""
+    for s in catalogue.get("scenarios", []):
+        window = s.get("window") or {}
+        on = s["key"] == chosen
+        items += (
+            f'<a class="scenario-card{" on" if on else ""}" '
+            f'href="{d.workspace_action("/scenarios", "/scenarios")}'
+            f'?portfolio={esc(portfolio_id)}&amp;mode=historical'
+            f'&amp;scenario={esc(s["key"])}{keep}"'
+            + (' aria-current="page"' if on else "")
+            + f'><b>{esc(s["name"])}</b>'
+            f'<span class="scenario-when">{esc(window.get("start") or "")} to '
+            f'{esc(window.get("end") or "")}</span>'
+            f'<span class="scenario-why">{esc(s.get("description") or "")}</span></a>'
+        )
+
+    missing = "".join(
+        f'<li><b>{esc(u["name"])}</b>'
+        f'<span class="metric-why">{esc(u["reason"])}</span></li>'
+        for u in catalogue.get("unavailable_events", [])
+    )
+
+    return d.section(
+        f'<div class="scenario-grid">{items}</div>'
+        + (
+            '<p class="u-label">Events this history cannot replay</p>'
+            f'<ul class="findings">{missing}</ul>'
+            if missing
+            else ""
+        ),
+        heading="Historical windows",
+        note=(
+            "Every date here was read off the stored price history rather than "
+            "quoted from memory. Each window is the decline phase, peak to trough, "
+            "and each says when the level was regained."
+        ),
+    )
+
+
+def _invalid(problems: list[str], field: str) -> tuple[str, str]:
+    """`aria-invalid` and a described-by id for a field named in a problem.
+
+    Errors were rendered only as a banner above the form. A reader who tabs
+    straight to the field the message names got nothing at the control itself —
+    the message existed, but not where the correction happens.
+    """
+    hit = next((p for p in problems if p.startswith(f"{field}:")), "")
+    if not hit:
+        return "", ""
+    return ' aria-invalid="true"', f" e-{field}"
+
+
+def _error_note(problems: list[str], field: str) -> str:
+    hit = next((p for p in problems if p.startswith(f"{field}:")), "")
+    if not hit:
+        return ""
+    return f'<span class="field-error" id="e-{esc(field)}">{esc(hit)}</span>'
+
+
+def _shock_form(
+    portfolio_id: str,
+    tickers: list[str],
+    current: dict[str, str],
+    problems: list[str] | None = None,
+) -> str:
+    """A real GET form, so a browser with no scripting gets a full answer.
+
+    Two ways to move the book, and they are separate controls because they are
+    separate models. Naming securities and asking the model to estimate the rest
+    uses the covariance; a broad market move uses each holding's own beta. A
+    scenario picks one — a set of moves half-derived from each has no single
+    meaning — so the market field says so rather than the form silently choosing.
+    """
+    problems = list(problems or [])
+    rows = ""
+    for t in tickers:
+        flag, described = _invalid(problems, t)
+        rows += (
+            '<div class="shock-row">'
+            f'<label class="mono" for="s-{esc(t)}">{esc(t)}</label>'
+            f'<input type="number" id="s-{esc(t)}" name="s_{esc(t)}" '
+            f'step="1" min="-99" placeholder="0" '
+            f'value="{esc(current.get(t, ""))}"{flag} '
+            f'aria-describedby="su-{esc(t)}{described}">'
+            f'<span class="shock-unit" id="su-{esc(t)}">% move</span>'
+            + _error_note(problems, t)
+            + "</div>"
+        )
+    propagate = current.get("__propagate") == "on"
+    market = current.get("__market", "")
+    market_flag, market_described = _invalid(problems, "market")
+    return d.section(
+        f'<form method="get" '
+        f'action="{d.workspace_action("/scenarios", "/scenarios")}" '
+        'class="shock-form">'
+        f'<input type="hidden" name="portfolio" value="{esc(portfolio_id)}">'
+        '<input type="hidden" name="mode" value="shock">'
+        f'<div class="shock-grid">{rows}</div>'
+        '<label class="shock-toggle">'
+        '<input type="checkbox" name="propagate" value="on"'
+        + (" checked" if propagate else "")
+        + "> "
+        "Estimate the securities I did not name, from their measured relationships"
+        "</label>"
+        '<div class="shock-row shock-market">'
+        '<label for="market">or move the whole market</label>'
+        f'<input type="number" id="market" name="market" step="1" min="-99" '
+        f'placeholder="0" value="{esc(market)}"{market_flag} '
+        f'aria-describedby="market-u{market_described}">'
+        '<span class="shock-unit" id="market-u">% — carried to each holding by '
+        "its own beta</span>"
+        + _error_note(problems, "market")
+        + "</div>"
+        '<div class="actions"><button class="btn primary" type="submit" '
+        'data-pending data-pending-label="Computing">Apply shock</button></div>'
+        "</form>",
+        heading="Move one or more holdings",
+        note=(
+            "A move of -20 means that holding falls 20%. A short position gains when "
+            "the security it is short falls, and the sign is carried through rather "
+            "than absolute values being taken. A market move uses beta and cannot be "
+            "combined with the estimate above, because they are different models."
+        ),
+    )
+
+
+def _stress_form(portfolio_id: str, current: dict[str, str]) -> str:
+    volatility = current.get("vol", "1.5")
+    convergence = current.get("corr", "40")
+    return d.section(
+        f'<form method="get" '
+        f'action="{d.workspace_action("/scenarios", "/scenarios")}" '
+        'class="stress-form">'
+        f'<input type="hidden" name="portfolio" value="{esc(portfolio_id)}">'
+        '<input type="hidden" name="mode" value="stress">'
+        '<div class="stress-row">'
+        '<label for="vol">Volatility multiplier</label>'
+        f'<input type="range" id="vol" name="vol" min="0.5" max="3" step="0.1" '
+        f'value="{esc(volatility)}" aria-describedby="vol-v">'
+        f'<span class="slider-v" id="vol-v">{esc(volatility)}&times;</span>'
+        "</div>"
+        '<div class="stress-row">'
+        '<label for="corr">Correlation convergence</label>'
+        f'<input type="range" id="corr" name="corr" min="0" max="100" step="5" '
+        f'value="{esc(convergence)}" aria-describedby="corr-v">'
+        f'<span class="slider-v" id="corr-v">{esc(convergence)}%</span>'
+        "</div>"
+        '<div class="actions"><button class="btn primary" type="submit" '
+        'data-pending data-pending-label="Computing">Apply stress</button></div>'
+        "</form>",
+        heading="Stress the risk model",
+        note=(
+            "Doubling volatility multiplies the covariance by four, because variance "
+            "is the square of volatility. Correlation convergence moves every pair "
+            "toward one, so 100% is a world in which nothing diversifies anything. "
+            "The transformation keeps the matrix valid at every setting rather than "
+            "producing one that has to be repaired."
+        ),
+    )
+
+
+# =================================================================== the screen
+
+
+def _context(payload: dict[str, Any]) -> str:
+    definition = payload.get("definition") or {}
+    portfolio = payload.get("portfolio") or {}
+    pairs = [
+        ("portfolio", str(portfolio.get("name") or "")),
+        ("version", d.count(portfolio.get("version_no"))),
+        ("scenario", str(definition.get("name") or "")),
+        ("evidence", str(definition.get("evidence") or "")),
+        ("status", _label(payload.get("status"))),
+        ("compute", f"{payload.get('compute_ms', 0)} ms"),
+    ]
+    return d.state_strip(pairs)
+
+
+def _methodology(payload: dict[str, Any]) -> str:
+    definition = payload.get("definition") or {}
+    rows = [
+        ("Scenario", str(definition.get("name") or "")),
+        ("Kind", d.humanize(str(definition.get("kind") or ""))),
+        ("Evidence", d.humanize(str(definition.get("evidence") or ""))),
+        ("Registry version", str(definition.get("version") or "")),
+        ("Propagation model", d.humanize(str(definition.get("propagation") or "none"))),
+        ("Scenario fingerprint", str(definition.get("config_hash") or "")),
+    ]
+    replay = payload.get("replay") or {}
+    if replay.get("data_fingerprint"):
+        rows.append(("Data fingerprint", replay["data_fingerprint"]))
+        rows.append(
+            ("Rebalancing", d.policy_label(replay.get("rebalance_policy") or ""))
+        )
+    body = "".join(
+        f'<tr><th>{esc(k)}</th><td class="mono">{esc(v)}</td></tr>' for k, v in rows
+    )
+    return (
+        '<details class="disclosure"><summary>How this was produced</summary>'
+        + d.table("", body, kv=True)
+        + '<p class="note">The scenario fingerprint identifies the method and its '
+        "assumptions. The data fingerprint, where a replay produced one, identifies "
+        "the exact return series consumed: a same-window revision to stored prices "
+        "moves it while the scenario fingerprint stays put, which is why they are "
+        "two numbers rather than one.</p></details>"
+    )
+
+
+def _nothing_saved() -> str:
+    return d.page(
+        d.page_head("Scenarios", sub="what this portfolio does under stress")
+        + d.section(
+            d.empty(
+                "No portfolio to put under stress yet",
+                "<p>Scenarios run against a saved portfolio version. Build one and "
+                "its holdings can be replayed through the crises this history "
+                "covers.</p>",
+                actions=(
+                    '<a class="btn primary" href="/models/new">'
+                    "Build a portfolio</a>"
+                ),
+            ),
+            heading="Scenarios",
+        ),
+        title="Scenarios",
+        section=SECTION,
+    )
+
+
+def _is_database_failure(exc: Exception) -> bool:
+    from ramos.config import DatabaseNotConfigured
+
+    if isinstance(exc, DatabaseNotConfigured):
+        return True
+    try:
+        import psycopg
+    except ImportError:  # pragma: no cover
+        return False
+    return isinstance(exc, (psycopg.OperationalError, psycopg.InterfaceError))
+
+
+def _parse_shocks(params: Any, tickers: list[str]) -> tuple[dict[str, float], list[str]]:
+    """Read `s_TICKER` query parameters into moves, reporting what could not be read.
+
+    A value that will not parse is **named**, not dropped. Phase 4's slider had the
+    same rule and the same reason: silently ignoring an unreadable input answers a
+    question the user did not ask while appearing to answer the one they did.
+    """
+    moves: dict[str, float] = {}
+    problems: list[str] = []
+    for ticker in tickers:
+        raw = params.get(f"s_{ticker}")
+        if raw is None or str(raw).strip() == "":
+            continue
+        try:
+            percent = float(str(raw))
+        except (TypeError, ValueError):
+            problems.append(f"{ticker}: {str(raw)!r} is not a number.")
+            continue
+        if not math.isfinite(percent):
+            problems.append(f"{ticker}: {str(raw)!r} is not a finite number.")
+            continue
+        if percent <= -100.0:
+            problems.append(
+                f"{ticker}: a move of {percent:g}% would put the price at or below "
+                "zero, which is not a price."
+            )
+            continue
+        if percent == 0.0:
+            continue
+        moves[ticker] = percent / 100.0
+    return moves, problems
+
+
+def _percent_param(params: Any, name: str) -> tuple[float | None, str]:
+    """Read a percentage query parameter as a simple return, or say why not.
+
+    `None` means absent, which is a different answer from zero: a market field
+    left blank asks for no market move, while a market field set to 0 asks for a
+    move of nothing and would still swap the propagation model.
+    """
+    raw = params.get(name)
+    if raw is None or str(raw).strip() == "":
+        return None, ""
+    try:
+        percent = float(str(raw))
+    except (TypeError, ValueError):
+        return None, f"{name}: {str(raw)!r} is not a number."
+    if not math.isfinite(percent):
+        return None, f"{name}: {str(raw)!r} is not a finite number."
+    if percent <= -100.0:
+        return None, (
+            f"A market move of {percent:g}% would put every price at or below zero."
+        )
+    return percent / 100.0, ""
+
+
+def _float_param(params: Any, name: str, default: float) -> tuple[float, str]:
+    raw = params.get(name)
+    if raw is None or str(raw).strip() == "":
+        return default, ""
+    try:
+        value = float(str(raw))
+    except (TypeError, ValueError):
+        return default, f"{name}: {str(raw)!r} is not a number."
+    if not math.isfinite(value):
+        return default, f"{name}: {str(raw)!r} is not a finite number."
+    return value, ""
+
+
+@router.get("/scenarios", response_class=HTMLResponse)
+def scenarios_screen(
+    request: Request,
+    portfolio: str | None = Query(default=None),
+    mode: str = Query(default="historical"),
+    scenario: str | None = Query(default=None),
+    benchmark: list[str] = Query(default_factory=list),
+) -> HTMLResponse:
+    from ramos.db import portfolios as portfolio_store
+    from ramos.pipeline.risk import PortfolioNotFound, build_state
+    from ramos.db import benchmarks as benchmark_store
+    from ramos.pipeline.scenarios import (
+        catalogue,
+        replay_comparison,
+        run_safely,
+        scenario_payload,
+    )
+    from ramos.scenarios import registry
+    from ramos.scenarios.types import (
+        PropagationModel,
+        ScenarioDefinition,
+        ScenarioKind,
+        SecurityShock,
+        StressAssumptions,
+    )
+
+    if mode not in {key for key, _ in _TABS}:
+        mode = "historical"
+
+    try:
+        with _conn() as conn:
+            user_id = portfolio_store.current_user_id(conn)
+            saved = portfolio_store.list_portfolios(conn)
+            if not saved:
+                return HTMLResponse(_nothing_saved())
+
+            chosen = portfolio or str(saved[0]["id"])
+            if not any(str(p["id"]) == chosen for p in saved):
+                chosen = str(saved[0]["id"])
+
+            params = request.query_params
+            catalogue_data = catalogue(conn)
+            problems: list[str] = []
+            definition: ScenarioDefinition | None = None
+            tickers: list[str] = []
+            entered: dict[str, str] = {}
+
+            if mode == "historical":
+                key = scenario or (catalogue_data["scenarios"][0]["key"])
+                definition = registry.scenario(key)
+                if definition is None:
+                    problems.append(f"There is no historical scenario called {key!r}.")
+            else:
+                try:
+                    state = build_state(conn, chosen).state
+                    tickers = list(state.tickers)
+                except PortfolioNotFound:
+                    return HTMLResponse(_nothing_saved())
+
+                if mode == "shock":
+                    moves, problems = _parse_shocks(params, tickers)
+                    propagate = params.get("propagate") == "on"
+                    market, market_problem = _percent_param(params, "market")
+                    if market_problem:
+                        problems.append(market_problem)
+                    entered = {
+                        t: str(params.get(f"s_{t}") or "")
+                        for t in tickers
+                        if params.get(f"s_{t}")
+                    }
+                    entered["__propagate"] = "on" if propagate else ""
+                    entered["__market"] = str(params.get("market") or "")
+
+                    # The two propagation models are alternatives, and the form can
+                    # express both at once. Rather than picking one silently, say
+                    # which was ignored and why — the same rule the JSON route
+                    # enforces with a 422.
+                    if market is not None and propagate:
+                        problems.append(
+                            "A market move is carried by each holding's beta, and "
+                            "estimating unnamed securities from the covariance is a "
+                            "different model. Only the market move was applied; "
+                            "clear it to use the covariance estimate instead."
+                        )
+
+                    if market is not None:
+                        definition = ScenarioDefinition(
+                            key="custom_market",
+                            name=f"Market {market * 100:+.0f}%",
+                            kind=ScenarioKind.IMMEDIATE_SHOCK,
+                            shocks=tuple(
+                                SecurityShock(t, m) for t, m in sorted(moves.items())
+                            ),
+                            market_move=market,
+                            propagation=PropagationModel.MARKET_BETA,
+                        )
+                    elif moves:
+                        definition = ScenarioDefinition(
+                            key="custom_shock",
+                            name="Custom shock",
+                            kind=ScenarioKind.IMMEDIATE_SHOCK,
+                            shocks=tuple(
+                                SecurityShock(t, m) for t, m in sorted(moves.items())
+                            ),
+                            propagation=(
+                                PropagationModel.CONDITIONAL_COVARIANCE
+                                if propagate
+                                else PropagationModel.NONE
+                            ),
+                        )
+                else:
+                    vol, vol_problem = _float_param(params, "vol", 1.5)
+                    corr, corr_problem = _float_param(params, "corr", 40.0)
+                    problems = [p for p in (vol_problem, corr_problem) if p]
+                    entered = {"vol": f"{vol:g}", "corr": f"{corr:g}"}
+                    assumptions = StressAssumptions(
+                        volatility_multiplier=vol,
+                        correlation_convergence=max(0.0, min(1.0, corr / 100.0)),
+                    )
+                    invalid = assumptions.valid()
+                    if invalid:
+                        problems.append(invalid)
+                    elif assumptions.active:
+                        definition = ScenarioDefinition(
+                            key="custom_stress",
+                            name="Custom stress",
+                            kind=ScenarioKind.RISK_STRESS,
+                            stress=assumptions,
+                        )
+
+            payload: dict[str, Any] = {}
+            if definition is not None:
+                try:
+                    payload = scenario_payload(
+                        run_safely(conn, definition, chosen)
+                    )
+                except PortfolioNotFound:
+                    return HTMLResponse(_nothing_saved())
+
+            # --- the benchmark comparison, for a historical replay only.
+            #
+            # A shock has a size and no duration and a stress changes risk and
+            # never return, so neither is asked for one -- `replay_comparison`
+            # would refuse them by name anyway, and not calling it keeps a
+            # refusal off a screen that has nothing to do with it.
+            comparison: dict[str, Any] = {}
+            offered: list[dict[str, Any]] = []
+            if mode == "historical" and definition is not None:
+                offered = [
+                    {"key": item.definition.key, "name": item.definition.name}
+                    for item in benchmark_store.availability(
+                        conn, benchmark_store.list_benchmarks(conn)
+                    )
+                    if item.available
+                ]
+                try:
+                    comparison = replay_comparison(
+                        conn, definition, chosen, benchmarks=benchmark
+                    )
+                except Exception as exc:  # noqa: BLE001 - never the whole screen
+                    # The comparison is additive. The scenario's own figures and
+                    # its per-security detail are computed above and do not
+                    # depend on it, so losing the chart must not lose the screen.
+                    log.warning("scenarios: comparison failed: %s", exc)
+                    comparison = {
+                        "refused": (
+                            f"The comparison could not be built "
+                            f"({type(exc).__name__}). Everything below is "
+                            f"unaffected."
+                        ),
+                        "subjects": [],
+                        "drawn": 0,
+                    }
+
+            return HTMLResponse(
+                _render(
+                    payload,
+                    catalogue_data,
+                    chosen,
+                    mode,
+                    saved,
+                    tickers,
+                    entered,
+                    problems,
+                    scenario or "",
+                    comparison=comparison,
+                    offered=offered,
+                )
+            )
+    except Exception as exc:  # noqa: BLE001
+        if _is_database_failure(exc):
+            return HTMLResponse(
+                d.database_down(str(exc), title="Scenarios", section_key=SECTION)
+            )
+        log.exception("scenarios screen failed")
+        raise
+
+
+def _render(
+    payload: dict[str, Any],
+    catalogue_data: dict[str, Any],
+    portfolio_id: str,
+    mode: str,
+    saved: list[dict[str, Any]],
+    tickers: list[str],
+    entered: dict[str, str],
+    problems: list[str],
+    chosen_scenario: str,
+    comparison: dict[str, Any] | None = None,
+    offered: Sequence[Mapping[str, Any]] = (),
+) -> str:
+    subtitles = {
+        "historical": "what this composition would have done through a measured crisis",
+        "shock": "what happens if named holdings move by an assumed amount",
+        "stress": "what happens to risk if volatility rises or diversification fails",
+    }
+    body = d.page_head(
+        "Scenarios",
+        sub=subtitles[mode],
+        strip=_context(payload) if payload else "",
+        actions=_selector(saved, portfolio_id, mode),
+    )
+    body += _tabs(mode, portfolio_id)
+
+    body += "".join(
+        d.callout(esc(p), tone="warn", icon_name="alert") for p in problems
+    )
+
+    if mode == "historical":
+        body += _historical_form(
+            catalogue_data,
+            portfolio_id,
+            chosen_scenario
+            or (
+                catalogue_data["scenarios"][0]["key"]
+                if catalogue_data.get("scenarios")
+                else ""
+            ),
+            benchmarks=(comparison or {}).get("requested_benchmarks") or [],
+        )
+        # **The comparison comes first, and the order is the point.**
+        #
+        # §10 of the brief sets the structure: scenario definition, then model
+        # against benchmark, then the summary, then the security-level detail.
+        # The comparison answers "how did this do against the market", which is
+        # the question a reader arrives with; the per-security contribution table
+        # answers "which holdings caused it", which is the question they ask
+        # second. Neither replaces the other and both are still here.
+        if comparison and (comparison.get("subjects") or comparison.get("refused")):
+            body += _comparison(
+                comparison, portfolio_id, chosen_scenario or "", offered
+            )
+        if payload.get("replay"):
+            body += _replay(payload["replay"], payload.get("definition") or {})
+    elif mode == "shock":
+        body += _shock_form(portfolio_id, tickers, entered, problems)
+        if payload.get("shock"):
+            body += _shock(payload["shock"], payload.get("definition") or {})
+        else:
+            body += d.section(
+                d.empty(
+                    "Nothing moved yet",
+                    "<p>Enter a percentage move for one or more holdings above. "
+                    "Leave the rest blank and they stay where they are, unless you "
+                    "ask the model to estimate them.</p>",
+                ),
+                heading="Immediate impact",
+            )
+    else:
+        body += _stress_form(portfolio_id, entered)
+        if payload.get("stress"):
+            body += _stress(payload["stress"])
+
+    if payload:
+        body += _methodology(payload)
+
+    return d.page(
+        body,
+        title="Scenarios",
+        section=SECTION,
+        # `chart.js` is the crosshair and the scrubber's readout, and nothing
+        # else: both axes, every line and the full table are already in this
+        # response. It bails immediately when its elements are absent, so
+        # shipping it on the shock and stress modes -- which draw no chart -- is
+        # harmless, following the pattern `risk.js` established.
+        scripts=("js/scenarios.js", "js/chart.js"),
+    )

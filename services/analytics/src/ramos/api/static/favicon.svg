@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <!-- A tab icon, not a logo: three ascending bars in the accent, on a square
+       that inverts with the browser's theme so it stays visible in both. SVG
+       rather than a PNG so it stays crisp and carries the palette. -->
+  <style>
+    .bg { fill: #15598F; }
+    .fg { fill: #FFFFFF; }
+    @media (prefers-color-scheme: dark) {
+      .bg { fill: #0C1116; }
+      .fg { fill: #63AEEA; }
+    }
+  </style>
+  <rect class="bg" width="32" height="32" rx="6"/>
+  <rect class="fg" x="7" y="18" width="4.5" height="7" rx="1"/>
+  <rect class="fg" x="13.75" y="13" width="4.5" height="12" rx="1"/>
+  <rect class="fg" x="20.5" y="7" width="4.5" height="18" rx="1"/>
+</svg>

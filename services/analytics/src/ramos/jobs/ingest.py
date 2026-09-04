@@ -17,32 +17,15 @@ import time
 
 from ramos.config import settings
 from ramos.db.engine import session
-from ramos.db.repository import (
-    flag_anomalies,
-    flag_data_quality,
-    record_classification,
-    upsert_corporate_actions,
-    upsert_price_bars,
-    upsert_risk_free_rates,
-    upsert_sector_mapping,
-    upsert_security,
-)
-from ramos.marketdata import AdjustmentBasis, Sector
-from ramos.pipeline import load_security
+from ramos.db.repository import upsert_risk_free_rates
+from ramos.pipeline.onboard import onboard_ticker
+from ramos.pipeline.securities import listing_for, security_master_index
 from ramos.rates import parse_rate_series
 from ramos.uw import UWClient, UWError
 
 log = logging.getLogger(__name__)
 
 DEFAULT_BASKET = ["SPY", "QQQ", "IWM", "AAPL", "MSFT", "NVDA", "KO", "JNJ", "BRK.B"]
-
-#: Map our asset-class guess from the vendor's issue_type.
-_ASSET_TYPE = {
-    "Common Stock": "equity",
-    "ETF": "etf",
-    "ADR": "equity",
-    "Preferred Stock": "equity",
-}
 
 
 def ingest_rates(client: UWClient) -> None:
@@ -57,60 +40,57 @@ def ingest_rates(client: UWClient) -> None:
     print(f"rates      {tenor}: {written} observations  {span}")
 
 
-def ingest_ticker(client: UWClient, ticker: str, timeframe: str = "20Y") -> None:
-    started = time.perf_counter()
+def load_listings(client: UWClient) -> dict[str, dict]:
+    """Fetch the listing directory once per run.
+
+    One request covers the whole directory, so this is far cheaper than asking per
+    ticker, and `ipo_date` is not optional detail: it is the data-availability floor
+    that decides the common history window for every multi-asset portfolio. Without it
+    a portfolio silently reports a window starting at whichever bar the vendor happened
+    to return first.
+    """
     try:
-        data = load_security(client, ticker, timeframe=timeframe)
+        index = security_master_index(client)
     except UWError as exc:
-        print(f"  {ticker:<8}FETCH FAILED: {exc}")
-        return
+        log.warning("listing directory unavailable, ipo dates will not be set: %s", exc)
+        return {}
+    dated = sum(1 for row in index.values() if row.get("ipo_date"))
+    print(f"listings   {len(index)} symbols, {dated} with an ipo date")
+    return index
 
-    if not data.bars:
-        print(f"  {ticker:<8}no bars; skipped")
-        return
 
-    asset_type = _ASSET_TYPE.get(data.asset_type or "", "equity")
-    sector = data.sector.value if isinstance(data.sector, Sector) else "Unclassified"
+def ingest_ticker(
+    client: UWClient,
+    ticker: str,
+    timeframe: str = "20Y",
+    listings: dict[str, dict] | None = None,
+) -> None:
+    """Ingest one security and print a line about it.
 
+    The work itself lives in `pipeline.onboard`, shared with the builder's on-demand
+    onboarding endpoint. Keeping one implementation is not tidiness: a security added
+    through the UI has to carry the same adjustment-basis classification and bad-bar
+    repair as one added here, and two copies of this sequence would drift.
+    """
+    started = time.perf_counter()
     with session() as conn:
-        security_id = upsert_security(
+        result = onboard_ticker(
             conn,
-            ticker=data.ticker,
-            name=data.name,
-            asset_type=asset_type,
-            issue_type=data.asset_type,
-            sector_canonical=sector,
-            sector_raw=data.sector_raw,
-            sector_raw_source="stock_info",
-            market_cap=data.market_cap,
+            client,
+            ticker,
+            timeframe=timeframe,
+            listing=listing_for(listings or {}, ticker),
         )
 
-        if data.sector_raw:
-            upsert_sector_mapping(conn, data.sector_raw, "stock_info", sector)
-
-        bars_written = upsert_price_bars(conn, security_id, data.bars)
-        actions = upsert_corporate_actions(conn, security_id, data.splits, data.dividends)
-
-        if data.classification:
-            record_classification(conn, security_id, data.classification)
-            if data.classification.basis is AdjustmentBasis.UNKNOWN:
-                flag_data_quality(
-                    conn,
-                    security_id,
-                    issue="adjustment_basis_unknown",
-                    severity="critical",
-                    detail={"notes": list(data.classification.notes)},
-                )
-
-        if data.anomalies:
-            flag_anomalies(conn, security_id, data.anomalies)
+    if not result.ok:
+        print(f"  {result.ticker:<8}FAILED: {result.error}")
+        return
 
     elapsed = (time.perf_counter() - started) * 1000
-    basis = data.basis.value if data.classification else "-"
-    flags = f" flags={len(data.anomalies)}" if data.anomalies else ""
+    flags = f" flags={result.anomalies}" if result.anomalies else ""
     print(
-        f"  {data.ticker:<8}bars={bars_written:<6}actions={actions:<5}"
-        f"basis={basis:<13}{elapsed:>7.0f}ms{flags}"
+        f"  {result.ticker:<8}bars={result.bars:<6}actions={result.actions:<5}"
+        f"basis={result.basis or '-':<13}{elapsed:>7.0f}ms{flags}"
     )
 
 
@@ -119,6 +99,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("tickers", nargs="*", help="tickers to ingest")
     parser.add_argument("--rates", action="store_true", help="also ingest the risk-free curve")
     parser.add_argument("--timeframe", default="20Y", help="history window (default 20Y)")
+    parser.add_argument(
+        "--no-listings",
+        action="store_true",
+        help="skip the listing directory fetch (leaves ipo_date unset)",
+    )
     args = parser.parse_args(argv)
 
     tickers = [t.upper() for t in (args.tickers or DEFAULT_BASKET)]
@@ -130,9 +115,10 @@ def main(argv: list[str] | None = None) -> int:
     with UWClient() as client:
         if args.rates or not args.tickers:
             ingest_rates(client)
+        listings = {} if args.no_listings else load_listings(client)
         print(f"\nsecurities ({len(tickers)}, timeframe={args.timeframe}):")
         for ticker in tickers:
-            ingest_ticker(client, ticker, timeframe=args.timeframe)
+            ingest_ticker(client, ticker, timeframe=args.timeframe, listings=listings)
 
     with session() as conn:
         counts = conn.execute(

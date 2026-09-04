@@ -409,8 +409,8 @@
     comparison tool on Unusual Whales market data — grounded in what the API demonstrably provides,
     not what we'd like it to.</p>
     <div class="meta">
-      <span>Date · 2026-08-17</span>
-      <span>Status · Phase 0 complete · building Phases 1–3</span>
+      <span>Date · 2026-08-18</span>
+      <span>Status · Phases 0–8 complete · the roadmap is finished</span>
       <span>API research · <a href="uw-api-findings.md">docs/uw-api-findings.md</a></span>
     </div>
 
@@ -1028,7 +1028,7 @@
             <tr><td>Geographic exposure</td><td><code>profile.country</code>; <code>/etfs/{t}/weights.country</code></td><td><span class="pill p-ok">have</span></td></tr>
             <tr><td>Market-cap buckets</td><td><code>marketcap</code></td><td><span class="pill p-ok">have</span></td></tr>
             <tr><td>Style box (value/growth × size)</td><td><code>price_to_book</code>, <code>pe_ratio</code>, <code>market_cap</code></td><td><span class="pill p-warn">partial</span> proxy, not a licensed style model</td></tr>
-            <tr><td><strong>ETF look-through exposure</strong></td><td><code>/etfs/{t}/holdings</code> recursive + residual bucket</td><td><span class="pill p-warn">partial</span> top 250 only</td></tr>
+            <tr><td><strong>ETF look-through exposure</strong></td><td><code>/etfs/{t}/holdings</code> recursive + residual bucket</td><td><span class="pill p-ok">built</span> Phase 4; residual disclosed (SPY 8.8%, IWM 56.1%)</td></tr>
             <tr><td>Effective single-name exposure</td><td>direct + look-through aggregation</td><td><span class="pill p-warn">partial</span></td></tr>
             <tr><td>True factor exposures (size/value/mom/quality)</td><td>regression on factor return series</td><td><span class="pill p-crit">gap</span> needs Ken French or ETF proxies</td></tr>
             <tr><td>Currency exposure</td><td><code>profile.currency</code>; <code>/api/forex/*</code></td><td><span class="pill p-warn">partial</span> USD-only v1</td></tr>
@@ -1354,92 +1354,474 @@
       </div>
 
       <div class="phase">
-        <div class="phase-head"><span class="phase-id">PHASE 2</span><span class="phase-name">Analytics engine v1</span><span class="phase-ships">the core value</span></div>
+        <div class="phase-head"><span class="phase-id">PHASE 2</span><span class="phase-name">Analytics engine v1</span><span class="phase-ships"><span class="pill p-ok">complete · 444 tests passing</span></span></div>
         <div class="phase-body">
           <ul>
-            <li>Weights + rebalance policy → portfolio return series</li>
-            <li>Return, risk, drawdown, risk-adjusted metric families (§6)</li>
-            <li>Exposure &amp; concentration; contributors and detractors</li>
-            <li>Performance and Risk pages; methodology drawer; analysis context bar</li>
+            <li>✅ <strong>Weights + rebalance policy → one canonical return series</strong>. Value-path
+            construction, so <code>r_p(t) = Σ wᵢ(t)·rᵢ(t)</code> holds exactly and cash dilutes correctly.
+            All five stored policies (<code>none</code>, <code>monthly</code>, <code>quarterly</code>,
+            <code>annual</code>, <code>threshold</code>); reset at the close of the prior session, on the
+            first trading day of each period; inception is not a rebalance</li>
+            <li>✅ <strong>Both construction modes through one code path</strong>: share quantities are
+            valued at real prices on the window's first day, normalized on <em>net asset value</em> — a
+            gross basis books a phantom cash residual the moment a short exists and understated a
+            leveraged book's return threefold</li>
+            <li>✅ Return, risk, drawdown and risk-adjusted families (§6), every one a function of that
+            single series — Sharpe, Sortino and Calmar against the stored treasury curve, per day, never
+            against zero</li>
+            <li>✅ Exposure &amp; concentration; contributors and detractors, <strong>Carino-linked</strong>
+            so they reconcile to the compounded return exactly (residual ~1e-13) rather than to the sum of
+            daily pieces</li>
+            <li>✅ <strong>Every result stamped</strong> with 30 conventions and a <code>config_hash</code>
+            covering all of them; pinned to a portfolio <em>version</em>, never to a portfolio</li>
+            <li>✅ Analytics page with methodology drawer, analysis context bar and a per-holding coverage
+            surface; explicit statuses for insufficient history, quarantined data and engine failure —
+            never a zero standing in for a number nobody computed</li>
           </ul>
-          <div class="exit"><b>Exit:</b> a complete single-portfolio analysis, every metric traceable to inputs.</div>
+          <div class="exit"><b>Exit met:</b> a saved version of the 8-holding basket analyses over
+          <b>19.4 years</b> (4,894 sessions, window floored by NVDA) in ~37 ms: total return 2,070.97%,
+          CAGR 17.17%, volatility 20.51%, max drawdown −55.10% peaking 2007-10-31 and recovering
+          2012-02-02, Sharpe 0.80, Sortino 1.15, Calmar 0.31, 78 quarterly rebalances. Contributions
+          reconcile to the reported return; CAGR, volatility, max drawdown, VaR and HHI are each
+          independently re-derived in tests rather than compared against themselves.</div>
+          <div class="exit" style="border-top-style:solid;"><b>Two defects found by review, both invisible
+          to a passing suite.</b> Gross-normalized weights fed into a NAV-fraction wealth model booked
+          two thirds of a long/short book as idle cash — every long-only test passed because gross and net
+          coincide without a short. And a NaN in the underwater curve made every <code>&lt;</code>
+          comparison false, so a blown-up wealth path reported maximum drawdown <code>0.00%</code> with
+          status <code>available</code> and the note "never closed below a previous peak" — a confidently
+          wrong answer, which is the one failure mode worse than none. Both are fixed and regression-tested.</div>
         </div>
       </div>
 
       <div class="phase">
-        <div class="phase-head"><span class="phase-id">PHASE 3</span><span class="phase-name">Benchmarks &amp; comparison</span><span class="phase-ships">the headline feature</span></div>
+        <div class="phase-head"><span class="phase-id">PHASE 3</span><span class="phase-name">Benchmarks &amp; comparison</span><span class="phase-ships"><span class="pill p-ok">complete · 617 tests passing</span></span></div>
         <div class="phase-body">
           <ul>
-            <li>Benchmark registry incl. blends; proxy disclosure</li>
-            <li>Alignment layer; N-subject comparison (portfolios + benchmarks)</li>
-            <li>Beta/alpha/tracking error/capture; drawdown overlay</li>
-            <li>Brinson attribution; overlap analysis; <strong>verdict panel</strong></li>
+            <li>✅ <strong>Benchmark registry</strong> — five shipped, three single-security and two
+            blends. A benchmark is a weighted basket plus a rebalance policy, which is exactly what a
+            model portfolio is, so <code>as_draft()</code> runs it through the <em>same</em> Phase 2
+            engine. There is no second return engine, which is what makes a benchmark's drawdown
+            methodology identical to a portfolio's rather than merely similar. Every one is an
+            <strong>ETF proxy</strong> and says so per benchmark: index symbols are not available from
+            the vendor, and the fund's expense ratio and cash drag are real and uncorrected</li>
+            <li>✅ <strong>One canonical comparison object</strong>. The window is the intersection of
+            every subject's own history, and <em>every</em> figure quoted is recomputed on that
+            restricted series — a subject's own <code>AnalyticsResult</code> covers a different period,
+            and quoting one against the other put a cumulative return 20 points above the line the chart
+            drew for it</li>
+            <li>✅ N-subject comparison; conventions checked for compatibility, not assumed — a
+            difference in return basis or trading calendar blocks the comparison by name, a difference
+            in rebalance policy is disclosed and allowed</li>
+            <li>✅ Beta, Jensen's alpha, tracking error, information ratio, up/down capture and
+            correlation, all against the stored treasury curve per day; drawdown overlay on one calendar</li>
+            <li>✅ <strong>Brinson-Fachler attribution, Carino-linked</strong>, reconciling to the
+            compounded difference (residual ~2e-13) rather than to the sum of daily pieces. Sector labels
+            are current, not point-in-time, and the result says so</li>
+            <li>✅ Overlap at the security level — signed, so a long against a short is counted as
+            opposed rather than shared; measured against the book's own gross exposure so a levered book
+            is not reported as 100% benchmark. No ETF look-through: that is Phase 4, and approximating it
+            here would change the number with nothing to audit it against</li>
+            <li>✅ <strong>Verdict panel, computed not generated.</strong> A <code>Finding</code> is
+            produced from a number another module computed, and the readable verdict is assembled from
+            findings — so every clause traces to the figure that caused it. Sorted by magnitude then by
+            code, so two identical runs produce the same words in the same order. Three lists, not one
+            score: a book that returns more and falls further has been shown to be different in two
+            directions, not better</li>
           </ul>
-          <div class="exit"><b>Exit:</b> A vs B vs benchmark, with a computed explanation of why they differ.</div>
+          <div class="exit"><b>Exit met:</b> the 8-holding basket against the S&amp;P 500 over
+          <b>4,894 shared sessions</b> (2007-01-04 → 2026-08-17, 14 sessions dropped to the intersection)
+          in ~330 ms: <b>beta 0.988</b>, alpha 5.70%, tracking error 6.65%, information ratio 0.84,
+          up capture 1.028, down capture 0.971, correlation 0.946, overlap 30%. Attribution residual
+          2.4e-13. Verdict: <em>"Balanced Growth beat S&amp;P 500 by 6.2 points a year"</em> — 17.17%
+          against 11.02% a year, 2,070.97% against 661.50% in total — <em>"most of the gap comes from
+          which sectors it weighted differently: allocation explains 81% of it."</em> A third subject
+          costs ~60 ms and one query; the heavy reads are constant.</div>
+          <div class="exit" style="border-top-style:solid;"><b>Three defects found by review, each one a
+          confident wrong answer rather than a crash.</b> The verdict compared each subject's <em>own</em>
+          window — 4,894 sessions against 4,908 — putting a 20-point error in the headline, fixed by
+          recomputing every Phase 2 family on the shared series. A sector whose long and short legs cancel
+          has no weighted-average return, and dividing its contribution by a net weight the legs had
+          erased amplified the quotient: selection +1.60 against interaction −1.59 on an active return of
+          0.017, equal and opposite so the reconciliation still held while the verdict read <em>"selection
+          explains 9350% of it."</em> Guarding on <em>exactly</em> zero was not enough — a sector-neutral
+          pair is exactly flat only on a rebalance day — so the test is now relative to gross exposure and
+          what cannot be attributed is carried explicitly. And <code>"Most of the gap comes from …"</code>
+          was emitted whenever a term was large in absolute terms, without checking it was most of
+          anything, which produced <em>"Most of the gap … allocation explains 0% of it."</em> All three are
+          fixed and regression-tested, long/short and leveraged cases included.</div>
         </div>
       </div>
 
       <div class="phase">
-        <div class="phase-head"><span class="phase-id">PHASE 4</span><span class="phase-name">Deep risk</span><span class="phase-ships"></span></div>
+        <div class="phase-head"><span class="phase-id">PHASE 4</span><span class="phase-name">Deep risk</span><span class="phase-ships"><span class="pill p-ok">complete · 785 tests passing</span></span></div>
         <div class="phase-body">
           <ul>
-            <li>Covariance/correlation matrices; MCTR/CCTR decomposition</li>
-            <li>Conditional correlation; PCA concentration; systematic vs idiosyncratic</li>
-            <li><strong>ETF look-through</strong> with residual disclosure</li>
-            <li><strong>Marginal what-if engine</strong> driving live sliders</li>
-            <li>Forward-risk layer: IV vs RV, implied range, event risk</li>
+            <li>✅ <strong>One canonical <code>RiskState</code></strong> — one window, one
+            covariance matrix, one weight vector, decided once. Every family reads it or a
+            state explicitly derived from it; nothing chooses its own sample. The what-if
+            engine derives a <em>child</em>, so a slider cannot edit the book behind it</li>
+            <li>✅ Sample covariance and the correlation derived from its cells, with
+            <strong>validity measured and never repaired</strong> — no nearest-PSD
+            projection and no shrinkage, because both return confident numbers describing
+            a matrix nobody supplied</li>
+            <li>✅ <strong>MCTR and CCTR reconciling to modeled volatility exactly</strong>
+            (residual ~1e-17) by Euler's theorem rather than by a normalization step.
+            Signed throughout: a hedge contributes negative risk and a share may exceed
+            100%, and clamping either would report a hedged book as a second long position</li>
+            <li>✅ PCA concentration from the covariance matrix — the reference book holds
+            8 securities and behaves like <strong>2.4 independent bets</strong>, with 61.8%
+            of its variance in one direction. No component is given an economic name: an
+            eigendecomposition cannot establish that a direction is "the market"</li>
+            <li>✅ Conditional correlation on the worst decile of reference days, and the
+            <strong>selection bias that comes with it disclosed rather than shipped</strong>
+            — on a book built to converge in drawdowns the architecture's literal metric
+            reports the <em>wrong sign</em>, so the summary is written from the falling-vs-rising
+            asymmetry instead</li>
+            <li>✅ Single-factor systematic/idiosyncratic split by regression, reconciling
+            to the same modeled variance the matrix produced (residual exactly 0) rather
+            than to a second opinion about it</li>
+            <li>✅ <strong>ETF look-through with a mandatory residual.</strong> Finding 04
+            measured live: SPY publishes 250 of 503 holdings (91.24%), IWM publishes 250 of
+            <strong>1,941</strong> (43.87%). NVDA's true exposure in the reference book is
+            12.48% against a 10% holding. Nothing is renormalized to hide the gap; the
+            residual gets its own row</li>
+            <li>✅ <strong>Marginal what-if at 0.11 ms</strong>, reusing the cached matrix
+            and only re-weighting. Funding policy is an input and is stamped — the same
+            +10% costs +1.87 points from cash and +0.38 pro-rata, and choosing silently
+            would answer a different question than the one asked</li>
+            <li>✅ Forward risk on horizon-matched implied-vs-realized pairs, with the
+            look-ahead inside that convenience handled: the realized leg is forward from
+            its own row, the newest ~30 rows have none, and no portfolio-level implied
+            volatility is offered because averaging constituent implieds ignores correlation</li>
           </ul>
-          <div class="exit"><b>Exit:</b> "where is my risk coming from" answered at position, sector and factor level.</div>
+          <div class="exit"><b>Exit met:</b> the 8-holding basket decomposed over
+          <b>4,894 sessions</b> in ~290 ms (payload ~87 ms): modeled volatility 20.55%
+          against Phase 2's realized 20.51% — two different questions, both shown —
+          diversification 1.23×, 89.7% of variance systematic at beta 0.99, and
+          <b>NVDA carrying 14.46% of the risk on an 8% weight</b>, which is the ranking
+          that differs from ranking by size. Look-through resolves 8 names into 278 with a
+          2.65% residual, reconciling to zero. Contributions reconcile to 1e-17; the factor
+          split to exactly 0.</div>
+          <div class="exit" style="border-top-style:solid;"><b>Three review defects, each
+          a confident wrong answer rather than a crash.</b> The cash residual was floored at
+          zero, so a book long 130% on margin reported no borrowing — the same
+          gross-versus-net defect Phases 2 and 3 each shipped once. An ETF nobody had
+          ingested was indistinguishable from an ordinary share, because "not a fund" and
+          "a fund we know nothing about" both arrived as a missing dictionary key. And the
+          risk split reconciled perfectly while meaning nothing: two near-identical
+          securities at +1.00 and −0.98 reported shares of <b>+192% and −92%</b> on a matrix
+          that was not even flagged near-singular — the direct analogue of Phase 3's Brinson
+          defect. The obvious diagnostic for that last one, the spread of the shares, turned
+          out not to work (a genuine market-neutral book and a degenerate near-hedge both
+          score 1.00); the diversification ratio separates them cleanly and is what the
+          guard uses. All fixed and regression-tested.</div>
         </div>
       </div>
 
       <div class="phase">
-        <div class="phase-head"><span class="phase-id">PHASE 5</span><span class="phase-name">Risk score &amp; alignment</span><span class="phase-ships">closes the Nitrogen loop</span></div>
+        <div class="phase-head"><span class="phase-id">PHASE 5</span><span class="phase-name">Risk score &amp; alignment</span><span class="phase-ships"><span class="pill p-ok">complete · 946 tests passing</span></span></div>
         <div class="phase-body">
           <ul>
-            <li>Risk questionnaire → tolerance score</li>
-            <li>Portfolio risk score (historical + implied probable range)</li>
-            <li>Alignment view: person vs portfolio, and the gap</li>
+            <li>✅ <strong>Three concepts, never merged</strong> — <code>InvestorTolerance</code>,
+            <code>PortfolioRiskScore</code> and <code>AlignmentAssessment</code> are separate objects
+            with separate statuses. Collapsing them into one "risk score" would hide which side of a
+            mismatch moved, and a single number cannot be both a statement about a person and a
+            statement about a portfolio.</li>
+
+            <li>✅ <strong>One axis both scores are read on</strong> — the 95% six-month probable
+            decline, mapped to 1–99 through a fixed anchor curve. The investor's answers and the
+            portfolio's volatility land on the same scale because they are converted into the same
+            physical quantity, which is what makes subtracting them mean anything.</li>
+
+            <li>✅ <strong>Seven questions, ceilings not points</strong> — three willingness, four
+            capacity; every answer caps the score rather than adding to it, and the lowest cap binds.
+            An unanswered question stays unanswered: never a default, never the middle option, never
+            zero. A stored response set names its questionnaire version, and a superseded version
+            <em>withholds the score</em> rather than reinterpreting old answers under new wording.</li>
+
+            <li>✅ <strong>Contradictions reported, never averaged</strong> — every pair of answers
+            within a dimension is checked, and a gap beyond 35 points is named in the investor's own
+            words. Threshold measured, not guessed: a rank-consistent respondent is at most 23 points
+            apart, while genuine disagreements run 53–78.</li>
+
+            <li>✅ <strong>Status-aware scoring</strong> — a Phase 4 metric contributes only when its
+            own status says it is interpretable. An unavailable measure is excluded and disclosed with
+            its reason; it never becomes a zero, which would score a book as carrying none of that
+            risk. Every excluded measure is listed on the screen.</li>
+
+            <li>✅ <strong>Base plus three capped adjustments</strong> — modeled volatility sets the
+            base; fat tails (CVaR-95 against its Gaussian shape), risk-direction concentration (PCA
+            effective dimensions) and gross beyond net add at most 6, 6 and 5, and at most 12 in
+            total, so the base always dominates. Documented double-counting review; no negative
+            adjustments, because diversification is already in <code>wᵀΣw</code>.</li>
+
+            <li>✅ <strong>The gap keeps its sign</strong> — <code>portfolio − tolerance</code>, banded
+            aligned / mild / material / severe, and restated in percentage points of six-month
+            decline. Under-risking is described neutrally: "unsafe", "too conservative" and "should"
+            appear nowhere, and the gap track is painted in neutral hues so colour cannot deliver a
+            verdict the prose declines to give.</li>
+
+            <li>✅ <strong>No advice, and no LLM in the score</strong> — deterministic arithmetic
+            throughout. The screen says what the mismatch is and which dimensions drive it; it emits
+            no buy list, no sell list and no target weights, because the model has no view on the
+            investor's alternatives.</li>
+
+            <li>✅ <strong>Reproducible</strong> — six model versions and a config hash over the
+            answers themselves, the portfolio version and Phase 4's own hash. Storage is append-only
+            in the Phase 0 <code>risk_profile</code> table with no DDL added; an assessment pinned to
+            a response id stays reproducible after the investor changes their mind.</li>
           </ul>
-          <div class="exit"><b>Exit:</b> the app can say "this portfolio fits this investor" — §2's missing loop.</div>
+          <div class="exit"><b>Exit:</b> the app can say "this portfolio fits this investor" — §2's missing loop — and say which side of the gap moved, how far, and what it could not measure.</div>
         </div>
       </div>
 
       <div class="phase">
-        <div class="phase-head"><span class="phase-id">PHASE 6</span><span class="phase-name">Scenarios &amp; stress</span><span class="phase-ships"></span></div>
+        <div class="phase-head"><span class="phase-id">PHASE 6</span><span class="phase-name">Scenarios &amp; stress</span><span class="phase-ships"><span class="pill p-ok">complete · 1,117 tests passing</span></span></div>
         <div class="phase-body">
           <ul>
-            <li>Scenario registry; historical replay library (GFC, COVID, 2022, rate regimes)</li>
-            <li>Custom per-security shocks with correlated propagation</li>
-            <li>Factor, vol-regime and rate-proxy shocks; stressed-correlation mode</li>
-            <li>Scenario comparison across subjects</li>
+            <li>✅ <strong>Observed, assumed and modeled never blend</strong> — three result
+            types with three evidence stamps. <code>RiskStress</code> has no field a loss could
+            be written into, <code>HistoricalReplay</code> has no propagation block, and
+            <code>ImmediateShock</code> has no wealth path. Within one shock the evidence is
+            tracked per security, so a model's inference never renders like a user's input.</li>
+
+            <li>✅ <strong>Historical replay on measured history</strong> — four versioned
+            windows whose dates were read off the stored SPY closes rather than quoted:
+            the 2007-10-09 to 2009-03-09 credit crisis, the 24-session COVID crash, its full
+            round trip to recovery, and the 2022 rate repricing. Dot-com, 1987 and LTCM are
+            <em>listed as unavailable with the reason</em>, because the spine starts in 2006.</li>
+
+            <li>✅ <strong>No second return engine</strong> — a replay is Phase 2's
+            <code>analyze()</code> with the window pinned. Cumulative return, drawdown, worst
+            session, volatility, the wealth path and the Cariño-linked contributions are all
+            the Phase 2 metric of the same name.</li>
+
+            <li>✅ <strong>Coverage is disclosed, never invented</strong> — a holding with no
+            history in the window is excluded and named; nothing is forward-filled, zero-filled
+            or proxied. Both net and gross coverage are reported, and the threshold is on gross
+            because a long/short book can be 100% covered on net with a fifth of its risk
+            missing. Below 80% gross, no figure is produced at all.</li>
+
+            <li>✅ <strong>Propagation is a regression beta, not a correlation</strong> —
+            <code>Σ<sub>US</sub>Σ<sub>SS</sub><sup>−1</sup>s</code>, the multivariate conditional
+            mean. Two securities equally correlated with the shocked name but at 10% and 40%
+            volatility respond −6% and −24%, not the same number. Solved jointly, so multiple
+            shocks are order-free; scale-free in time, so periodic and annualized agree.</li>
+
+            <li>✅ <strong>Singular systems are refused, not repaired</strong> — Gaussian
+            elimination with partial pivoting, no ridge, no jitter, no pseudo-inverse. A shocked
+            security that never moved and a collinear shocked pair are reported with different
+            sentences, because they are different problems.</li>
+
+            <li>✅ <strong>Volatility × m is covariance × m²</strong>, stated once in the type so
+            no call site can forget the square. Correlation stress converges toward a
+            single-factor world — <code>R′ = (1−λ)R + λE</code>, a convex combination of two PSD
+            matrices — so validity holds <em>by construction</em>. Verified on 1,800 randomly
+            generated matrices; the naive additive alternative breaks PSD-ness at λ≈0.6.</li>
+
+            <li>✅ <strong>A covariance stress produces no loss</strong>, and the base
+            <code>RiskState</code> is never mutated. Correlation convergence <em>lowers</em> a
+            hedged book's risk — correct, counterintuitive, and given its own finding rather
+            than left looking like a defect.</li>
+
+            <li>✅ <strong>One scenario across N portfolios</strong>, the definition passed
+            untouched to each so every result answers the same question, with a comparability
+            block naming any material difference in how much history stands behind each number.</li>
+
+            <li>✅ <strong>Two fingerprints</strong> — the method and the exact series consumed —
+            because a same-window price revision moves one and not the other.</li>
           </ul>
-          <div class="exit"><b>Exit:</b> "NVDA −20%, SPY −10%, vol up" answered for one or many portfolios.</div>
+          <div class="exit"><b>Exit:</b> "NVDA −20%, SPY −10%, vol up" answered for one or many portfolios — and every answer says whether it was measured, assumed or modelled. Hypothetical rate shocks are deferred: no duration data exists, and approximating one through equity correlations would be a number with no mechanism behind it.</div>
+        </div>
+      </div>
+
+      <div class="phase done">
+        <div class="phase-head"><span class="phase-id">PHASE 7</span><span class="phase-name">Deliverables &amp; monitoring</span><span class="phase-ships">shipped</span></div>
+        <div class="phase-body">
+          <ul>
+            <li>✅ <strong>The immutable <code>AnalysisSnapshot</code></strong> — every deliverable
+            refers to one. It pins the portfolio version and the questionnaire response set,
+            resolved exactly once and passed to every engine, and carries the payloads themselves
+            rather than a way to recompute them. Reading one is a <code>SELECT</code> and a
+            rehydration: 3.7&nbsp;ms against 880&nbsp;ms to 1.6&nbsp;s to build. Frozen all the way
+            down, because a frozen dataclass only stops attribute reassignment and the payload
+            underneath it was still a mutable dict.</li>
+
+            <li>✅ <strong>A report renders stored evidence and computes nothing.</strong>
+            <code>compose()</code> takes a snapshot and has no connection, no portfolio and no
+            price series to reach — the prohibition is in the signature. Five report kinds; a
+            section that could not be filled is shown with its reason where the figures would have
+            been, never dropped. Print is a document with the application chrome
+            <em>removed</em>, not hidden: hidden navigation is still in the tab order and the
+            accessibility tree.</li>
+
+            <li>✅ <strong>Rules, evaluations and alerts are three objects.</strong> Rules are
+            append-only versions, so an alert stays explicable after its threshold moves. Strict
+            inequalities on both sides of a hysteresis band, and a third answer — <em>holding</em>
+            — for a value inside it: measured, a metric oscillating around its trigger produces
+            six events without a band and one with. An unavailable metric never reads as a clear.
+            One snapshot answers every rule that watches a version: twelve rules cost the same as
+            one.</li>
+
+            <li>✅ <strong>The blotter reconciles cash by two routes that share no term</strong> —
+            the cash column against the positions valued share by share. Signed NAV fractions
+            throughout, so a short moving from −20% to −5% is a BUY that spends cash. Ten trade
+            intents, because BUY and SELL say almost nothing on a hedged book. Whole-share
+            rounding reports its residual instead of absorbing it. No optimiser: B already
+            exists.</li>
+
+            <li>✅ <strong>Income and cost are measurements; tax is unavailable and says why.</strong>
+            Trailing dividends from 729 stored payments, restated to the current share basis, with
+            the securities whose returns already include them flagged rather than double-counted.
+            Fund expense from the vendor's ratio, which is a <em>percent</em> — storing it
+            unchanged would report SPY as charging 9.45%. No position carries a cost basis and
+            <code>tax_lot</code> is empty, so the tax estimate is unavailable, the requirements are
+            listed, and nothing infers a basis from price history.</li>
+
+            <li>✅ <strong>Monte Carlo runs on stated assumptions only.</strong> Not a realized
+            CAGR, not the Phase 5 score, not a goal read out of the questionnaire — a blank
+            required field is refused by name. Log-normal GBM calibrated so the expected multiple
+            is exactly (1+μ)ᵀ, seeded explicitly with Box-Muller written out, so the same inputs
+            and seed give an identical payload. Drawn as a percentile band, worded as a
+            percentile.</li>
+          </ul>
+          <div class="exit"><b>Exit:</b> analysis leaves the screen and still means the same thing six months later. There is no scheduler — a rule is evaluated when asked and the screen says so — and no PDF toolchain; the printable report is HTML served without chrome.</div>
+        </div>
+      </div>
+
+      <div class="phase done">
+        <div class="phase-head"><span class="phase-id">PHASE 8</span><span class="phase-name">Platform hardening</span><span class="phase-ships">shipped</span></div>
+        <div class="phase-body">
+          <ul>
+            <li>✅ <strong>Isolation is enforced by the database, not by the queries.</strong>
+            Roughly a hundred and fifty hand-written statements read rows by their bare
+            primary key, and retrofitting a tenant predicate onto each is a change no
+            reviewer can verify by reading. So the predicate lives in row-level policies —
+            <code>FORCE</code>d, because Postgres otherwise exempts the table owner and this
+            application <em>is</em> the owner — driven by a scope attached to the connection
+            rather than to the query. Ninety <code>with session()</code> call sites became
+            tenant-scoped without being edited. <strong>No tenant in scope means nothing is
+            visible</strong>, never everything, which is a property of three-valued logic
+            rather than of anything a migration remembered.</li>
+
+            <li>✅ <strong>Authorization is a second layer answering a different question.</strong>
+            The policies say which rows exist for a caller; <code>platform.policy</code> says
+            whether the caller may act. Every route is classified in one machine-readable
+            inventory and an unclassified route is <em>refused</em> — two tests hold the
+            correspondence in both directions, so a route added without a decision about who
+            may reach it fails the suite instead of shipping open. "Not yours" and "does not
+            exist" are the same four words, or the application becomes an oracle for which
+            identifiers exist elsewhere.</li>
+
+            <li>✅ <strong>Nothing is cached in a session.</strong> Enabled-ness, membership
+            and role are read fresh on every request, so a suspension binds on the next one
+            rather than whenever the session happens to lapse. Argon2id for passwords with
+            timing equalised against an unknown address; SHA-256 for the high-entropy
+            session and key tokens, because they are a different problem. The first sign-in
+            is obtained by somebody at the machine running a command — there is no default
+            credential in the source and a test asserts it.</li>
+
+            <li>✅ <strong>The optimizer proposes and never applies.</strong> Minimum
+            variance agrees with its closed form to 1e-9 and with an independent Gaussian
+            elimination to 1e-7; risk parity puts every CCTR share at exactly 0.125 on the
+            real eight-holding book. Maximum Sharpe refuses without explicit expected
+            returns — a realized return is what happened, not a forecast — and the
+            covariance is annualized <em>once</em>, after a first version divided an annual
+            excess return by a daily volatility and reported a Sharpe of 5.05 where the
+            truth was 0.32.</li>
+
+            <li>✅ <strong>Options are beside the risk model, not inside it.</strong> The
+            provider's Greeks are real and were verified against Black-Scholes before
+            anything was built on them: vega is quoted per <em>percentage point</em>, a
+            factor of a hundred that aggregates silently. A contract is
+            <code>contracts × multiplier × price</code>, signed, so a written put shows
+            positive delta and positive theta. Each total carries its own coverage, and a
+            total with no contributors is absent rather than zero. Phase 4's model is linear
+            and has no volatility factor; the screen says so rather than pretending
+            otherwise.</li>
+
+            <li>✅ <strong>Currency is arithmetic, not a label.</strong> One canonical quote
+            direction, one stored row per pair with the inverse computed. Conversion happens
+            at the price level, before returns, so an FX move is inside every observation the
+            risk model sees — and the interaction term is kept, because a stock down 20% in a
+            month the currency fell 10% loses 28%, not 30%. The provider publishes no rates —
+            <code>/api/forex/*</code> answers 404, verified — so rates are entered, and a day
+            without one is uncovered rather than converted at 1.0.</li>
+
+            <li>✅ <strong>Two external surfaces, both read-only, both through one service
+            layer.</strong> <code>/api/v1</code> is a translation of the internal payloads
+            rather than a publication of them; the MCP server reaches the same functions and
+            takes no tenant from the model — every tool schema forbids extra properties. A
+            key's authority is its scopes <em>intersected with</em> its owner's role, so
+            demoting somebody narrows every key they hold.</li>
+          </ul>
+          <div class="exit"><b>Exit:</b> a multi-tenant product that can be put behind TLS
+          and given to more than one person. Review found a privilege inversion — an admin
+          could strip an owner's role, because the guard checked the rank being granted and
+          never the rank being taken away — an adoption path that had never once run, and a
+          currency gap bridged into a one-day return. All fixed, each with a test that fails
+          against the old code.</div>
         </div>
       </div>
 
       <div class="phase">
-        <div class="phase-head"><span class="phase-id">PHASE 7</span><span class="phase-name">Deliverables &amp; monitoring</span><span class="phase-ships"></span></div>
+        <div class="phase-head"><span class="phase-id">PHASE 9</span><span class="phase-name">Model workspace &amp; information architecture</span><span class="phase-ships">shipped</span></div>
         <div class="phase-body">
           <ul>
-            <li>Proposal/report generation with immutable snapshots</li>
-            <li>Drift &amp; threshold alerts; trade blotter for A→B</li>
-            <li>Income/cost module; tax transition cost; Monte Carlo goal projection</li>
+            <li>✅ <strong>Four destinations at the root, not twenty-two.</strong> Every
+            capability Phases 0-8 built stayed; the hierarchy changed. Models, Clients,
+            Discovery and Reports are the product, and one Platform row stands in front of
+            the operational surfaces — Coverage, the data spine, import, people, keys, the
+            audit log and settings. Nothing was deleted and nothing became unreachable: the
+            mapping from each old rail row to its new home is written out in
+            <code>docs/model-workspace-map.md</code>, and every old URL still answers.</li>
+
+            <li>✅ <strong>Depth appears on entering the object.</strong> Opening a model
+            reveals its own fourteen destinations, grouped into Analysis, Planning and
+            Operations, in the rail beneath the global rows. The screens are the Phase 1-8
+            screens, unedited, rendered at a route that already knows which model it is
+            about — so the nine link-button pickers and six <code>&lt;select&gt;</code>
+            elements that each independently defaulted to <code>portfolios[0]</code> are
+            suppressed inside a workspace. Choosing a model on Risk used to teach Alignment
+            nothing.</li>
+
+            <li>✅ <strong>The ambient model is presentation and authorizes nothing.</strong>
+            A <code>ContextVar</code> carries a name and an id for the shell to draw. It is
+            entered only after the model has been read through the ordinary tenant-scoped
+            connection, so a forged id resolves to nothing exactly as row-level security
+            already guaranteed, and every workspace route is classified in the inventory with
+            the same permission its delegate required. Entering a model widens nothing.</li>
+
+            <li>✅ <strong>Draft is a real column, not a derived guess.</strong> The domain
+            had no lifecycle state — <code>PortfolioDraft</code> is a transient validation
+            object and <code>is_archived</code> answers a different question — so migration
+            006 adds <code>portfolio.status</code> with a CHECK constraint, defaulting to
+            <code>active</code> so no existing row moved. The browser builder creates drafts
+            and the JSON API keeps its published default. Nothing on
+            <code>portfolio_version</code> changed, so no immutable version acquired a
+            mutable state and no <code>config_hash</code> moved.</li>
           </ul>
-          <div class="exit"><b>Exit:</b> analysis leaves the screen and there's a reason to come back.</div>
+          <div class="exit"><b>Exit:</b> a product that reads as one tool rather than as a
+          shelf of modules, with every Phase 2-8 figure unchanged and every regression pin
+          intact.</div>
         </div>
       </div>
 
       <div class="phase">
-        <div class="phase-head"><span class="phase-id">PHASE 8</span><span class="phase-name">Platform hardening</span><span class="phase-ships">multi-user for real</span></div>
+        <div class="phase-head"><span class="phase-id">PHASE 10</span><span class="phase-name">Clients &amp; accounts</span><span class="phase-ships">planned</span></div>
         <div class="phase-body">
           <ul>
-            <li>Auth, sessions, <strong>roles &amp; permissions</strong>, row-level authorization, tenant isolation, audit</li>
-            <li>Optimizer (max-Sharpe / min-variance / risk parity)</li>
-            <li>Public analytics API + <strong>MCP server</strong> for agent access</li>
-            <li>Options positions with Greeks; multi-currency</li>
+            <li>The household, and the people in it. Which models belong to whom, the
+            accounts they sit in, and the record of what was discussed.</li>
+
+            <li>Registration type, custodian and tax treatment per account, so an allocation
+            can be <em>placed</em> rather than only designed. Tax treatment changes which
+            holding belongs where, so it cannot be a label on a model — it has to be its own
+            record.</li>
           </ul>
-          <div class="exit"><b>Exit:</b> publishable multi-tenant product. Security work lands here by your instruction — the data model already anticipates it.</div>
+          <div class="exit"><b>Exit:</b> a model can be attached to the person it was built
+          for, and an allocation can be placed into real accounts.</div>
         </div>
       </div>
     </section>

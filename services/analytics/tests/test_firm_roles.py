@@ -1,0 +1,255 @@
+"""The firm's two job titles, pinned to Ramos roles.
+
+The firm describes its people as **Portfolio Manager** and **Advisor**. Ramos
+has four roles and knows nothing about either word. The mapping is:
+
+    Portfolio Manager -> MEMBER
+    Advisor           -> VIEWER
+
+It needs no new code, which is the whole point of `WORKBOOK_EXPORT` having been
+split out of `PORTFOLIO_WRITE` in the hardening pass: an advisor can send a
+client a spreadsheet without also being able to rewrite holdings and weights.
+
+What this module protects is that the mapping stays true. A permission moved
+between `_VIEWER` and `_MEMBER` for some unrelated reason is a one-line edit
+that silently changes what an advisor may do to a client's portfolio, and
+nothing else in the suite would notice: the existing role tests assert the
+policy mechanism, not the firm's own expectations of it.
+
+These are assertions about the permission tables, so they need no database and
+no HTTP. `test_advisor_export.py` covers the other half — that a real export
+performed by a viewer writes no portfolio, version, position, client or report
+row — and it does that by counting rows rather than by trusting this mapping.
+
+Pure, ~1 ms.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from ramos.platform.types import ROLE_PERMISSIONS, Permission as P, Role
+
+#: The firm's words on the left, so a reader comparing this file against the
+#: brief does not have to translate.
+PORTFOLIO_MANAGER = Role.MEMBER
+ADVISOR = Role.VIEWER
+
+
+def held(role: Role) -> frozenset:
+    return ROLE_PERMISSIONS[role]
+
+
+# --------------------------------------------------------------- the advisor
+
+
+def test_an_advisor_can_read_the_things_the_brief_lists() -> None:
+    """"Can view permitted model information" -- every read the screens need."""
+    for permission in (
+        P.PORTFOLIO_READ,
+        P.CLIENT_READ,
+        P.ANALYTICS_READ,
+        P.REPORT_READ,
+        P.MONITORING_READ,
+    ):
+        assert permission in held(ADVISOR), f"an advisor cannot {permission.value}"
+
+
+def test_an_advisor_can_download_the_workbook() -> None:
+    """The capability this role split exists for.
+
+    Both Excel download routes required `PORTFOLIO_WRITE` until the hardening
+    pass, so the only way to let somebody download was to let them rewrite
+    weights. `WORKBOOK_EXPORT` is what separated the two.
+    """
+    assert P.WORKBOOK_EXPORT in held(ADVISOR)
+
+
+def test_an_advisor_cannot_modify_holdings_or_weights() -> None:
+    """"Cannot modify model holdings or weights" -- the constraint that matters.
+
+    Stated as a list rather than as `PORTFOLIO_WRITE` alone, because a portfolio
+    can be changed through more than one permission and an advisor must hold
+    none of them.
+    """
+    for permission in (
+        P.PORTFOLIO_WRITE,
+        P.SNAPSHOT_CREATE,
+        P.REPORT_GENERATE,
+        P.TRANSITION_WRITE,
+        P.MONITORING_WRITE,
+        P.CLIENT_WRITE,
+        P.SECURITY_ONBOARD,
+    ):
+        assert permission not in held(ADVISOR), (
+            f"an advisor holds {permission.value}, which can change a workspace"
+        )
+
+
+def test_an_advisor_cannot_reach_administration() -> None:
+    for permission in (P.USER_MANAGE, P.APIKEY_MANAGE, P.AUDIT_READ, P.TENANT_MANAGE):
+        assert permission not in held(ADVISOR)
+
+
+# ------------------------------------------------------- the portfolio manager
+
+
+def test_a_portfolio_manager_can_edit_and_analyse() -> None:
+    for permission in (
+        P.PORTFOLIO_READ,
+        P.PORTFOLIO_WRITE,
+        P.ANALYTICS_READ,
+        P.SCENARIO_RUN,
+        P.OPTIMIZER_RUN,
+        P.SNAPSHOT_CREATE,
+        P.REPORT_GENERATE,
+    ):
+        assert permission in held(PORTFOLIO_MANAGER)
+
+
+def test_a_portfolio_manager_can_also_download_the_workbook() -> None:
+    """Explicit, not inherited by luck. The brief lists it for both roles."""
+    assert P.WORKBOOK_EXPORT in held(PORTFOLIO_MANAGER)
+
+
+def test_a_portfolio_manager_is_not_an_administrator() -> None:
+    """Doing the work and managing the people are different jobs."""
+    for permission in (P.USER_MANAGE, P.APIKEY_MANAGE, P.TENANT_MANAGE):
+        assert permission not in held(PORTFOLIO_MANAGER)
+
+
+# ------------------------------------------------------------ the relationship
+
+
+def test_an_advisor_holds_strictly_less_than_a_portfolio_manager() -> None:
+    """A proper subset, both directions asserted.
+
+    `_MEMBER` is built as `_VIEWER | {...}`, so containment holds by
+    construction today. It is asserted anyway because that construction is one
+    edit away from changing, and the day it does, the question "can an advisor
+    do something a portfolio manager cannot" needs a test rather than a reading.
+    """
+    assert held(ADVISOR) < held(PORTFOLIO_MANAGER)
+
+
+def test_the_only_write_an_advisor_shares_is_the_workbook_export() -> None:
+    """The boundary, expressed as the set difference.
+
+    If a future permission lands in `_VIEWER`, this fails and names it -- which
+    is the point. Read permissions are enumerated here so that adding one is a
+    deliberate edit to this list rather than a silent widening.
+    """
+    reads = {
+        P.PORTFOLIO_READ,
+        P.CLIENT_READ,
+        P.ANALYTICS_READ,
+        P.REPORT_READ,
+        P.MONITORING_READ,
+    }
+    assert held(ADVISOR) == reads | {P.WORKBOOK_EXPORT}
+
+
+# ------------------------------------------------ the two limits, pinned as such
+
+
+def test_authorization_has_no_per_model_granularity() -> None:
+    """"Permitted models" means every model in the workspace.
+
+    `policy.decide` takes a permission and a TENANT, never a portfolio id, and
+    row-level security is keyed on the tenant. So there is no way to give an
+    advisor one client's models and not another's.
+
+    Pinned as a test rather than left in prose because it is the single most
+    likely misreading of the role mapping, and because the day somebody adds a
+    `portfolio_id` parameter to `decide` this test should fail and be rewritten
+    -- that would be the feature arriving, not a regression.
+    """
+    import inspect
+
+    from ramos.platform import policy
+
+    parameters = set(inspect.signature(policy.decide).parameters)
+    assert "portfolio_id" not in parameters
+    assert "tenant_id" in parameters
+
+
+def test_an_advisor_cannot_open_scenarios_or_strategies() -> None:
+    """Pre-existing, deliberate, and easy to report as a bug.
+
+    This codebase bundles *viewing* a scenario with *running* one, so the two
+    screens sit behind member-tier permissions. An advisor at VIEWER cannot open
+    either. Recorded in the hardening pass and unchanged; splitting them into
+    read/run pairs is a separate decision, for which `WORKBOOK_EXPORT` is the
+    worked example.
+    """
+    from ramos.platform.routes import ACCESS
+
+    for path, permission in (
+        ("/models/{model_id}/scenarios", P.SCENARIO_RUN),
+        ("/models/{model_id}/strategies", P.OPTIMIZER_RUN),
+    ):
+        rule = ACCESS[("GET", path)]
+        assert rule.permission is permission
+        assert permission not in held(ADVISOR)
+
+
+# ------------------------------------------- the workstation agent's authority
+
+
+def test_neither_job_title_can_use_the_agent_scope() -> None:
+    """Requirement 17 of the agent brief.
+
+    `ENRICHMENT_SYNC` is OWNER-only. A Portfolio Manager or an Advisor holding
+    an API key cannot mint one that syncs Bloomberg enrichment, because a key's
+    authority is its scopes INTERSECTED with its owner's role -- so the scope is
+    inert in their hands even if it is named on the key.
+    """
+    for role in (PORTFOLIO_MANAGER, ADVISOR):
+        assert P.ENRICHMENT_SYNC not in held(role)
+
+
+def test_only_an_owner_carries_the_agent_permission() -> None:
+    carriers = [r for r in Role if P.ENRICHMENT_SYNC in held(r)]
+    assert carriers == [Role.OWNER], (
+        "the agent permission must be owner-only; it authorises writing the "
+        f"enrichment snapshot every advisor export then quotes. Found: {carriers}"
+    )
+
+
+def test_an_agent_key_can_reach_nothing_but_enrichment() -> None:
+    """Requirement 18, and the reason the scope grants one permission.
+
+    Notably it does NOT carry PORTFOLIO_READ, which every other scope does --
+    because every other scope answers questions about a portfolio and this one
+    does not. The agent is handed tickers and returns Bloomberg values; which
+    models those tickers came from is none of its business, and a key that could
+    enumerate them would be worth more than the job needs.
+    """
+    from ramos.platform.types import SCOPE_PERMISSIONS, Scope
+
+    granted = SCOPE_PERMISSIONS[Scope.ENRICHMENT_SYNC]
+    assert granted == frozenset({P.ENRICHMENT_SYNC})
+    for forbidden in (
+        P.PORTFOLIO_READ, P.PORTFOLIO_WRITE, P.CLIENT_READ, P.ANALYTICS_READ,
+        P.REPORT_READ, P.WORKBOOK_EXPORT, P.USER_MANAGE, P.APIKEY_MANAGE,
+    ):
+        assert forbidden not in granted, f"the agent scope grants {forbidden.value}"
+
+
+def test_the_agent_routes_require_that_permission_and_nothing_weaker() -> None:
+    from ramos.platform.routes import ACCESS
+
+    agent_routes = [k for k in ACCESS if k[1].startswith("/api/agent/")]
+    assert len(agent_routes) == 3, f"expected three agent routes, found {agent_routes}"
+    for key in agent_routes:
+        assert ACCESS[key].permission is P.ENRICHMENT_SYNC
+
+
+def test_the_agent_api_is_not_on_the_read_only_public_router() -> None:
+    """`/api/v1` is read-only by construction -- every route goes through
+    `pipeline.readonly`. The agent writes a snapshot, so putting it there would
+    either break that invariant or hide a write behind a read-only facade."""
+    from ramos.platform.routes import ACCESS
+
+    assert not any(k[1].startswith("/api/v1/agent") for k in ACCESS)
+    assert any(k[1].startswith("/api/agent/") for k in ACCESS)

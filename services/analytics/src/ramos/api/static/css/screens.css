@@ -1,0 +1,3256 @@
+/* ============================================================================
+   Screen-scoped composition. Everything here is layout for one region that has
+   no second use; anything reused twice belongs in components.css.
+   ========================================================================== */
+
+/* ------------------------------------------------------------- figure band */
+
+/* Not seven equal cells. Equal cells promote everything and therefore nothing,
+   and the seven counts on this screen are not equally important: the coverage
+   span is what the whole data spine exists to establish, so it leads at a
+   larger step and the rest support it at one size down. Hairline-separated
+   cells in one band, not cards — same information, roughly 40% less vertical
+   space, and no nested containers.
+
+   Column count is fixed per breakpoint rather than auto-fit, because the cells
+   carry their own separators and a separator has to know where a row ends.
+   auto-fit wrapped unpredictably, and a wrapped row exposed that cells only had
+   a right-hand rule, so two rows ran together. */
+.figures {
+  display: grid;
+  grid-template-columns: 1.7fr repeat(4, minmax(0, 1fr));
+  border: var(--hair) solid var(--rule);
+  border-radius: var(--r);
+  background: var(--surface);
+  overflow: hidden;
+  margin-bottom: var(--s-5);
+}
+
+.figure {
+  min-width: 0;
+  padding: var(--s-3) var(--s-4);
+  border-right: var(--hair) solid var(--rule);
+}
+
+.figure:last-child { border-right: 0; }
+.figure.lead { padding-left: var(--edge-x); background: var(--sunken); }
+
+.figure-k {
+  display: block;
+  font-family: var(--mono);
+  font-size: var(--t-micro);
+  font-weight: 600;
+  letter-spacing: var(--tr-label);
+  text-transform: uppercase;
+  color: var(--muted);
+  /* Wraps rather than truncating: these labels are one or two words and fit on
+     one line at desktop widths, and at narrow widths a second line costs a few
+     pixels where "classificatio…" costs the reader the meaning. */
+  text-wrap: balance;
+}
+
+.figure-v {
+  display: flex;
+  align-items: baseline;
+  gap: var(--s-2);
+  margin-top: 2px;
+  font-family: var(--mono);
+  font-size: var(--t-figure);
+  line-height: var(--lh-tight);
+  letter-spacing: var(--tr-figure);
+}
+
+.figure.lead .figure-v { font-size: var(--t-display); }
+
+/* A zero here is a real state, not a broken number. */
+.figure-v.zero { color: var(--faint); }
+.figure-v.pos  { color: var(--pos); }
+.figure-v.neg  { color: var(--neg); }
+
+/* Inline, never stacked. As a third line this set the height of every cell in
+   the grid, so one annotation on one figure bought a band of dead space across
+   all five. */
+.figure-note {
+  font-family: var(--sans);
+  font-size: var(--t-micro);
+  font-weight: 400;
+  letter-spacing: normal;
+  color: var(--faint);
+}
+
+/* The word joining two dates. It is a connector, not data, so it recedes — but
+   it recedes to --faint, which is still text. It was set to --rule-2 and measured
+   1.31:1: legible only to someone who already knew what it said. */
+.figure-sub .joiner { color: var(--faint); padding: 0 2px; }
+
+.figure-sub {
+  margin-top: 2px;
+  font-family: var(--mono);
+  font-size: var(--t-micro);
+  color: var(--faint);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@media (max-width: 1180px) {
+  .figures { grid-template-columns: 1.7fr repeat(2, minmax(0, 1fr)); }
+  .figure:nth-child(3n) { border-right: 0; }
+  .figure:not(:nth-last-child(-n+2)) { border-bottom: var(--hair) solid var(--rule); }
+  .figure.lead { grid-column: 1 / -1; border-right: 0; }
+}
+
+@media (max-width: 560px) {
+  .figures { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .figure { border-right: var(--hair) solid var(--rule); }
+  .figure:nth-child(2n), .figure:last-child { border-right: 0; }
+  .figure:not(:nth-last-child(-n+1)) { border-bottom: var(--hair) solid var(--rule); }
+}
+
+/* ---------------------------------------------------------- dashboard grid */
+
+/* Wide region and a rail, not two halves. The left column holds the things you
+   read across (a timeline, a table); the right holds the things you read down
+   (what needs attention, one series). At 1240px the rail stops being wide
+   enough for its own content and the two stack — which is a decision about
+   content, not a device breakpoint. */
+.split {
+  display: grid;
+  grid-template-columns: minmax(0, 1.6fr) minmax(336px, 1fr);
+  gap: var(--s-5);
+  margin-bottom: var(--s-6);
+  align-items: start;
+}
+
+.split > * { min-width: 0; }
+
+.stack { display: grid; gap: var(--s-5); }
+
+@media (max-width: 1240px) {
+  .split { grid-template-columns: minmax(0, 1fr); }
+}
+
+.grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--s-5);
+}
+
+@media (max-width: 900px) {
+  .grid-2 { grid-template-columns: minmax(0, 1fr); }
+}
+
+/* ------------------------------------------------------- coverage timeline */
+
+/* Per-security stored history as spans on one shared axis. This is the fact the
+   data spine is for — that a portfolio can only honestly be measured over the
+   window every holding covers — and it is unreadable as a column of two dates
+   per row. Drawn with positioned elements against a percentage axis; no chart
+   library, and it stays legible at any width because the axis is the container. */
+.timeline {
+  padding: var(--s-4) var(--edge-x) var(--s-3);
+  /* One declaration of the column geometry, used by the lanes, the axis and the
+     window overlay. Three copies is how an overlay ends up a few pixels off the
+     axis it is supposed to be measured against. */
+  --tl-cols: 58px minmax(0, 1fr) 52px;
+}
+
+/* The lanes and the band that crosses all of them.
+
+   The shared window has to span every row, so it cannot live inside a row's
+   track — as a child of the first `.tl-track` it rendered as a 22px dash beside
+   the first ticker, which read as a stray mark rather than as a window. It is
+   now an overlay over the whole lane block, laid out on the same grid so its
+   percentage space is identical to each track's. */
+.tl-lanes { position: relative; }
+
+.tl-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  display: grid;
+  grid-template-columns: var(--tl-cols);
+  gap: var(--s-3);
+  pointer-events: none;
+}
+
+.tl-window-host { position: relative; }
+
+/* Above the overlay, so the spans read over the band rather than under it. */
+.tl-row { position: relative; z-index: 1; }
+
+.tl-row {
+  display: grid;
+  grid-template-columns: var(--tl-cols);
+  align-items: center;
+  gap: var(--s-3);
+  height: 22px;
+}
+
+.tl-tick {
+  font-family: var(--mono);
+  font-size: var(--t-data);
+  font-weight: 600;
+  color: var(--ink-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tl-track {
+  position: relative;
+  height: 100%;
+  /* The axis reads as an axis because of the ruled grid behind it, and the grid
+     is honest: one line per five years of the range it spans, drawn from the
+     same rule token as everything else. */
+  background:
+    repeating-linear-gradient(to right,
+      var(--rule-2) 0 1px,
+      transparent 1px var(--tl-gridstep, 20%));
+  background-position: left center;
+  background-size: 100% 11px;
+  background-repeat: no-repeat;
+}
+
+.tl-span {
+  position: absolute;
+  top: 50%;
+  height: 9px;
+  margin-top: -4.5px;
+  border-radius: 1px;
+  background: var(--accent-line);
+  /* Enters by growing along the axis from its own start date. One authored
+     moment on the screen, 320ms, and it is the region's own reveal rather than
+     an entrance repeated on every section. */
+  transform-origin: left center;
+}
+
+.tl-span.total-return { background: var(--accent); }
+.tl-span.unclassified { background: var(--warn); }
+
+/* The window every holding shares, marked on the same axis so the cost of a
+   single recent listing is visible rather than stated. */
+.tl-window {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  border-left: var(--hair) dashed var(--accent);
+  border-right: var(--hair) dashed var(--accent);
+  background: color-mix(in oklab, var(--accent) 8%, transparent);
+  pointer-events: none;
+}
+
+.tl-axis {
+  display: grid;
+  grid-template-columns: var(--tl-cols);
+  gap: var(--s-3);
+  margin-top: var(--s-2);
+  padding-top: var(--s-2);
+  border-top: var(--hair) solid var(--rule);
+}
+
+.tl-axis-scale {
+  display: flex;
+  justify-content: space-between;
+  font-family: var(--mono);
+  font-size: var(--t-micro);
+  color: var(--faint);
+}
+
+.tl-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s-2) var(--s-4);
+  padding: var(--s-3) var(--edge-x);
+  border-top: var(--hair) solid var(--rule);
+  font-size: var(--t-micro);
+  color: var(--muted);
+}
+
+.tl-legend > span { display: inline-flex; align-items: center; gap: var(--s-2); }
+
+.swatch {
+  width: 14px;
+  height: 8px;
+  border-radius: 1px;
+  background: var(--accent-line);
+  flex: 0 0 auto;
+}
+
+.swatch.total-return { background: var(--accent); }
+.swatch.unclassified { background: var(--warn); }
+.swatch.window {
+  background: color-mix(in oklab, var(--accent) 12%, transparent);
+  border-left: var(--hair) dashed var(--accent);
+  border-right: var(--hair) dashed var(--accent);
+}
+
+@media (max-width: 560px) {
+  .timeline { --tl-cols: 46px minmax(0, 1fr) 40px; }
+}
+
+/* --------------------------------------------------------------- series */
+
+/* One line, real data, no axis furniture beyond the two labels that make it
+   readable. A rate history is content here — the engine's risk-free input —
+   not a decorative sparkline standing in for one. */
+.series { padding: var(--s-4) var(--edge-x) var(--s-3); }
+
+.series-head { display: flex; align-items: baseline; gap: var(--s-2); margin-bottom: var(--s-3); }
+
+.series-now {
+  font-family: var(--mono);
+  font-size: var(--t-figure);
+  letter-spacing: var(--tr-figure);
+  color: var(--ink);
+}
+
+.series-when { font-family: var(--mono); font-size: var(--t-micro); color: var(--faint); }
+
+.series svg { display: block; width: 100%; height: 84px; overflow: visible; }
+.series .line { fill: none; stroke: var(--accent); stroke-width: 1.25; vector-effect: non-scaling-stroke; }
+.series .area { fill: color-mix(in oklab, var(--accent) 11%, transparent); stroke: none; }
+.series .base { stroke: var(--rule); stroke-width: 1; vector-effect: non-scaling-stroke; }
+
+.series-scale {
+  display: flex;
+  justify-content: space-between;
+  margin-top: var(--s-2);
+  font-family: var(--mono);
+  font-size: var(--t-micro);
+  color: var(--faint);
+}
+
+/* An underwater curve is the same shape as a growth curve and means the
+   opposite, so it does not borrow the accent. `.base` marks the zero line the
+   depth is measured from, which is the only axis furniture it needs. */
+.series.negative .line { stroke: var(--neg); }
+.series.negative .area { fill: color-mix(in oklab, var(--neg) 12%, transparent); }
+.series.negative .series-now { color: var(--neg); }
+
+/* ---------------------------------------------------------- metric rows */
+
+/* The methodology sentence under a metric's value. A metric that cannot be
+   explained in one line is a metric nobody can defend, so the explanation sits
+   with the number rather than behind a click.
+
+   It is not `.figure-note`: that one lives inside the figures band, where the
+   grid separates it from the value. In a key/value cell an inline span runs
+   straight on from the number it annotates — "2070.97%Compounded daily returns"
+   — so this one is a block with its own leading. */
+/* ------------------------------------------------------- overlaid series */
+
+/* A comparison draws several lines on one pair of axes. `.series` styles exactly
+   one, so an overlay needs its own slot per subject — and the slots have to be
+   distinguishable without colour alone, because a reader with a colour-vision
+   deficiency still has to be able to follow which line is theirs. So each slot
+   pairs a token colour with a dash pattern, and the legend repeats both.
+
+   Four slots. Beyond four subjects a line chart stops being readable whatever the
+   palette does, and the screen offers three. */
+.series.overlay svg { height: 148px; }
+.series.overlay .line { stroke-width: 1.5; }
+
+.series .s1 { stroke: var(--accent); }
+.series .s2 { stroke: var(--neg); stroke-dasharray: 5 3; }
+.series .s3 { stroke: var(--warn); stroke-dasharray: 2 2.5; }
+.series .s4 { stroke: var(--info); stroke-dasharray: 8 3 2 3; }
+
+.series .area.s1 { fill: color-mix(in oklab, var(--accent) 10%, transparent); stroke: none; }
+
+/* The legend carries the same swatch treatment the coverage timeline uses, so a
+   reader who has learned one has learned both. */
+.series-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s-2) var(--s-4);
+  padding: 0 var(--edge-x) var(--s-3);
+  font-size: var(--t-micro);
+  color: var(--muted);
+}
+
+.series-legend > span { display: inline-flex; align-items: center; gap: var(--s-2); }
+
+.series-legend .swatch {
+  width: 18px;
+  height: 0;
+  border-top-width: 2px;
+  border-top-style: solid;
+  flex: none;
+}
+
+.series-legend .swatch.s1 { border-top-color: var(--accent); }
+.series-legend .swatch.s2 { border-top-color: var(--neg); border-top-style: dashed; }
+.series-legend .swatch.s3 { border-top-color: var(--warn); border-top-style: dotted; }
+.series-legend .swatch.s4 { border-top-color: var(--info); border-top-style: dashed; }
+
+.series-legend .value { font-family: var(--mono); color: var(--ink-2); }
+
+/* The subject a comparison measures everything else against. Marked in the legend
+   rather than only in prose, because "which one is the benchmark" is the first
+   question a reader asks of any comparison chart. */
+.series-legend .reference { color: var(--faint); }
+
+.metric-why {
+  display: block;
+  margin-top: calc(var(--s-1) / 2);
+  /* Prose in a data cell, like `.name`: `tbody td` is `nowrap` so a numeric
+     column cannot break mid-figure, and a sentence inheriting that runs off the
+     side of its own cell instead of wrapping. */
+  white-space: normal;
+  max-width: 62ch;
+  color: var(--faint);
+  font-family: var(--sans);
+  font-size: var(--t-micro);
+  font-weight: 400;
+  letter-spacing: normal;
+  line-height: var(--lh);
+}
+
+/* ------------------------------------------------------------- attention */
+
+/* Open data-quality flags. A list rather than a table, because there are few of
+   them, each needs a sentence, and the sentence is the point. */
+.attn { list-style: none; }
+
+.attn > li {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: var(--s-1) var(--s-3);
+  padding: var(--s-3) var(--edge-x);
+  border-bottom: var(--hair) solid var(--rule);
+}
+
+.attn > li:last-child { border-bottom: 0; }
+
+.attn .who {
+  grid-column: 1;
+  font-family: var(--mono);
+  font-size: var(--t-data);
+  font-weight: 600;
+  color: var(--ink-2);
+}
+
+.attn .what { grid-column: 2; display: flex; align-items: baseline; gap: var(--s-2); flex-wrap: wrap; }
+.attn .what strong { font-size: var(--t-data); font-weight: 600; color: var(--ink); }
+.attn .when { font-family: var(--mono); font-size: var(--t-micro); color: var(--faint); }
+.attn .why { grid-column: 2; color: var(--muted); font-size: var(--t-data); }
+
+/* ------------------------------------------------------------ table toolbar */
+
+/* Filter and scope, above the table it acts on and inside its frame, so it
+   reads as part of the table rather than as a floating control that happens to
+   sit nearby. */
+.table-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  padding: var(--s-2) var(--edge-x);
+  border: var(--hair) solid var(--rule);
+  border-bottom: 0;
+  border-radius: var(--r) var(--r) 0 0;
+  background: var(--sunken);
+}
+
+.table-bar + .table-wrap { border-radius: 0 0 var(--r) var(--r); }
+.table-bar .count { margin-left: auto; font-family: var(--mono); font-size: var(--t-micro); color: var(--muted); }
+
+/* Rows hidden by the filter. A class rather than inline display, so the filter
+   can be cleared without the script remembering what each row used to be. */
+tr[data-filtered] { display: none; }
+
+.filter-empty { padding: var(--s-5) var(--edge-x); color: var(--muted); font-size: var(--t-data); }
+
+/* ---------------------------------------------------------- planned screen */
+
+/* A section that does not exist yet. It says which phase owns it, what it will
+   contain, and where the work that exists today actually lives — rather than
+   rendering a convincing dashboard of numbers nobody computed. */
+.planned { max-width: 78ch; }
+
+.planned-phase {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s-2);
+  margin-bottom: var(--s-4);
+}
+
+.planned h2 { margin-bottom: var(--s-2); font-size: var(--t-lead); }
+
+.planned-list { list-style: none; display: grid; gap: var(--s-2); margin-bottom: var(--s-5); }
+
+.planned-list li {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: var(--s-3);
+  align-items: baseline;
+  color: var(--ink-2);
+  font-size: var(--t-body);
+}
+
+.planned-list .icon { color: var(--faint); margin-top: 2px; }
+
+.planned-now {
+  padding: var(--s-4) var(--edge-x);
+  border-top: var(--hair) solid var(--rule-2);
+}
+
+/* -------------------------------------------------------------- settings */
+
+.setting-group + .setting-group { margin-top: var(--s-6); }
+
+/* Span reveal. The one authored moment on the dashboard: each span grows along
+   the axis it is measured against, left to right, so the motion states what the
+   chart is for rather than decorating it. Staggered by 26ms — short enough that
+   the whole region resolves in under half a second, long enough to read as a
+   sweep rather than as everything appearing at once.
+
+   Gated on [data-revealed], which the script sets only when reduced motion is
+   off. Without the script, or with the preference on, the spans are simply
+   drawn in place: the default state is the finished state, never the hidden one. */
+.timeline[data-revealed] .tl-span {
+  animation: tl-span-in 320ms var(--ease-out) both;
+  animation-delay: calc(var(--i, 0) * 26ms);
+}
+
+@keyframes tl-span-in {
+  from { transform: scaleX(0); opacity: 0.4; }
+  to   { transform: scaleX(1); opacity: 1; }
+}
+
+.timeline[data-revealed] .tl-window {
+  animation: tl-window-in 260ms var(--ease-out) 180ms both;
+}
+
+@keyframes tl-window-in {
+  from { opacity: 0; }
+  to   { opacity: 1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  /* Belt and braces: the global block already clamps the duration, but a stagger
+     delay it does not touch would leave the last span invisible for a beat. */
+  .timeline[data-revealed] .tl-span,
+  .timeline[data-revealed] .tl-window {
+    animation-delay: 0ms !important;
+  }
+}
+
+/* ============================================================ risk (Phase 4)
+
+   Two new visual elements, both built from existing tokens.
+
+   The heatmap shades a cell by opacity over a soft accent, rather than by
+   picking a colour per bucket. That keeps it to one rule per direction instead
+   of eleven themed tokens, and it means the shading is automatically correct in
+   both themes because the underlying token already is.
+
+   Every shaded cell also prints its number. Colour is an accelerant here, never
+   the carrier: a correlation matrix a reader cannot read without distinguishing
+   two blues is a matrix that excludes people for no gain. */
+
+.matrix { font-variant-numeric: tabular-nums; }
+.matrix th.tick,
+.matrix td.tick { white-space: nowrap; }
+
+.corr {
+  position: relative;
+  text-align: right;
+  isolation: isolate;
+}
+.corr-fill {
+  position: absolute;
+  inset: 1px;
+  border-radius: var(--r-sm);
+  background: var(--accent-line);
+  z-index: -1;
+}
+.corr-fill.negative { background: var(--pos); }
+.corr-v { position: relative; }
+.corr.self { color: var(--faint); }
+
+/* The self-correlation diagonal is 1.0 by definition and carries no
+   information, so it is dimmed rather than shaded like a finding. */
+.corr.self .corr-fill { display: none; }
+
+/* --- what-if sliders. Progressive enhancement: the range input posts inside a
+   real form and works with scripting off; JS only removes the round trip. */
+
+.sliders { display: grid; gap: var(--s-4); }
+
+.slider-row {
+  display: grid;
+  grid-template-columns: minmax(88px, 1fr) 2fr minmax(96px, auto);
+  align-items: center;
+  gap: var(--s-4);
+}
+
+.slider-row input[type="range"] {
+  width: 100%;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.slider-row input[type="range"]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+
+.slider-v {
+  font-family: var(--mono);
+  font-size: var(--t-data);
+  text-align: right;
+  white-space: nowrap;
+}
+
+.slider-delta { color: var(--faint); }
+.slider-delta.pos { color: var(--neg); }   /* more risk reads as a caution */
+.slider-delta.neg { color: var(--pos); }   /* less risk reads as favourable */
+
+/* --- the residual bucket. Given finding 04 this is not decoration: a
+   look-through chart that quietly sums to 84% is worse than no chart, so the
+   residual gets a row that looks deliberately unlike a holding. */
+
+.residual-row {
+  background: var(--raised);
+  font-style: italic;
+}
+.residual-row td { color: var(--muted); }
+
+/* ============================================================ alignment (Phase 5)
+
+   Three things that must stay visually distinct: the investor, the portfolio, and
+   the gap between them. A single combined gauge would hide exactly the separation
+   the phase exists to make. */
+
+.grid-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--s-5);
+  margin-bottom: var(--s-6);
+  align-items: start;
+}
+.grid-3 > * { min-width: 0; }
+@media (max-width: 1100px) { .grid-3 { grid-template-columns: minmax(0, 1fr); } }
+
+/* A score, its band, and what it means in plain units. Three lines, because one
+   big number on its own invites a reader to treat it as a measurement of something
+   absolute. */
+.scorecard { padding: var(--s-5); }
+.scorecard .sc-k {
+  font-family: var(--mono);
+  font-size: var(--t-micro);
+  letter-spacing: var(--tr-label);
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.scorecard .sc-v {
+  display: block;
+  font-size: var(--t-display);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: var(--tr-figure);
+  line-height: var(--lh-tight);
+  margin: var(--s-2) 0 var(--s-1);
+}
+.scorecard .sc-band {
+  display: inline-block;
+  font-size: var(--t-data);
+  color: var(--ink-2);
+}
+.scorecard .sc-note {
+  display: block;
+  font-size: var(--t-data);
+  color: var(--muted);
+  line-height: var(--lh);
+  margin-top: var(--s-3);
+  max-width: 46ch;
+}
+.scorecard .sc-sub {
+  display: flex;
+  gap: var(--s-4);
+  margin-top: var(--s-3);
+  font-family: var(--mono);
+  font-size: var(--t-micro);
+  color: var(--faint);
+}
+
+/* Both scores on one track, so the gap is visible as a distance rather than only
+   readable as a number. Every marker is also labelled in text — the track is an
+   accelerant, never the only channel. */
+.gapbar { margin: var(--s-4) 0 var(--s-3); }
+.gapbar-track {
+  position: relative;
+  height: 10px;
+  border-radius: var(--r-pill);
+  background: linear-gradient(
+    to right,
+    var(--pos-soft) 0%,
+    var(--raised) 45%,
+    var(--neg-soft) 100%
+  );
+  border: var(--hair) solid var(--rule);
+}
+.gapbar-mark {
+  position: absolute;
+  top: -5px;
+  width: 2px;
+  height: 20px;
+  background: var(--ink);
+  transform: translateX(-1px);
+}
+/* Two neutral hues, and the same shade whichever way the gap runs.
+   These were `--warn` for the portfolio mark and `--pos`/`--neg` for the span,
+   which painted a verdict the prose beside it explicitly declines to give: a
+   portfolio below tolerance came up green and one above it red. Under-risking is
+   not virtue and over-risking is not danger — that judgment depends on the
+   investor's alternatives, which this model does not know. Colour here encodes
+   *which* score, never whether it is good. */
+.gapbar-mark.tolerance { background: var(--accent); }
+.gapbar-mark.portfolio { background: var(--ink); }
+.gapbar-span {
+  position: absolute;
+  top: 3px;
+  height: 4px;
+  background: var(--muted);
+  opacity: 0.45;
+}
+.gapbar-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s-4);
+  margin-top: var(--s-4);
+  font-size: var(--t-data);
+  color: var(--muted);
+}
+.gapbar-legend .swatch-line {
+  display: inline-block;
+  width: 12px;
+  height: 2px;
+  vertical-align: middle;
+  margin-right: var(--s-2);
+  background: var(--ink);
+}
+.gapbar-legend .swatch-line.tolerance { background: var(--accent); }
+.gapbar-legend .swatch-line.portfolio { background: var(--ink); }
+
+/* Component contribution rows: raw input, what the model made of it, and the
+   points. A component that was excluded keeps its row and says why. */
+.excluded-row td { color: var(--muted); font-style: italic; }
+
+/* ===================================================== scenarios (Phase 6) */
+
+/* The evidence badge. This is the most important label on the Scenarios screen:
+   it says whether a number was measured, assumed, or inferred by a model. It is
+   deliberately a block that sits above the figures rather than a chip beside a
+   control, because §55 requires the distinction to survive a reader who never
+   hovers anything. Colour is the second channel; the words carry it. */
+.evidence {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s-2);
+  padding: var(--s-2) var(--s-3);
+  border-radius: var(--r-sm);
+  border: var(--hair) solid transparent;
+  font-family: var(--mono);
+  font-size: var(--t-micro);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  font-weight: 600;
+}
+.evidence::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  flex: none;
+}
+.evidence.pos   { background: var(--pos-soft);  color: var(--pos);  border-color: var(--pos); }
+.evidence.info  { background: var(--info-soft); color: var(--info); border-color: var(--info); }
+.evidence.warn  { background: var(--warn-soft); color: var(--warn); border-color: var(--warn); }
+.evidence.quiet { background: var(--raised);    color: var(--muted); }
+
+.evidence-note {
+  margin: var(--s-3) 0 var(--s-4);
+  max-width: 68ch;
+  color: var(--muted);
+  font-size: var(--t-body);
+  line-height: var(--lh);
+}
+.evidence-note em { color: var(--ink-2); font-style: italic; }
+
+/* The kind tabs. `.segmented` already styles the container and its children, but
+   its active rule matches `[aria-current="true"]` and correct navigation
+   semantics is `aria-current="page"` — so the class is carried too and styled
+   here rather than the attribute being bent to fit the stylesheet. */
+.seg-item.on {
+  background: var(--surface);
+  color: var(--ink);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgb(16 22 28 / 0.08);
+}
+
+/* The shipped historical windows. Cards rather than a select, because each one
+   carries a sentence about why its dates are its dates and that sentence is the
+   difference between a replay and a number. */
+.scenario-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr));
+  gap: var(--s-3);
+}
+.scenario-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-2);
+  padding: var(--s-4);
+  border: var(--hair) solid var(--rule);
+  border-radius: var(--r);
+  background: var(--surface);
+  text-decoration: none;
+  color: inherit;
+  transition: border-color var(--d-fast) ease, background-color var(--d-fast) ease;
+}
+.scenario-card:hover { border-color: var(--rule-2); background: var(--raised); }
+.scenario-card.on { border-color: var(--accent); background: var(--raised); }
+.scenario-card b { color: var(--ink); font-size: var(--t-body); }
+.scenario-when {
+  font-family: var(--mono);
+  font-size: var(--t-micro);
+  color: var(--muted);
+}
+.scenario-why {
+  color: var(--muted);
+  font-size: var(--t-body);
+  line-height: var(--lh);
+}
+
+/* Shock entry. One numeric input per holding, laid out so the ticker, the field
+   and its unit read as one line rather than three columns of a form. */
+.shock-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr));
+  gap: var(--s-3);
+}
+.shock-row {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+}
+.shock-row label { min-width: 4.5rem; color: var(--ink-2); }
+.shock-row input[type="number"] { width: 5.5rem; text-align: right; }
+.shock-unit { color: var(--muted); font-size: var(--t-micro); }
+.shock-toggle {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--s-2);
+  margin-top: var(--s-4);
+  max-width: 60ch;
+  color: var(--ink-2);
+  font-size: var(--t-body);
+  line-height: var(--lh);
+}
+.shock-toggle input { margin-top: 0.2em; flex: none; }
+
+.stress-row {
+  display: grid;
+  grid-template-columns: minmax(11rem, auto) 1fr 4rem;
+  align-items: center;
+  gap: var(--s-3);
+  margin-bottom: var(--s-3);
+}
+.stress-row label { color: var(--ink-2); }
+.stress-row input[type="range"] { width: 100%; }
+
+/* Direct and propagated moves must not look alike. A left border rather than a
+   background so the row still reads as part of the table, and the chip in the
+   Source column carries the word — the stripe is the second channel, never the
+   only one. */
+.move-direct     { box-shadow: inset 3px 0 0 var(--info); }
+.move-propagated { box-shadow: inset 3px 0 0 var(--warn); }
+.move-unchanged td,
+.move-unavailable td { color: var(--muted); }
+
+.meta-dates {
+  font-family: var(--mono);
+  font-size: var(--t-micro);
+  color: var(--muted);
+}
+
+/* `.findings` was emitted by the Alignment screen from Phase 5 and never styled,
+   so it fell back to the browser's default bulleted list — disc markers and a
+   40px indent in the middle of a design that uses neither. Scenarios emits it
+   too, so it is styled once here for both. */
+.findings {
+  list-style: none;
+  margin: var(--s-3) 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-3);
+}
+.findings > li {
+  padding-left: var(--s-4);
+  border-left: 2px solid var(--rule-2);
+  line-height: var(--lh);
+}
+.findings > li > b { display: block; color: var(--ink); font-weight: 600; }
+.findings .metric-why { display: block; margin-top: var(--s-2); }
+
+@media (max-width: 40rem) {
+  .stress-row { grid-template-columns: 1fr; gap: var(--s-2); }
+  .scenario-grid { grid-template-columns: 1fr; }
+}
+
+/* A field-level error, beside the control it is about. The page-level callout
+   still lists every problem; this is what a reader who tabbed straight to the
+   named field gets, and it is wired to the input through `aria-describedby`. */
+.field-error {
+  flex-basis: 100%;
+  color: var(--neg);
+  font-size: var(--t-micro);
+  line-height: var(--lh);
+}
+
+/* ============================================ deliverables (Phase 7) */
+
+/* The forms. Every Phase 7 screen opens with one, and they are all the same
+   shape: a row of labelled controls that wraps. Declared once rather than four
+   times, because four almost-identical form layouts is how the gaps between
+   screens start disagreeing by two pixels. */
+.report-form,
+.rule-form,
+.transition-form,
+.goal-form {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
+  gap: var(--s-3) var(--s-4);
+  align-items: start;
+}
+.report-form .field,
+.rule-form .field,
+.transition-form .field,
+.goal-form .field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-1);
+  min-width: 0;
+}
+.report-form label,
+.rule-form label,
+.transition-form label,
+.goal-form label {
+  color: var(--ink-2);
+  font-size: var(--t-micro);
+  font-weight: 600;
+}
+.report-form .hint,
+.rule-form .hint,
+.transition-form .hint,
+.goal-form .hint {
+  color: var(--muted);
+  font-size: var(--t-micro);
+  line-height: var(--lh);
+}
+.report-form .field.actions,
+.rule-form .field.actions,
+.transition-form .field.actions,
+.goal-form .field.actions {
+  justify-content: end;
+  align-self: end;
+}
+
+/* A form that is one button, sitting inline in a table cell or a section head. */
+.inline-form { display: inline; }
+
+/* The continuation row under a table row: a note that belongs to the row above
+   rather than to the table. Indented and quiet, so scanning the numeric columns
+   is not interrupted by prose. */
+tr.sub > td {
+  padding-top: 0;
+  border-top: 0;
+  color: var(--muted);
+  font-size: var(--t-micro);
+  line-height: var(--lh);
+}
+
+.u-sep {
+  display: inline-block;
+  width: var(--hair);
+  height: 1em;
+  margin: 0 var(--s-2);
+  background: var(--rule);
+  vertical-align: middle;
+}
+
+/* ---------------------------------------------------------------- the report */
+
+/* A document, not a screen. Narrower measure than the rest of the application,
+   because this is continuous prose and tables meant to be read in order rather
+   than a dashboard meant to be scanned. */
+.doc {
+  max-width: 62rem;
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-6);
+}
+.doc-head { display: flex; flex-direction: column; gap: var(--s-2); }
+.doc-head h1 { font-size: var(--t-h1); line-height: 1.2; margin: 0; }
+.doc-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s-2) var(--s-5);
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: var(--t-micro);
+}
+.doc-meta b { color: var(--ink); font-weight: 600; }
+.doc-actions { display: flex; gap: var(--s-2); }
+
+.doc-section { display: flex; flex-direction: column; gap: var(--s-3); }
+.doc-section > h2 {
+  font-size: var(--t-h3);
+  margin: 0;
+  padding-bottom: var(--s-2);
+  border-bottom: var(--hair) solid var(--rule);
+}
+.doc-section > h3 {
+  font-size: var(--t-body);
+  color: var(--ink-2);
+  margin: var(--s-2) 0 0;
+}
+.doc-note, .doc-list, .doc-findings {
+  max-width: 68ch;
+  color: var(--ink-2);
+  font-size: var(--t-body);
+  line-height: var(--lh);
+}
+.doc-list, .doc-findings { padding-left: var(--s-4); display: grid; gap: var(--s-2); }
+.doc-findings { color: var(--ink); }
+.disclosures ul {
+  padding-left: var(--s-4);
+  display: grid;
+  gap: var(--s-2);
+  max-width: 68ch;
+  color: var(--muted);
+  font-size: var(--t-micro);
+  line-height: var(--lh);
+}
+.doc .table-wrap { max-width: 100%; }
+.doc td.note {
+  color: var(--muted);
+  font-size: var(--t-micro);
+  white-space: normal;
+  line-height: var(--lh);
+}
+
+/* ------------------------------------------------------------- the feed */
+
+.feed-day { display: flex; flex-direction: column; gap: var(--s-2); margin-bottom: var(--s-5); }
+.feed { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
+.feed-item {
+  display: grid;
+  grid-template-columns: auto 6.5rem 1fr auto auto;
+  align-items: baseline;
+  gap: var(--s-3);
+  padding: var(--s-2) var(--s-3);
+  border-bottom: var(--hair) solid var(--rule);
+}
+.feed-item:hover { background: var(--raised); }
+.feed-icon { color: var(--muted); align-self: center; display: inline-flex; }
+.feed-item.warn .feed-icon { color: var(--warn); }
+.feed-kind {
+  font-family: var(--mono);
+  font-size: var(--t-micro);
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+.feed-body { color: var(--ink); font-size: var(--t-body); line-height: var(--lh); }
+.feed-where { color: var(--muted); margin-left: var(--s-2); }
+.feed-time {
+  font-family: var(--mono);
+  font-size: var(--t-micro);
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.feed-link { font-size: var(--t-micro); }
+
+/* A bare <figure> is the only element in this application that carries a user
+   agent margin nothing resets — 1em 40px in both engines — so the chart sat
+   visibly indented from every panel beside it. Reset here rather than on the
+   element, because a global figure reset would reach markup this phase does not
+   own. */
+.chart { margin: 0; display: flex; flex-direction: column; gap: var(--s-2); }
+.chart figcaption { max-width: 68ch; }
+
+/* ------------------------------------------------------- the projection fan */
+
+/* A band, not a line. A single median curve is read as a prediction however it
+   is labelled; a shaded spread is read as a range, which is what it is. The
+   median is dashed for the same reason — a solid line reads as the answer. */
+.projection-chart svg { width: 100%; height: 16rem; display: block; }
+.projection-chart .band { stroke: none; }
+.projection-chart .band.outer { fill: var(--accent); opacity: 0.12; }
+.projection-chart .band.inner { fill: var(--accent); opacity: 0.22; }
+.projection-chart .median {
+  fill: none;
+  stroke: var(--ink);
+  stroke-width: 1.5;
+  stroke-dasharray: 5 3;
+  vector-effect: non-scaling-stroke;
+}
+.projection-chart .goal {
+  stroke: var(--warn);
+  stroke-width: 1;
+  stroke-dasharray: 2 3;
+  vector-effect: non-scaling-stroke;
+}
+
+@media (max-width: 720px) {
+  .feed-item { grid-template-columns: auto 1fr auto; }
+  .feed-kind { grid-column: 2; }
+  .feed-body { grid-column: 1 / -1; }
+}
+
+/* ================================================================ sign in */
+
+/* The one screen an anonymous request can reach, and the only one served
+   without the rail, the top bar or `shell.css`. It is therefore self-contained:
+   every rule below reads from `tokens.css` and reuses `base.css` and
+   `components.css` primitives, and nothing here leaks onto another screen.
+
+   The composition is a two-column grid, not a card. A panel floating on a
+   tinted field is what every sign-in screen defaults to, and it describes no
+   product in particular. This one is built from the three things that actually
+   identify this application: a hairline, a step between two surface layers, and
+   mono labels over a sans task column. The identity column anchors to the top
+   and the form sits centred in its own column, so the asymmetry reads as
+   composed rather than as a centring bug. */
+
+.signin {
+  display: grid;
+  /* Both, in this order: a browser without dvh drops that one declaration and
+     keeps the vh it already applied, rather than losing full-height sizing. */
+  min-height: 100vh;
+  min-height: 100dvh;
+  /* Clamped rather than fractional: a proportional identity column keeps
+     growing on a wide monitor and turns into a field of empty frame. This one
+     scales through the middle range and pins at both ends. */
+  grid-template-columns: clamp(19rem, 30%, 27rem) minmax(0, 1fr);
+  /* Row 1 takes the slack so the notice stays pinned to the bottom edge of the
+     identity column and the void between them is the deliberate part. */
+  grid-template-rows: 1fr auto;
+  grid-template-areas:
+    "id   task"
+    "note task";
+}
+
+/* Both left-column regions carry the frame surface and the closing edge, so
+   they read as one continuous column rather than as two stacked panels. The
+   grid has no row gap, which is what keeps the seam invisible. */
+.signin-id,
+.signin-notice {
+  /* --chrome-deep, not --chrome. The step between --chrome and --ground is
+     tuned for a rail sitting beside dense content; across a full-height seam
+     with nothing else on the screen it reads as an unpainted area rather than
+     as a second surface. The deep step is unambiguous in both themes. */
+  background: var(--chrome-deep);
+  border-right: var(--hair) solid var(--rule-2);
+}
+
+.signin-id {
+  grid-area: id;
+  padding: var(--s-7);
+}
+
+.signin-lockup {
+  display: flex;
+  align-items: center;
+  gap: var(--s-3);
+}
+
+/* An inked square, not a coloured one. --accent is reserved for interaction
+   throughout this product, and a mark that borrowed it would be the one
+   non-interactive thing on the screen wearing the interaction colour. --ink on
+   --chrome inverts correctly in the dark theme without a second declaration. */
+.signin-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--ctl);
+  height: var(--ctl);
+  border-radius: var(--r-sm);
+  background: var(--ink);
+  color: var(--ground);
+  font-family: var(--mono);
+  font-size: var(--t-micro);
+  font-weight: 700;
+  letter-spacing: var(--tr-label);
+  /* Tracking is applied after the last glyph too, which pushes the pair left of
+     centre inside the plate. Indenting by the same amount puts it back. */
+  text-indent: var(--tr-label);
+}
+
+.signin-name {
+  color: var(--ink);
+  font-size: var(--t-title);
+  font-weight: 600;
+  letter-spacing: var(--tr-tight);
+}
+
+.signin-def {
+  max-width: 30ch;
+  margin-top: var(--s-4);
+  color: var(--muted);
+  font-size: var(--t-lead);
+  line-height: var(--lh);
+  text-wrap: balance;
+}
+
+.signin-notice {
+  grid-area: note;
+  padding: 0 var(--s-7) var(--s-7);
+}
+
+.signin-notice p {
+  padding-top: var(--s-5);
+  border-top: var(--hair) solid var(--rule-2);
+  /* --muted rather than --faint: --faint clears 4.5:1 on --chrome-deep by four
+     hundredths, which is a pass with no margin left for a display profile. */
+  color: var(--muted);
+  font-size: var(--t-data);
+  line-height: var(--lh);
+}
+
+.signin-notice code {
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
+}
+
+/* -------------------------------------------------------------- the task */
+
+.signin-task {
+  grid-area: task;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  padding: var(--s-7);
+  background: var(--ground);
+}
+
+/* One measure for the whole column, so the heading, any banner and the form
+   share an edge. 23rem is wide enough for an email address at --t-body and
+   narrow enough that the eye does not travel to read a two-field form. */
+.signin-task > * {
+  width: 100%;
+  max-width: 23rem;
+}
+
+.signin-task h1 {
+  margin-bottom: var(--s-5);
+  color: var(--ink);
+  font-size: var(--t-figure);
+  letter-spacing: var(--tr-tight);
+}
+
+.signin-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-5);
+}
+
+.signin-form .field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-1);
+}
+
+/* The label margin from components.css would compound with the flex gap. */
+.signin-form .field label {
+  margin-bottom: 0;
+  transition: color var(--d-fast) ease;
+}
+
+/* The field a person is typing in says so from its label as well as from its
+   border. It is the smallest state on the screen and the one most often left
+   out; two channels cost nothing and survive a reader who cannot separate the
+   accent from the rule. */
+.signin-form .field:focus-within label {
+  color: var(--ink-2);
+}
+
+/* Declared rather than inherited: the generic control rule in components.css
+   lists text, number, search and password, and NOT email, so the two fields on
+   this screen would otherwise disagree with each other about their own height,
+   border and type. --ctl-lg is this product's large control; a 48px field would
+   be a size that exists nowhere else in the application. */
+.signin-form .field input {
+  width: 100%;
+  min-width: 0;
+  height: var(--ctl-lg);
+  padding: 0 var(--s-3);
+  border: var(--hair) solid var(--rule-2);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  color: var(--ink);
+  font-family: var(--sans);
+  font-size: var(--t-body);
+  transition: border-color var(--d-fast) ease;
+}
+
+/* Not redundant with the generic `input:hover` in components.css, which is the
+   same specificity: the base rule above sits later in the cascade and wins, so
+   without this the two fields on this screen would have no hover state at all.
+   Verified in the browser by deleting this rule and watching hover stop. */
+@media (hover: hover) and (pointer: fine) {
+  .signin-form .field input:hover:not(:disabled) {
+    border-color: color-mix(in oklab, var(--accent) 30%, var(--rule-2));
+  }
+}
+
+/* The ring is the product's one ring, from base.css. What is restored here is
+   the 2px offset: components.css pulls it to 1px for dense in-table controls,
+   and on a 34px field at the door of the application it should have air. */
+.signin-form .field input:focus-visible {
+  border-color: var(--accent);
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.signin-form .hint {
+  color: var(--faint);
+  font-size: var(--t-micro);
+}
+
+/* Autofill is a browser surface, like the caret and the scrollbar. Left alone,
+   Chrome paints its own near-white field and near-black text over the dark
+   theme, which is the one place this product would ship a 2:1 contrast pair.
+   The inset shadow is the only way to repaint that background.
+
+   Two rules, not one selector list: a browser that does not understand
+   `:autofill` drops the whole list, and that is the browser this is for. */
+.signin-form .field input:-webkit-autofill,
+.signin-form .field input:-webkit-autofill:hover,
+.signin-form .field input:-webkit-autofill:focus {
+  -webkit-text-fill-color: var(--ink);
+  caret-color: var(--accent);
+  -webkit-box-shadow: inset 0 0 0 100px var(--surface);
+  box-shadow: inset 0 0 0 100px var(--surface);
+}
+
+.signin-form .field input:autofill,
+.signin-form .field input:autofill:hover,
+.signin-form .field input:autofill:focus {
+  -webkit-text-fill-color: var(--ink);
+  caret-color: var(--accent);
+  box-shadow: inset 0 0 0 100px var(--surface);
+}
+
+.signin-submit {
+  height: var(--ctl-lg);
+  margin-top: var(--s-2);
+  font-size: var(--t-body);
+}
+
+/* The chevron says which way this goes. Two pixels on hover is the whole of the
+   motion, gated on a real pointer because :hover latches after a tap. The press
+   itself is `.btn:active` from components.css, which scales the button and the
+   glyph inside it together. */
+.signin-go {
+  transition: transform var(--d-fast) var(--ease-out);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .signin-submit:hover:not(:disabled) .signin-go {
+    transform: translateX(2px);
+  }
+}
+
+/* The one authored moment on this screen. A banner arrives on a fresh document,
+   so it cannot be a transition and it cannot be interrupted; a one-shot keyframe
+   is correct here and nowhere else in this product. Under a reduced-motion
+   preference the movement goes and the fade stays: the point is that the message
+   registers as having just arrived, and opacity carries that on its own. */
+@keyframes signin-arrive-fade {
+  from { opacity: 0; }
+}
+
+@keyframes signin-arrive {
+  from { opacity: 0; transform: translateY(-4px); }
+}
+
+.signin-banner {
+  margin-bottom: var(--s-5);
+  animation: signin-arrive-fade var(--d) var(--ease-out) both;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .signin-banner {
+    animation-name: signin-arrive;
+  }
+}
+
+/* Windows high contrast strips the plate's background colour but keeps its
+   text, which would leave two letters floating on the frame. A border survives
+   the mode and keeps the plate a plate. */
+@media (forced-colors: active) {
+  .signin-mark { border: var(--hair) solid CanvasText; }
+}
+
+/* ---------------------------------------------------------------- narrow */
+
+/* One column, and the notice moves below the form rather than above it: the
+   grid areas do the reordering, so the document order a screen reader follows
+   is the same order a phone shows. */
+@media (max-width: 900px) {
+  .signin {
+    grid-template-columns: 1fr;
+    grid-template-rows: auto 1fr auto;
+    grid-template-areas:
+      "id"
+      "task"
+      "note";
+  }
+
+  .signin-id,
+  .signin-notice {
+    border-right: 0;
+  }
+
+  .signin-id {
+    padding: var(--s-5);
+    border-bottom: var(--hair) solid var(--rule-2);
+  }
+
+  .signin-def {
+    max-width: 46ch;
+    margin-top: var(--s-3);
+    font-size: var(--t-body);
+  }
+
+  /* Top-anchored on a phone, not centred: the software keyboard takes half the
+     viewport the moment the first field is focused, and a centred form is the
+     one that gets pushed out from under the caret. */
+  .signin-task {
+    justify-content: flex-start;
+    align-items: flex-start;
+    padding: var(--s-6) var(--s-5);
+  }
+
+  .signin-notice {
+    padding: var(--s-5);
+    border-top: var(--hair) solid var(--rule-2);
+  }
+
+  /* The column edge already closed the region; a second line inside it would
+     read as a nested boundary that is not there. */
+  .signin-notice p {
+    padding-top: 0;
+    border-top: 0;
+  }
+}
+
+@media (max-width: 400px) {
+  .signin-id,
+  .signin-notice { padding: var(--s-4); }
+  .signin-task { padding: var(--s-5) var(--s-4); }
+}
+
+
+/* ================================================================== print */
+
+/* The printable report is served without any application chrome at all
+   (`design.page(chrome=False)`), so nothing here has to hide a rail. What is
+   left to do is the things a screen stylesheet gets wrong on paper: dark
+   backgrounds that waste ink, table headers that vanish after the first page,
+   sections that break across a page boundary, and links whose destinations are
+   invisible once the page is not clickable. */
+@media print {
+  :root {
+    --surface: #fff;
+    --raised: #fff;
+    --ink: #000;
+    --ink-2: #222;
+    --muted: #555;
+    --rule: #bbb;
+    --rule-2: #999;
+  }
+  body.bare, body { background: #fff; }
+  .content.document { padding: 0; max-width: none; }
+  .doc { max-width: none; gap: 1.2rem; }
+
+  /* Repeat the header on every page a long table spans. Without this, page two
+     of a holdings table is a column of numbers with no labels. */
+  thead { display: table-header-group; }
+  tfoot { display: table-footer-group; }
+  tr, .figure, .callout { break-inside: avoid; }
+  .doc-section { break-inside: auto; }
+  .doc-section > h2 { break-after: avoid; }
+
+  /* A scroll container cannot scroll on paper; letting it size to content is
+     the difference between a clipped table and a readable one. */
+  .table-wrap { overflow: visible !important; max-height: none !important; }
+  .table-wrap.tall { max-height: none !important; }
+
+  /* Interactive controls have no meaning in a printed document. */
+  .doc-actions, .btn, form, .segmented, .route-progress { display: none !important; }
+
+  /* A link's destination is part of the document once the document is paper. */
+  .doc a[href^="http"]::after { content: " (" attr(href) ")"; font-size: 90%; }
+
+  @page { margin: 16mm 14mm; }
+}
+
+/* ============================================================ models (Phase 9)
+   The landing surface. Deliberately not a table: the job here is "find one and
+   open it", and a seven-column sortable grid answers "compare them", which is
+   the question the Benchmarks and Transition screens exist for. Each row is one
+   anchor, so the whole row is the target, it is one tab stop, and it works with
+   scripting off. */
+
+.model-controls {
+  display: flex;
+  align-items: center;
+  gap: var(--s-4);
+  flex-wrap: wrap;
+  margin-bottom: var(--s-4);
+}
+
+.model-controls > .actions { margin-left: auto; }
+
+.model-list {
+  border: var(--hair) solid var(--rule-2);
+  border-radius: var(--r);
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.model-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: var(--s-5);
+  padding: var(--s-4) var(--s-5);
+  color: var(--ink-2);
+  text-decoration: none;
+  /* Colour only. This row is clicked many times a day, so the feedback lands
+     within a frame; nothing here has to play out. */
+  transition: background-color var(--d-fast) ease, color var(--d-fast) ease;
+}
+
+/* The separator moved from the anchor to its wrapper. `.model-row` is no longer
+   the row -- it is the *link inside* the row, because a button cannot be nested
+   in an anchor and the row needed one. Adjacent anchors are therefore no longer
+   adjacent rows, and the old selector would have drawn nothing. */
+.model-item { display: flex; align-items: center; }
+.model-item + .model-item { border-top: var(--hair) solid var(--rule); }
+
+/* The anchor takes the room the actions do not. `min-width: 0` so the name can
+   truncate rather than pushing the buttons off the end. */
+.model-item > .model-row { flex: 1 1 auto; min-width: 0; }
+
+/* Small, quiet, and separated by a hairline so the boundary between "open this
+   model" and "act on this model" is visible without hovering to find it. */
+.model-actions {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  padding: 0 var(--s-5) 0 var(--s-4);
+  border-left: var(--hair) solid var(--rule);
+  align-self: stretch;
+}
+
+/* A form is a block by default and would add its own line box inside the flex
+   row, which shifts the buttons a couple of pixels off centre. */
+.model-actions form { display: contents; }
+
+/* The same 2px accent edge the rail's current item uses, scaled in on hover.
+   One idiom for "this is the one", drawn as a pseudo-element so no text shifts
+   by two pixels between states. */
+.model-row::before {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 2px;
+  background: var(--accent);
+  transform: scaleY(0);
+  transform-origin: center;
+  transition: transform var(--d-fast) var(--ease-out);
+}
+
+.model-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.model-name {
+  color: var(--ink);
+  font-size: var(--t-lead);
+  font-weight: 600;
+  letter-spacing: var(--tr-tight);
+}
+
+.model-desc {
+  color: var(--muted);
+  font-size: var(--t-data);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Every value on this line is a measurement or a date, so it is mono: that is
+   what lets the eye run down the column and compare "8 holdings" against
+   "31 holdings" without reading either word. */
+.model-meta {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: var(--t-micro);
+  white-space: nowrap;
+}
+
+.model-go { flex: 0 0 auto; color: var(--faint); transition: color var(--d-fast) ease; }
+
+@media (hover: hover) and (pointer: fine) {
+  .model-row:hover { background: var(--raised); color: var(--ink); }
+  .model-row:hover::before { transform: scaleY(1); }
+  .model-row:hover .model-go { color: var(--accent); }
+}
+
+/* Deliberately no transform on press. A 0.97 scale is right for a button and
+   wrong for a row this wide — at 700px it reads as the layout flexing, not as a
+   press. The surface stepping one layer deeper is the same signal without the
+   distortion. */
+.model-row:active { background: var(--sunken); }
+
+.model-row:focus-visible { outline-offset: -2px; }
+
+/* Below the point where the meta line and the name stop fitting on one row, the
+   meta drops under the name rather than the name truncating to nothing. */
+@media (max-width: 760px) {
+  .model-row { flex-wrap: wrap; gap: var(--s-2) var(--s-4); }
+  .model-main { flex: 1 1 100%; }
+  .model-desc { white-space: normal; }
+  .model-go { margin-left: auto; }
+
+  /* Below this width the row already wraps its own contents, so the actions go
+     under it rather than competing with the name for a line. The hairline turns
+     horizontal for the same reason: it is separating stacked things now. */
+  .model-item { flex-wrap: wrap; }
+  .model-item > .model-row { flex: 1 1 100%; }
+  .model-actions {
+    flex: 1 1 100%;
+    justify-content: flex-end;
+    border-left: 0;
+    border-top: var(--hair) solid var(--rule);
+    padding: var(--s-2) var(--s-5);
+  }
+}
+
+/* ---------------------------------------------------------------- discovery */
+
+.discover-form {
+  display: flex;
+  align-items: flex-end;
+  gap: var(--s-3);
+  margin-bottom: var(--s-5);
+}
+
+.discover-form .field { flex: 1 1 auto; max-width: 32rem; }
+
+@media (max-width: 620px) {
+  .discover-form { flex-wrap: wrap; }
+  .discover-form .field { max-width: none; flex: 1 1 100%; }
+}
+
+/* ============================================================== the cockpit
+   One screen that answers a model in about ten seconds, over the Phase 2-7
+   engines unchanged. Not a numbered phase: it adds no engine.
+
+   Density is deliberately not uniform down the page: the focal object at the top
+   is the airiest thing in the product, and the panels below it return to the
+   table density everything else uses. That gradient is the progressive
+   disclosure, expressed in spacing rather than in tabs. */
+
+/* ------------------------------------------------------------- the risk scale
+   The focal object. The score, the 1-99 scale it is a position on, and the range
+   it implies are one picture, because they are one measurement read three ways.
+   A number in a box beside a range in another box is two facts; this is one. */
+
+.riskscale { display: grid; gap: var(--s-4); }
+
+.rs-head { display: flex; align-items: baseline; flex-wrap: wrap; gap: var(--s-3); }
+
+.rs-v {
+  font-size: var(--t-display);
+  font-weight: 600;
+  letter-spacing: var(--tr-figure);
+  line-height: 1;
+  color: var(--ink);
+}
+
+.rs-of { color: var(--faint); font-size: var(--t-data); }
+
+.rs-band {
+  font-family: var(--mono);
+  font-size: var(--t-micro);
+  letter-spacing: var(--tr-label);
+  text-transform: uppercase;
+  color: var(--ink-2);
+}
+
+.rs-chip { margin-left: auto; }
+
+/* The track carries the fill and the mark. The mark is centred on its position
+   and would be clipped at either end by an overflow rule, so there is not one. */
+.rs-track {
+  position: relative;
+  height: 6px;
+  border-radius: var(--r-pill);
+  background: var(--sunken);
+}
+
+/* Full width, scaled along X, origin at the left. The same convention as
+   .meter-fill and .bar-fill, so the three read as one idiom, and it keeps the
+   one animation on this screen on the compositor. */
+.rs-fill {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: linear-gradient(90deg, var(--accent-line), var(--accent));
+  transform: scaleX(var(--to, 0));
+  transform-origin: left center;
+  animation: rs-sweep var(--d-panel) var(--ease-out) both;
+}
+
+/* The one authored moment on this screen. It says "this is a position on a
+   scale" in a way a static mark does not, it runs once on load, and it is a
+   transform, so it costs no layout. */
+@keyframes rs-sweep {
+  from { transform: scaleX(0); }
+  to   { transform: scaleX(var(--to, 0)); }
+}
+
+.rs-mark {
+  position: absolute;
+  top: 50%;
+  width: 3px;
+  height: 18px;
+  margin-left: -1.5px;
+  border-radius: var(--r-pill);
+  background: var(--ink);
+  transform: translateY(-50%);
+  box-shadow: 0 0 0 3px var(--surface);
+}
+
+.rs-axis { position: relative; height: 2.6rem; }
+
+.rs-tick {
+  position: absolute;
+  top: 0;
+  width: var(--hair);
+  height: 5px;
+  background: var(--rule-2);
+}
+
+.rs-tick.major { background: var(--rule); height: 7px; }
+
+.rs-tick-l,
+.rs-tick-n {
+  position: absolute;
+  left: 0;
+  transform: translateX(-50%);
+  white-space: nowrap;
+}
+
+.rs-tick-l {
+  top: 8px;
+  color: var(--muted);
+  font-size: var(--t-micro);
+}
+
+/* `--muted`, not `--faint`. At 11px the faint token measures 4.34:1 against the
+   dark theme's surface, under the 4.5:1 that WCAG AA sets for small text; the
+   tick labels beside these numerals already use --muted and pass. Measured in
+   the browser rather than reasoned about. */
+.rs-tick-n {
+  top: 1.45rem;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: var(--t-micro);
+}
+
+/* The first and last labels would otherwise hang off the ends of the track. */
+.rs-tick:first-child .rs-tick-l,
+.rs-tick:first-child .rs-tick-n { transform: none; }
+.rs-tick:last-child .rs-tick-l,
+.rs-tick:last-child .rs-tick-n { transform: translateX(-100%); }
+
+/* ------------------------------------------------------------ probable range */
+
+.rs-range { display: grid; gap: var(--s-2); padding-top: var(--s-3); }
+
+.rs-range-k {
+  color: var(--muted);
+  font-size: var(--t-micro);
+  letter-spacing: var(--tr-label);
+  text-transform: uppercase;
+}
+
+.rs-range-bar {
+  position: relative;
+  height: 8px;
+  border-radius: var(--r-sm);
+  background: var(--sunken);
+  overflow: hidden;
+}
+
+/* Symmetric by construction, because the model assumes no drift. Drawing it
+   asymmetrically would assert an expected return this system does not hold. */
+.rs-range-fill {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    90deg,
+    var(--neg-soft),
+    var(--raised) 48%,
+    var(--raised) 52%,
+    var(--pos-soft)
+  );
+}
+
+.rs-range-zero {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: var(--hair);
+  background: var(--rule);
+}
+
+.rs-range-ends {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  font-size: var(--t-data);
+}
+
+.rs-range-mid { color: var(--faint); font-size: var(--t-micro); }
+
+/* ----------------------------------------------------------------- coverage
+   A compact sibling of .meter rather than a reuse of it: that component's
+   readout is 22px because it was built for the builder's weight total, where the
+   number is the point. Here it is a caption under a figure. */
+
+.coverage {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  margin-top: var(--s-2);
+}
+
+.coverage .u-label { font-size: var(--t-micro); }
+
+.coverage-track {
+  flex: 0 1 72px;
+  height: 3px;
+  border-radius: var(--r-pill);
+  background: var(--sunken);
+  overflow: hidden;
+}
+
+.coverage-fill {
+  display: block;
+  width: 100%;
+  height: 100%;
+  background: var(--warn);
+  transform: scaleX(var(--fill, 0));
+  transform-origin: left center;
+}
+
+.coverage.full .coverage-fill { background: var(--pos); }
+
+.coverage-v { color: var(--ink-2); font-family: var(--mono); font-size: var(--t-micro); }
+
+/* ------------------------------------------------------------ absent readings
+   An absence has to look different from a small number, and different again from
+   a failure. The word does that work; a dash alone never could. */
+
+.figure-absent {
+  color: var(--muted);
+  font-size: var(--t-lead);
+  font-weight: 500;
+  letter-spacing: normal;
+}
+
+/* `.figure-sub` is `white-space: nowrap` with an ellipsis, because it was built
+   for the one short line every earlier screen puts there. The cockpit puts three
+   things under a value -- an evidence chip, a coverage bar, and for an absence
+   the reason it is absent -- and the reason was being truncated mid-word: "This
+   book holds no funds, s". Scoped with :has() so the single-line behaviour the
+   other screens depend on is untouched. */
+.figure-sub:has(.evidence),
+.figure-sub:has(.figure-why),
+.figure-sub:has(.coverage) {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+}
+
+.figure-why {
+  margin: var(--s-2) 0 0;
+  max-width: 100%;
+  color: var(--faint);
+  font-family: var(--sans);
+  font-size: var(--t-micro);
+  line-height: var(--lh);
+  letter-spacing: normal;
+  overflow-wrap: break-word;
+}
+
+/* ------------------------------------------------------------- stress cards */
+
+.st-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr));
+  gap: var(--s-4);
+}
+
+/* Elevation declared once, as a border. A 1px border under a soft shadow is the
+   ghost card, and this surface already sits on --surface. */
+.st-card {
+  display: grid;
+  align-content: start;
+  gap: var(--s-3);
+  padding: var(--s-4);
+  border: var(--hair) solid var(--rule);
+  border-radius: var(--r);
+  background: var(--raised);
+}
+
+.st-card h3 {
+  margin: 0;
+  font-size: var(--t-body);
+  font-weight: 600;
+  letter-spacing: var(--tr-tight);
+}
+
+.st-when {
+  color: var(--faint);
+  font-family: var(--mono);
+  font-size: var(--t-micro);
+}
+
+.st-legs { display: grid; gap: var(--s-2); }
+
+/* The comparison is the content of the card, so the two legs share one scale and
+   the relationship between them is visible rather than left to arithmetic. */
+.st-leg {
+  display: grid;
+  grid-template-columns: 1fr minmax(48px, 2fr) auto;
+  align-items: center;
+  gap: var(--s-2);
+}
+
+.st-leg-k {
+  overflow: hidden;
+  color: var(--ink-2);
+  font-size: var(--t-micro);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.st-leg-bar {
+  height: 6px;
+  border-radius: var(--r-sm);
+  background: var(--sunken);
+  overflow: hidden;
+}
+
+.st-leg-fill { display: block; height: 100%; border-radius: var(--r-sm); }
+
+/* `--muted`, not `--rule`. As a rule colour against a --sunken track this
+   measured 1.06:1 in light and 1.27:1 in dark, under the 3:1 SC 1.4.11 sets for
+   a graphical object -- so the benchmark leg was not a faint bar, it was an
+   absent one, and the comparison the card exists to draw was half missing. The
+   two legs are still told apart by their labels and their signed values; the
+   colour difference is the secondary cue, not the only one. */
+.st-leg-fill.bench { background: var(--muted); }
+.st-leg-fill.model { background: var(--accent); }
+
+.st-leg-v { font-size: var(--t-data); }
+
+.st-rec {
+  display: grid;
+  gap: 2px;
+  padding-top: var(--s-2);
+  border-top: var(--hair) solid var(--rule-2);
+}
+
+.st-rec b { font-size: var(--t-data); font-weight: 600; }
+.st-rec-alt { color: var(--faint); font-size: var(--t-micro); }
+.st-rec.pending b { color: var(--muted); font-weight: 500; }
+
+.st-absent { margin: 0; color: var(--muted); font-size: var(--t-data); }
+
+/* `--ctl-sm` is the 24px floor SC 2.5.8 sets, and the token exists because that
+   floor was already fixed once for the in-table controls. This is a standalone
+   block link at the foot of a card, not text inside a sentence, so the inline
+   exception does not apply to it. */
+.st-go {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s-1);
+  min-height: var(--ctl-sm);
+  margin-top: auto;
+  font-size: var(--t-data);
+}
+
+/* ----------------------------------------------------------- risk and reward */
+
+.scatter { margin: 0 0 var(--s-3); }
+
+.scatter svg {
+  display: block;
+  width: 100%;
+  height: 9rem;
+  overflow: visible;
+}
+
+.sc-dot { fill: var(--accent); fill-opacity: 0.62; }
+
+.scatter figcaption {
+  margin-top: var(--s-2);
+  color: var(--faint);
+  font-size: var(--t-micro);
+}
+
+/* ------------------------------------------------------------ reduced motion
+   The sweep is the only animation this screen adds, and it carries meaning
+   rather than decoration, so it is removed rather than shortened: the fill sits
+   at its final width without it. */
+
+@media (prefers-reduced-motion: reduce) {
+  .rs-fill { animation: none; }
+}
+
+@media (max-width: 900px) {
+  .rs-axis { height: 3rem; }
+  .rs-chip { margin-left: 0; flex: 1 1 100%; }
+}
+
+/* ============================================================================
+   The Stats screen and the correlation ribbon diagram.
+
+   Two new component families and one new drawing. Every other section on that
+   screen reuses `.figures`, `.bars`, `.table-wrap`, `.disclosure`, `.segmented`
+   and the cockpit's own `.riskscale` and `.scatter` — the point of the screen is
+   that it quotes existing components rather than acquiring parallel ones.
+   ========================================================================== */
+
+/* ------------------------------------------------------------- the page index
+   Seventeen sections, and a way to reach one. Anchors rather than tabs: the
+   targets are all on the page, so this accelerates a reader who uses it and
+   costs nothing to one who scrolls past. */
+
+.st-index {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s-1) var(--s-2);
+  margin: 0 0 var(--s-5);
+  padding-bottom: var(--s-4);
+  border-bottom: var(--hair) solid var(--rule);
+}
+
+.st-index a {
+  padding: 3px var(--s-2);
+  min-height: var(--ctl-sm);
+  display: inline-flex;
+  align-items: center;
+  border-radius: var(--r);
+  font-size: var(--t-micro);
+  color: var(--muted);
+  text-decoration: none;
+  transition: color var(--d-fast) ease, background var(--d-fast) ease;
+}
+
+.st-index a:hover { color: var(--ink); background: var(--raised); }
+
+/* `scroll-margin-top` on the anchor, not padding: the topbar is sticky, so an
+   un-offset jump lands the heading underneath it. */
+.st-anchor { scroll-margin-top: calc(var(--topbar) + var(--s-4)); }
+
+/* ------------------------------------------------------------- small blocks */
+
+.st-assume { margin-bottom: var(--s-5); }
+.st-assume .note { margin-top: var(--s-3); }
+
+.st-limits {
+  margin: var(--s-4) 0 0;
+  padding-left: var(--s-5);
+  color: var(--muted);
+  font-size: var(--t-data);
+}
+
+.st-limits li { margin-bottom: var(--s-1); }
+
+.st-class { margin-bottom: var(--s-5); }
+.st-class:last-child { margin-bottom: 0; }
+.st-class .u-label { margin-bottom: var(--s-3); }
+
+.st-residual { margin-top: var(--s-5); }
+.st-residual .u-label { margin-bottom: var(--s-3); }
+
+/* --------------------------------------------------- the diversification effect
+   A stated figure with its own sentence under it, not a card. The border is the
+   only elevation and there is no shadow behind it: one declaration, per the
+   craft floor. */
+
+.st-effect {
+  margin: var(--s-5) 0;
+  padding: var(--s-4) var(--s-5);
+  border: var(--hair) solid var(--rule-2);
+  border-radius: var(--r-lg);
+  background: var(--sunken);
+}
+
+.st-effect-v {
+  margin: var(--s-2) 0 var(--s-3);
+  display: flex;
+  align-items: baseline;
+  gap: var(--s-2);
+}
+
+.st-effect-v b {
+  font-size: var(--t-figure);
+  letter-spacing: var(--tr-figure);
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+}
+
+.st-effect-v span { color: var(--muted); font-size: var(--t-data); }
+
+.st-effect-w { margin: 0 0 var(--s-3); color: var(--ink-2); font-size: var(--t-data); }
+.st-effect-w b { font-variant-numeric: tabular-nums; }
+.st-effect .note { margin: 0; }
+
+/* ------------------------------------------------------------- extreme pairs */
+
+.st-pair {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: var(--s-2) var(--s-3);
+  padding: var(--s-3) 0;
+  border-bottom: var(--hair) solid var(--rule);
+  font-size: var(--t-data);
+}
+
+.st-pair .u-label { flex: 0 0 11rem; }
+.st-pair .mono { color: var(--ink); }
+.st-pair b { font-variant-numeric: tabular-nums; }
+.st-pair b.pos { color: var(--pos); }
+.st-pair b.neg { color: var(--neg); }
+.st-pair .quiet { color: var(--faint); font-size: var(--t-micro); }
+
+/* ------------------------------------------------------------------- clusters */
+
+.st-clusters { margin-top: var(--s-5); }
+.st-clusters ul { list-style: none; margin: var(--s-3) 0 0; padding: 0; }
+
+.st-clusters li {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--s-1) var(--s-2);
+  padding: var(--s-2) 0;
+  font-size: var(--t-data);
+}
+
+.st-clusters li .mono {
+  padding: 1px var(--s-2);
+  border: var(--hair) solid var(--rule-2);
+  border-radius: var(--r);
+  background: var(--raised);
+  color: var(--ink);
+  font-size: var(--t-micro);
+}
+
+.st-clusters .quiet { color: var(--faint); font-size: var(--t-micro); }
+
+/* -------------------------------------------------------------- withheld grid
+   Not a card grid standing in for structure: these are four short statements of
+   absence, and a row each with a rule between is the honest amount of furniture.
+   Auto-fit rather than fixed columns so three of them do not stretch. */
+
+/* 15rem, not 19rem. At a 320px viewport `.content` leaves 292px, and a
+   `minmax()` track does not shrink below its own minimum — so a 19rem (304px)
+   floor gave the whole page a horizontal scrollbar at exactly the width WCAG's
+   reflow criterion tests. `min-width: 0` on the child stops a long country name
+   pushing it back out. */
+.st-exp-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr));
+  gap: var(--s-5) var(--s-6);
+}
+
+.st-exp { min-width: 0; }
+
+.st-exp { border-top: var(--hair) solid var(--rule-2); padding-top: var(--s-3); }
+.st-exp p { margin: 0 0 var(--s-2); font-size: var(--t-data); color: var(--ink-2); }
+.st-exp p:last-of-type { margin-bottom: 0; color: var(--muted); }
+.st-exp .coverage { margin: var(--s-2) 0 var(--s-3); }
+.st-exp .disclosure { margin-top: var(--s-3); }
+.st-exp .evidence { margin-bottom: var(--s-2); }
+
+/* The measured value and the words that stand in its place occupy the same slot
+   and are deliberately NOT the same size. A figure earns the lead; "Not
+   available" is a label about the figure, and setting it in the figure's type
+   made an absence look like a result — which is exactly the confusion this
+   section exists to remove. */
+.st-exp-v {
+  margin: 0 0 var(--s-2) !important;
+  color: var(--ink) !important;
+  font-family: var(--mono);
+  font-size: var(--t-lead);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: var(--tr-num);
+}
+
+.st-exp-s {
+  color: var(--muted) !important;
+  font-size: var(--t-micro) !important;
+  text-transform: uppercase;
+  letter-spacing: var(--tr-label);
+}
+
+/* ============================================================ share breakdown
+
+   Label, proportional track, value. The track is the share itself rather than
+   the share relative to the largest row, so a book that is 40% in one place
+   fills 40% of the bar and the residual is visible without being listed. `bars`
+   scales to its own maximum and is right for a ranking; this is right for a
+   composition. */
+
+.breakdown { display: grid; gap: var(--s-2); margin: 0 0 var(--s-3); }
+
+.bd-row {
+  display: grid;
+  grid-template-columns: minmax(6rem, 1fr) minmax(3rem, 5rem) auto;
+  align-items: center;
+  gap: var(--s-3);
+}
+
+.bd-k {
+  overflow: hidden;
+  color: var(--ink-2);
+  font-size: var(--t-data);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bd-track {
+  position: relative;
+  overflow: hidden;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--raised);
+}
+
+.bd-fill {
+  display: block;
+  height: 100%;
+  border-radius: 2px;
+  background: var(--accent);
+  transform: scaleX(var(--fill, 0));
+  transform-origin: left center;
+}
+
+/* A row that names what is NOT placed is drawn in muted ink with a fainter
+   fill, so the eye reads composition first and residual second without either
+   being hidden.
+
+   Keyed on a class the emitter sets, NOT on `:last-child`. The positional version
+   was wrong twice over: the size split appends no residual row at all, so it faded
+   whichever real band sorted last, and a geography with one residual row faded the
+   genuine country above it. A colour that asserts something false is worse than
+   one that says nothing, and this one was asserting "not placed" about measured
+   weight. */
+.bd-row.is-residual .bd-fill {
+  background: color-mix(in oklab, var(--muted) 45%, var(--rule-2));
+}
+.bd-row.is-residual .bd-k { color: var(--muted); font-style: italic; }
+
+.bd-v {
+  color: var(--ink-2);
+  font-family: var(--mono);
+  font-size: var(--t-micro);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+/* ============================================================ ribbon diagram
+
+   The drawing is `aria-hidden`; the pairwise table under the disclosure is the
+   accessible reading of it, following the pattern the cockpit's risk/reward plot
+   established.
+
+   One hue, and a dash for the sign. The first draft gave offsetting pairs their
+   own colour and reached for `--pos` to do it, which says "this is good" about a
+   negative correlation in a product where that token means a gain on every other
+   screen. There is no second non-semantic hue in the token set that reads clearly
+   against `--accent-line`, so sign moved onto the stroke pattern instead:
+   intensity is |correlation| and a dashed ribbon runs against rather than with.
+   That borrows nothing from the P&L palette and stays readable for somebody who
+   cannot separate two hues at all, which a two-colour encoding never is. */
+
+.ch-wrap {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 17rem);
+  gap: var(--s-6);
+  align-items: start;
+  margin: var(--s-5) 0;
+}
+
+.ch-figure { margin: 0; min-width: 0; }
+
+.chord {
+  display: block;
+  width: 100%;
+  max-width: 26rem;
+  margin: 0 auto;
+  height: auto;
+  overflow: visible;
+}
+
+.ch-seg {
+  fill: none;
+  stroke: var(--accent-line);
+  stroke-width: 13;
+  stroke-linecap: butt;
+  transition: stroke var(--d-fast) ease, opacity var(--d-fast) ease;
+}
+
+/* A short leg is drawn hollow rather than in a different hue. A second colour
+   here would collide with the two the ribbons already use for correlation sign,
+   and the reader would have four meanings on one drawing. */
+.ch-seg.short {
+  stroke: var(--rule-2);
+  stroke-width: 7;
+}
+
+.ch-rib {
+  fill: none;
+  stroke: var(--accent-line);
+  stroke-linecap: round;
+  /* `--s` is |correlation|, set inline per ribbon. The floor is not zero: a weak
+     relationship is a real one and an invisible curve is an absent one. */
+  opacity: calc(0.18 + 0.55 * var(--s, 0.5));
+  transition: opacity var(--d-fast) ease, stroke var(--d-fast) ease;
+}
+
+/* Offsetting: same hue, dashed, and slightly stronger so the dashes read at a
+   hairline width. `stroke-dasharray` is in user units, which is what the viewBox
+   is in, so it does not change with the rendered size. */
+.ch-rib.offset {
+  stroke-dasharray: 5 3.5;
+  opacity: calc(0.26 + 0.6 * var(--s, 0.5));
+}
+
+/* Focus. The whole point of the diagram is following one holding's curves out of
+   the bundle, so the unrelated ones drop back hard rather than politely. 0.06 is
+   still visible as texture, which keeps the shape of the book readable. */
+.chord[data-focus] .ch-rib { opacity: 0.06; }
+.chord[data-focus] .ch-rib[data-on] { opacity: calc(0.35 + 0.6 * var(--s, 0.5)); }
+.chord[data-focus] .ch-seg { opacity: 0.25; }
+.chord[data-focus] .ch-seg[data-on] { opacity: 1; stroke: var(--accent); }
+
+.ch-figure figcaption {
+  margin-top: var(--s-3);
+  color: var(--faint);
+  font-size: var(--t-micro);
+  line-height: var(--lh);
+}
+
+/* The continuum, stated. Offsetting on the left, moving together on the right,
+   which is the direction the ribbons' own colours run. */
+.ch-scale {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  margin-top: var(--s-3);
+  font-size: var(--t-micro);
+  color: var(--muted);
+}
+
+.ch-ramp {
+  flex: 1 1 auto;
+  height: 4px;
+  border-radius: var(--r-pill);
+  background: linear-gradient(90deg, var(--rule-2), var(--accent-line));
+}
+
+/* The sign key, beside the magnitude ramp. Two short strokes rather than two
+   words of legend text, because they are the actual marks used on the diagram. */
+.ch-key {
+  display: flex;
+  align-items: center;
+  gap: var(--s-4);
+  margin-top: var(--s-2);
+  font-size: var(--t-micro);
+  color: var(--muted);
+}
+
+.ch-key span { display: inline-flex; align-items: center; gap: var(--s-2); }
+
+.ch-key i {
+  width: 22px;
+  height: 0;
+  border-top: 2px solid var(--accent-line);
+}
+
+.ch-key i.offset { border-top-style: dashed; }
+
+/* ------------------------------------------------------------------ the legend
+   The label layer. Text around a circle is unreadable past a handful of arcs and
+   needs rotation maths to be even that; a list of links is legible at any count,
+   keyboard reachable, and is what makes selection work with scripting off. */
+
+.ch-legend { min-width: 0; }
+.ch-legend .u-label { margin-bottom: var(--s-2); }
+
+.ch-leg {
+  display: grid;
+  grid-template-columns: 10px 4rem minmax(0, 1fr);
+  grid-template-areas: "swatch ticker weight" ". near near";
+  align-items: center;
+  gap: 2px var(--s-2);
+  padding: var(--s-2);
+  min-height: var(--ctl-sm);
+  border-radius: var(--r);
+  border-bottom: var(--hair) solid var(--rule);
+  color: var(--ink-2);
+  text-decoration: none;
+  font-size: var(--t-micro);
+  transition: background var(--d-fast) ease, color var(--d-fast) ease;
+}
+
+.ch-leg:hover { background: var(--raised); color: var(--ink); }
+.ch-leg.on { background: var(--accent-soft); color: var(--ink); }
+
+/* `--faint` on `--accent-soft` measures 4.50:1 in dark — exactly on the AA line
+   and below it once anti-aliasing is accounted for. The selected row raises the
+   detail text a step. `--faint` stays for the unselected rows, where it sits on
+   `--ground` and measures comfortably above. */
+.ch-leg.on .ch-n { color: var(--ink-2); }
+
+.ch-swatch {
+  grid-area: swatch;
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  background: var(--accent-line);
+}
+
+.ch-swatch.short { background: transparent; border: var(--hair) solid var(--rule-2); }
+
+/* Reduced motion already drops the transitions further down; the dash pattern is
+   static and needs no gate. */
+
+.ch-t { grid-area: ticker; color: var(--ink); }
+.ch-w { grid-area: weight; text-align: right; font-variant-numeric: tabular-nums; }
+.ch-n { grid-area: near; color: var(--faint); }
+
+/* A standalone action, so it carries the 24px floor rather than the inline
+   exception — that exception is for a link inside a sentence, which this is not. */
+.ch-clear {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--ctl-sm);
+  padding: 0 var(--s-2);
+  margin-top: var(--s-2);
+  margin-left: calc(var(--s-2) * -1);
+  border-radius: var(--r);
+  font-size: var(--t-micro);
+  color: var(--accent);
+}
+
+.ch-clear:hover { background: var(--raised); }
+
+@media (max-width: 1080px) {
+  .ch-wrap { grid-template-columns: minmax(0, 1fr); }
+  .ch-legend {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
+    gap: 0 var(--s-4);
+  }
+  .ch-legend .u-label { grid-column: 1 / -1; }
+}
+
+@media (max-width: 720px) {
+  .st-pair .u-label { flex: 1 1 100%; }
+  .st-index { gap: 0 var(--s-1); }
+}
+
+/* ---------------------------------------------------------- reduced motion
+   Every transition above is a colour or an opacity change on a hover state, and
+   reduced motion means less movement rather than no feedback. They are removed
+   anyway: at this density a page of simultaneously fading rows is exactly the
+   ambient shimmer the preference is set to avoid. */
+
+@media (prefers-reduced-motion: reduce) {
+  .st-index a,
+  .ch-seg,
+  .ch-rib,
+  .ch-leg { transition: none; }
+}
+
+
+/* The enrichment workflow's numbered instructions. Two of its four steps happen
+   in Excel, where the application cannot put a hint, so the list is prose the
+   reader is meant to follow rather than a caption -- it gets the body measure and
+   real spacing between items instead of the browser's default tight list.
+
+   A real `<ol>`, so the numbering and the "list, 4 items" announcement come from
+   the element rather than from styling. */
+.steps {
+  margin: var(--s-3) 0 0;
+  padding-left: var(--s-5);
+  max-width: 78ch;
+  color: var(--ink-2);
+  font-size: var(--t-body);
+  line-height: 1.65;
+}
+
+.steps li + li {
+  margin-top: var(--s-2);
+}
+
+.steps b {
+  color: var(--ink);
+}
+
+
+/* ============================================================================
+   The large multi-series line chart (`api/charts.py`).
+
+   Placed here rather than in `components.css` for the cascade: this file loads
+   last, so the reduced-motion block at the end of this addition is the final
+   word on its own transitions. `.ch-*` (the chord diagram) already sets that
+   precedent a few hundred lines above.
+
+   `lc-` prefix, verified free of collisions before use. Every one of these names
+   is a three-file contract -- Python emits it, this file styles it, `chart.js`
+   reads a subset -- so a rename is a change in all three. The names JS reads are
+   marked below.
+   ========================================================================== */
+
+.lc {
+  margin: 0;
+  padding: var(--s-4) var(--edge-x) var(--s-3);
+}
+
+/* --- the legend, which carries the end labels ---------------------------- */
+
+.lc-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s-2) var(--s-4);
+  margin-bottom: var(--s-3);
+}
+
+/* A button rather than a span: clicking one emphasises its line. With scripting
+   off it is an inert button that still reads as a label, which is why the text
+   carries the whole meaning and the press state carries none of it. */
+.lc-key {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s-2);
+  padding: 2px 6px;
+  margin: -2px -6px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: none;
+  font: inherit;
+  color: var(--ink-2);
+  cursor: pointer;
+  text-align: left;
+}
+
+.lc-key:hover { background: var(--sunken); }
+.lc-key[aria-pressed="true"] { background: var(--sunken); color: var(--ink); }
+
+.lc-swatch {
+  width: 18px;
+  height: 0;
+  border-top: 2.5px solid var(--rule-2);
+  flex: none;
+}
+
+.lc-name { font-size: var(--t-micro); }
+
+.lc-end {
+  font-family: var(--mono);
+  font-size: var(--t-micro);
+  color: var(--ink);
+}
+
+.lc-ref {
+  font-size: var(--t-micro);
+  color: var(--faint);
+}
+
+/* --- the drawing -------------------------------------------------------- */
+
+/* No `preserveAspectRatio="none"`: the SVG carries its own text, and stretching
+   it would distort every tick label. Height follows width from the viewBox. */
+.lc-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  overflow: visible;
+}
+
+.lc-grid {
+  stroke: var(--hair);
+  stroke-width: 1;
+  vector-effect: non-scaling-stroke;
+}
+
+/* The zero line is the one gridline that means something, so it is drawn as a
+   rule rather than as a hair. */
+.lc-grid[data-zero] {
+  stroke: var(--rule-2);
+}
+
+.lc-ylab,
+.lc-xlab {
+  font-family: var(--mono);
+  font-size: 11px;
+  fill: var(--faint);
+}
+
+.lc-line {
+  fill: none;
+  stroke-width: 1.75;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+  vector-effect: non-scaling-stroke;
+}
+
+/* Five slots. Colour AND dash, never colour alone -- `test_frontend` already
+   asserts this application does not encode meaning in hue for classification,
+   and a line chart is the same problem. The first four match `.series .s1-.s4`
+   on the Benchmarks screen so a reader moving between the two screens does not
+   have to relearn which line is the model. */
+.lc-line.q1 { stroke: var(--accent); }
+.lc-line.q2 { stroke: var(--neg); stroke-dasharray: 5 3; }
+.lc-line.q3 { stroke: var(--warn); stroke-dasharray: 2 2.5; }
+.lc-line.q4 { stroke: var(--info); stroke-dasharray: 8 3 2 3; }
+.lc-line.q5 { stroke: var(--ink-2); stroke-dasharray: 1 3; }
+
+.lc-swatch.q1 { border-top-color: var(--accent); }
+.lc-swatch.q2 { border-top-color: var(--neg); border-top-style: dashed; }
+.lc-swatch.q3 { border-top-color: var(--warn); border-top-style: dotted; }
+.lc-swatch.q4 { border-top-color: var(--info); border-top-style: dashed; }
+.lc-swatch.q5 { border-top-color: var(--ink-2); border-top-style: dotted; }
+
+/* Emphasis. `data-dim` is set by `chart.js` on the figure when one series is
+   selected; every line except the selected one fades rather than disappearing,
+   so the shape of the comparison is still visible. */
+.lc[data-dim] .lc-line { opacity: 0.22; }
+.lc[data-dim] .lc-line[data-on] { opacity: 1; stroke-width: 2.25; }
+
+/* --- the crosshair (JS-driven; absent with scripting off) ---------------- */
+
+.lc-cross-line {
+  stroke: var(--ink-2);
+  stroke-width: 1;
+  stroke-dasharray: 3 3;
+  vector-effect: non-scaling-stroke;
+}
+
+.lc-dot {
+  stroke: var(--surface);
+  stroke-width: 1.5;
+}
+
+.lc-dot.q1 { fill: var(--accent); }
+.lc-dot.q2 { fill: var(--neg); }
+.lc-dot.q3 { fill: var(--warn); }
+.lc-dot.q4 { fill: var(--info); }
+.lc-dot.q5 { fill: var(--ink-2); }
+
+/* --- the scrubber ------------------------------------------------------- */
+
+.lc-scrub-row {
+  display: flex;
+  align-items: center;
+  gap: var(--s-3);
+  margin-top: var(--s-2);
+}
+
+.lc-scrub-label {
+  font-size: var(--t-micro);
+  color: var(--faint);
+  flex: none;
+}
+
+/* Native range input. Arrows, Home, End and Page keys work already, and the
+   product's one focus ring reaches it through the `:focus-visible` rule in
+   `base.css` -- `input[type=range]` is already covered there. */
+.lc-scrub {
+  flex: 1 1 auto;
+  min-width: 0;
+  /* A comfortable hit target on touch. WCAG 2.5.8 asks 24px; this is the
+     thickness of the whole control, not just the thumb. */
+  min-height: 24px;
+}
+
+.lc-readout {
+  font-family: var(--mono);
+  font-size: var(--t-micro);
+  color: var(--ink);
+  flex: none;
+  min-width: 8.5em;
+  text-align: right;
+}
+
+/* --- caption and absences ---------------------------------------------- */
+
+.lc-cap {
+  margin-top: var(--s-2);
+  font-size: var(--t-micro);
+  color: var(--faint);
+  line-height: 1.6;
+}
+
+.lc-gone {
+  margin: var(--s-3) var(--edge-x) 0;
+  padding: var(--s-3);
+  border: 1px solid var(--rule);
+  border-radius: var(--r-sm);
+  background: var(--sunken);
+}
+
+.lc-gone-head {
+  margin: 0 0 var(--s-2);
+  font-size: var(--t-micro);
+  letter-spacing: var(--tr-label);
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.lc-gone ul { margin: 0; padding: 0; list-style: none; }
+.lc-gone li + li { margin-top: var(--s-1); }
+.lc-gone-name { font-family: var(--mono); color: var(--ink); }
+.lc-gone-why { color: var(--ink-2); font-size: var(--t-micro); }
+
+@media (max-width: 720px) {
+  .lc-scrub-row { flex-wrap: wrap; }
+  .lc-readout { min-width: 0; text-align: left; }
+}
+
+/* ============================================================================
+   The correlation heatmap.
+
+   The table is `api/stats.py`'s existing `_matrix_table` -- a real `<table>` with
+   real headers, already the accessible reading. All this adds is a fill computed
+   from a custom property the cell carries, which is exactly how `.ch-rib` already
+   takes its strength (`style="--s:0.921"`). Nothing about the markup's semantics
+   changes, so every guarantee the table already had survives.
+   ========================================================================== */
+
+.corr-grid td {
+  position: relative;
+  /* The number stays above the fill and is the primary carrier of the value.
+     Colour is the secondary encoding, never the only one. */
+  z-index: 0;
+}
+
+/* `--v` is the coefficient, -1..1, written by Python. The fill is mixed from the
+   ramp toward the surface by |v|, so zero is the page's own background and the
+   ends are the strongest the ramp goes. `oklab` because a naive sRGB mix through
+   grey goes muddy in the middle third. */
+.corr-grid {
+  /* How far the strongest cell mixes toward its hue. Per theme, because the
+     contrast arithmetic is not symmetric: mixing a light hue into a near-black
+     surface raises the background luminance toward the text's, while mixing the
+     same hue into white lowers it away. At 62% both dark-theme hues measured
+     about 4.3:1 against `--ink` for 11px text, which is below AA. */
+  --corr-mix: 62%;
+}
+
+.corr-grid td[style*="--v"]::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background: color-mix(
+    in oklab,
+    var(--corr-pos) calc(var(--v) * var(--corr-mix)),
+    var(--surface)
+  );
+}
+
+.corr-grid td[data-sign="neg"]::before {
+  background: color-mix(
+    in oklab,
+    var(--corr-neg) calc(var(--v) * -1 * var(--corr-mix)),
+    var(--surface)
+  );
+}
+
+/* Both dark states, because "system dark" stamps no attribute on the root and an
+   explicit choice stamps one -- the same pair `tokens.css` already writes for
+   every token. 40% measures about 7:1 for both hues, well clear of the floor,
+   and the ramp is still plainly a ramp: the difference between a 0.2 and a 0.9
+   cell is what the reader needs, not the absolute saturation of the end. */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .corr-grid { --corr-mix: 40%; }
+}
+
+:root[data-theme="dark"] .corr-grid { --corr-mix: 40%; }
+
+/* The diagonal, and any pair that could not be measured. A hatch rather than an
+   off-scale colour, because an unmeasurable cell and a genuine zero must not
+   look alike -- which is the failure this project's own Stats notes name ("a
+   zero correlation is not always a zero"). */
+.corr-grid td[data-unmeasurable]::before {
+  background: repeating-linear-gradient(
+    45deg,
+    var(--sunken),
+    var(--sunken) 3px,
+    var(--surface) 3px,
+    var(--surface) 6px
+  );
+}
+
+.corr-grid td[data-self] {
+  color: var(--faint);
+}
+
+.corr-grid th[scope="row"] {
+  position: sticky;
+  left: 0;
+  background: var(--raised);
+  z-index: var(--z-sticky);
+}
+
+/* The ramp legend. Not decorative: it is the only place the mapping from colour
+   to number is stated. */
+.corr-key {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  margin-bottom: var(--s-3);
+  font-size: var(--t-micro);
+  color: var(--faint);
+}
+
+.corr-key-ramp {
+  flex: 0 1 220px;
+  height: 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--rule);
+  background: linear-gradient(
+    90deg,
+    var(--corr-neg),
+    var(--corr-mid) 50%,
+    var(--corr-pos)
+  );
+}
+
+/* ============================================================================
+   Reduced motion.
+
+   There is deliberately no rule for the crosshair, the dots or the lines. Those
+   are positioned by `transform` from `chart.js`, and `components.css`'s global
+   reduced-motion allow-list already excludes `transform` -- so they snap by
+   construction, and none of them carries a `transition` in this file for a rule
+   here to turn off. A block naming them shipped for one cycle and disabled
+   nothing; it read as a safety net over motion that does not exist, which is how
+   a real omission later gets mistaken for a covered one.
+
+   `.lc-tip`'s own `transition: none` further down is the one real rule in this
+   component, because opacity is the one property that genuinely transitions.
+   ========================================================================== */
+
+
+/* The tooltip. Positioned by `chart.js` with `transform`, which is both the
+   performant choice and the one the global reduced-motion allow-list excludes --
+   so it snaps rather than sliding when the preference is set. */
+
+.lc-plot { position: relative; }
+
+.lc-tip {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 1;
+  pointer-events: none;
+  min-width: 10rem;
+  padding: var(--s-2) var(--s-3);
+  border: 1px solid var(--rule);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  box-shadow: var(--lift);
+  font-size: var(--t-micro);
+  line-height: 1.5;
+  /* Only opacity transitions. The position must never lag a pointer: an eased
+     translate on a crosshair reads as the chart being slow rather than as
+     polish, which is the one thing motion must not do to a reading tool. */
+  transition: opacity var(--d-fast) var(--ease-out);
+}
+
+.lc-tip[hidden] { display: none; }
+
+.lc-tip-day {
+  font-family: var(--mono);
+  color: var(--ink);
+  margin-bottom: 2px;
+}
+
+.lc-tip-row {
+  display: flex;
+  align-items: baseline;
+  gap: var(--s-3);
+  justify-content: space-between;
+  color: var(--ink-2);
+}
+
+.lc-tip-row .lc-tip-v {
+  font-family: var(--mono);
+  color: var(--ink);
+}
+
+.lc-tip-sw {
+  display: inline-block;
+  width: 12px;
+  height: 0;
+  border-top: 2.5px solid var(--rule-2);
+  margin-right: var(--s-1);
+}
+
+/* Hue **and** dash, matching each line's own `stroke-dasharray` and the
+   legend's swatch. The tooltip's were solid for every series, so the one place a
+   reader compares five values at once was the one place the redundant encoding
+   was missing. Each row also carries its series' name, so this was never
+   colour-alone -- it was inconsistent, which is its own cost. */
+.lc-tip-sw.q1 { border-top-color: var(--accent); border-top-style: solid; }
+.lc-tip-sw.q2 { border-top-color: var(--neg); border-top-style: dashed; }
+.lc-tip-sw.q3 { border-top-color: var(--warn); border-top-style: dotted; }
+.lc-tip-sw.q4 { border-top-color: var(--info); border-top-style: dashed; }
+.lc-tip-sw.q5 { border-top-color: var(--ink-2); border-top-style: dotted; }
+
+/* A session this subject has no value on. Named rather than omitted -- see
+   `chart.js` -- and quieted so it does not read as a figure. */
+.lc-tip-v[data-absent] {
+  color: var(--faint);
+  font-variant-numeric: normal;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lc-tip { transition: none; }
+}
+
+/* ============================================================================
+   The scenario comparison picker, and the unavailable-subject block.
+
+   The picker is a row of links, one per offered benchmark, each a toggle. Styled
+   on the existing `.chip` so it reads as the same kind of object as every other
+   small label in the product; `.chip.on` is new and is the selected state.
+   ========================================================================== */
+
+.cmp-pick {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: var(--s-2) var(--s-3);
+  padding: 0 var(--edge-x) var(--s-3);
+}
+
+.cmp-pick-label {
+  font-size: var(--t-micro);
+  letter-spacing: var(--tr-label);
+  text-transform: uppercase;
+  color: var(--muted);
+  flex: none;
+}
+
+.cmp-pick-set {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s-2);
+}
+
+/* A chip that is also a link. The underline is removed because the chip's own
+   shape already reads as interactive, and kept on hover so the affordance is
+   not carried by colour alone. */
+a.chip {
+  text-decoration: none;
+  transition: background-color var(--d-fast) var(--ease-out),
+    color var(--d-fast) var(--ease-out),
+    transform 120ms var(--ease-out);
+}
+
+a.chip:hover { text-decoration: underline; }
+
+/* Tactile feedback, and **one rule**. A second `a.chip:active` further down set
+   `translateY(1px)` and, being later, won -- two ways of saying "this gave way"
+   with only one in effect and nothing to say which. `scale(0.97)` is the one
+   kept: it is what every other pressable in this file uses, it scales the chip's
+   own text with it, and it does not shift a row of chips off its baseline the way
+   a translate on one of them does. Subtle on purpose -- 0.97 is felt, not seen. */
+a.chip:active { transform: scale(0.97); }
+
+a.chip:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+  text-decoration: none;
+}
+
+/* The selected state. Both a fill and a leading tick, so selection is not
+   carried by colour alone -- the rule this codebase already applies to
+   classification values. */
+.chip.on {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  box-shadow: inset 0 0 0 1px var(--accent-line);
+}
+
+.chip.on::before {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-right: 5px;
+  border-radius: 50%;
+  background: currentColor;
+  vertical-align: 1px;
+}
+
+/* --- a subject with no line ---------------------------------------------- */
+
+/* A subject that has no line. Not a callout, so it does not wear a callout's
+   3px left tab -- that border is the most recognisable tell of generated UI and
+   `components.css` already spends it on the one thing that is genuinely an
+   interruption. This is a stated absence sitting under a figure, which is a
+   quieter thing: the tinted ground and the heading carry it. */
+.cov-out {
+  margin: 0 var(--edge-x) var(--s-3);
+  padding: var(--s-3) var(--s-4);
+  border: 1px solid var(--rule);
+  border-radius: var(--r-sm);
+  background: var(--warn-soft);
+}
+
+.cov-head {
+  margin: 0 0 var(--s-2);
+  font-family: var(--mono);
+  color: var(--ink);
+}
+
+.cov-tag {
+  font-family: var(--sans);
+  font-size: var(--t-micro);
+  letter-spacing: var(--tr-label);
+  text-transform: uppercase;
+  color: var(--warn);
+}
+
+.cov-line {
+  margin: 0 0 var(--s-1);
+  color: var(--ink-2);
+  font-size: var(--t-body);
+  line-height: 1.6;
+}
+
+.cov-line.quiet { color: var(--muted); font-size: var(--t-micro); }
+.cov-line b { color: var(--ink); font-family: var(--mono); }
+
+@media (prefers-reduced-motion: reduce) {
+  a.chip { transition: none; }
+  a.chip:active { transform: none; }
+}
+
+/* --- the heatmap's own heading block ------------------------------------- */
+
+.corr-block { margin-top: var(--s-5); }
+
+.corr-h {
+  margin: 0 var(--edge-x) var(--s-1);
+  font-size: var(--t-title);
+  letter-spacing: var(--tr-tight);
+  color: var(--ink);
+}
+
+.corr-sub {
+  margin: 0 var(--edge-x) var(--s-3);
+  max-width: 68ch;
+  font-size: var(--t-micro);
+  color: var(--ink-2);
+  line-height: 1.6;
+}
+
+.corr-key { padding: 0 var(--edge-x); }
+.corr-key-note { color: var(--muted); }
+
+/* The grid's own cells run tighter than a normal table: 24 columns of a
+   four-character number do not need row padding built for prose. */
+.corr-grid td,
+.corr-grid th { padding: 4px 8px; }
+.corr-grid td { font-family: var(--mono); font-size: var(--t-micro); }
+
+/* ============================================================================
+   Modeled performance: the timeframe strip and the column picker.
+   ========================================================================== */
+
+/* The timeframe control's own links, and the chart legend's keys. Same press
+   feedback as the chips, same reason. The legend key is a real `<button>`, so it
+   would otherwise be the one control on the figure that felt inert. */
+.perf-frames .segmented a,
+.lc-key {
+  transition: background-color var(--d-fast) var(--ease-out),
+    color var(--d-fast) var(--ease-out),
+    transform 120ms var(--ease-out);
+}
+
+.perf-frames .segmented a:active,
+.lc-key:active { transform: scale(0.97); }
+
+.perf-frames { padding: 0 var(--edge-x) var(--s-3); }
+
+/* An unavailable timeframe is shown, disabled, with its reason -- never hidden.
+   A reader who cannot find 5Y cannot tell whether the product lacks it or their
+   model does. Styled to read as inert: no pointer, muted, and struck through so
+   the state is not carried by colour alone. */
+/* An unavailable timeframe. Struck through, and **focusable**, because the
+   reason used to live only in a `title` (needs a hovering pointer) and in
+   screen-reader-only text -- so a sighted keyboard-only reader saw the strike and
+   had no route to why. It is in the tab order and states itself on focus. */
+.seg-off {
+  position: relative;
+  padding: 5px 10px;
+  border-radius: var(--r-sm);
+  font-size: var(--t-micro);
+  color: var(--faint);
+  text-decoration: line-through;
+  cursor: not-allowed;
+}
+
+.seg-off::after {
+  content: attr(data-why);
+  position: absolute;
+  left: 50%;
+  top: calc(100% + 6px);
+  z-index: 20;
+  width: max-content;
+  max-width: 260px;
+  transform: translateX(-50%);
+  padding: var(--s-2) var(--s-3);
+  border: 1px solid var(--rule);
+  border-radius: var(--r-sm);
+  background: var(--raised);
+  box-shadow: var(--shadow-2);
+  color: var(--ink-2);
+  font-size: var(--t-micro);
+  line-height: 1.4;
+  text-decoration: none;
+  text-align: left;
+  /* **From 0.97, never from 0.** Nothing in the world appears out of nothing, and
+     an element scaling up from zero reads as arriving from somewhere else. 150ms
+     ease-out is the tooltip band: fast enough to feel like a response to the
+     focus rather than a delay after it.
+
+     `visibility` is transitioned with a zero duration and `allow-discrete` so it
+     flips at the right end of each direction -- present for the whole fade in,
+     removed only once the fade out has finished. Without it the node stays in the
+     accessibility tree while invisible. */
+  transform-origin: top center;
+  transform: translateX(-50%) scale(0.97);
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 150ms var(--ease-out),
+    transform 150ms var(--ease-out),
+    visibility 0s linear 150ms;
+}
+
+.seg-off:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.seg-off:focus-visible::after,
+.seg-off:hover::after {
+  transform: translateX(-50%) scale(1);
+  opacity: 1;
+  visibility: visible;
+  transition-delay: 0s;
+}
+
+/* --- the column picker --------------------------------------------------- */
+
+.pick-form { padding: var(--s-3) var(--edge-x) var(--s-4); }
+
+/* Four named groups rather than one column of twenty checkboxes. Twenty in a
+   list is the shape that makes a picker unusable. */
+.pick-groups {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: var(--s-4);
+}
+
+.pick-head {
+  margin: 0 0 var(--s-2);
+  font-size: var(--t-micro);
+  letter-spacing: var(--tr-label);
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.pick-box {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 2px var(--s-2);
+  align-items: start;
+  /* 24px minimum target height, WCAG 2.5.8. A dense picker is exactly where
+     rows get squeezed below it. */
+  min-height: 24px;
+  padding: 4px 0;
+  cursor: pointer;
+}
+
+.pick-box:hover .pick-name { color: var(--ink); }
+
+.pick-box input {
+  margin: 2px 0 0;
+  grid-row: 1 / 3;
+}
+
+.pick-name { color: var(--ink-2); font-size: var(--t-body); }
+
+.pick-why {
+  grid-column: 2;
+  color: var(--faint);
+  font-size: var(--t-micro);
+  line-height: 1.5;
+}
+
+.pick-actions {
+  display: flex;
+  gap: var(--s-2);
+  align-items: center;
+  margin-top: var(--s-4);
+  padding-top: var(--s-3);
+  border-top: 1px solid var(--hair);
+}
+
+@media (max-width: 720px) {
+  .pick-groups { grid-template-columns: 1fr; }
+}

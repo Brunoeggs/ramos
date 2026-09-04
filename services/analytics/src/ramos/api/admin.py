@@ -1,0 +1,1111 @@
+"""Workspace administration: people, API keys, and the audit log.
+
+Three screens, all behind a permission the route inventory declares and the
+middleware enforces. Nothing on these pages is protected by not being linked to —
+the account menu hides the links a role does not carry, and that hiding is a
+courtesy rather than a control (§31). Typing the path as a viewer gets a 403 from
+the middleware before this module is reached.
+
+The one piece of real interaction design here is the API key flow. A key is shown
+once, in full, on the page that created it, and never again — because the only
+alternative is storing something recoverable, which is the thing that makes a
+leaked database into leaked credentials.
+"""
+
+from __future__ import annotations
+
+import logging
+from urllib.parse import quote
+
+from fastapi import APIRouter, Form, Request
+from fastapi.responses import HTMLResponse, RedirectResponse, Response
+
+from ramos.api import design as d
+from ramos.api.design import esc, icon
+from ramos.api.security import client_ip_of, csrf_for, request_id_of, require_principal
+from ramos.db import platform as store
+from ramos.db.engine import DatabaseNotConfigured, unscoped_session
+from ramos.deliverables.format import stamp
+from ramos.platform import credentials
+from ramos.platform.policy import (
+    can_change_membership,
+    can_change_status,
+    can_grant_role,
+    can_reset_password,
+    outranks,
+)
+from ramos.platform.types import (
+    MembershipStatus,
+    Permission,
+    Principal,
+    Role,
+    Scope,
+)
+
+log = logging.getLogger(__name__)
+router = APIRouter(tags=["admin"])
+
+
+def _back(
+    path: str, message: str, *, ok: bool = True, field: str = "", **keep: str
+) -> RedirectResponse:
+    """Back to the screen, carrying the message, the field it names, and the input.
+
+    `field` is what turns a banner into an error identified at the control; `keep`
+    is what stops a refusal from emptying the form.
+    """
+    query = [f"{'done' if ok else 'error'}={quote(message)}"]
+    if field:
+        query.append(f"field={quote(field)}")
+    query += [f"{k}={quote(v)}" for k, v in keep.items() if v]
+    return RedirectResponse(f"{path}?{'&'.join(query)}", status_code=303)
+
+
+def _banner(error: str, done: str) -> str:
+    if error:
+        return d.callout(esc(error), tone="crit", icon_name="alert", alert=True)
+    if done:
+        return d.callout(esc(done), icon_name="check")
+    return ""
+
+
+def _hidden_csrf(request: Request) -> str:
+    return f'<input type="hidden" name="csrf_token" value="{esc(csrf_for(request))}">'
+
+
+def _grid(headers: list[str], rows: list[list[str]], *, caption: str, **kw) -> str:
+    """Build a table from cell lists.
+
+    `design.table` takes prebuilt `<tr>` markup, which every other screen assembles
+    inline. These four tables are plain enough that a local helper reads better
+    than four comprehensions, and it keeps the `scope`/`caption` handling in the
+    primitive where it belongs.
+    """
+    head = "<tr>" + "".join(f"<th>{h}</th>" for h in headers) + "</tr>"
+    body = "".join(
+        "<tr>" + "".join(f"<td>{cell}</td>" for cell in row) + "</tr>" for row in rows
+    )
+    return d.table(head, body, caption=caption, **kw)
+
+
+# ------------------------------------------------------------------- people
+
+
+@router.get("/admin/users", response_class=HTMLResponse)
+def users_screen(
+    request: Request,
+    error: str = "",
+    done: str = "",
+    field: str = "",
+    email: str = "",
+    name: str = "",
+    role: str = "",
+) -> Response:
+    who = require_principal(request)
+    try:
+        with unscoped_session() as conn:
+            members = store.members_of(conn, who.tenant_id)
+    except DatabaseNotConfigured as exc:
+        return HTMLResponse(
+            d.database_down(str(exc), title="People", section_key="settings")
+        )
+
+    rows = []
+    # `member_role`, not `role`: the query parameter of that name carries what the
+    # person had selected when the form was refused, and a loop variable sharing it
+    # would hand the last member's role back to the form instead.
+    for user, member_role, status in members:
+        is_self = user.id == who.user_id
+        rows.append(
+            [
+                (
+                    f'<b>{esc(user.display)}</b>'
+                    + (' <span class="chip bare">you</span>' if is_self else "")
+                    + f'<br><span class="muted">{esc(user.email)}</span>'
+                ),
+                f'<span class="chip bare role-{esc(member_role.value)}">'
+                f"{esc(member_role.label)}</span>",
+                _status_pill(user.is_enabled, status),
+                esc(stamp(user.last_login_at)) if user.last_login_at else "—",
+                _row_actions(request, who, user, member_role, status, is_self),
+            ]
+        )
+
+    table = _grid(
+        ["Person", "Role", "Status", "Last signed in", "Actions"],
+        rows,
+        caption=f"People in {esc(who.tenant.name)}",
+    )
+
+    body = d.page_head(
+        "People",
+        sub=(
+            f"Everyone with access to {esc(who.tenant.name)}. Roles decide what "
+            "each person may do; the server checks every one of them on every "
+            "request, whatever the screen shows."
+        ),
+    )
+    body += _banner(error, done)
+    body += d.section(table, heading="Members")
+    body += d.section(
+        # The refusal is echoed back onto the field it names, and everything typed
+        # comes back with it. A form that empties itself on a validation failure
+        # makes the second attempt as much work as the first.
+        _invite_form(
+            request,
+            who,
+            problem=(field, error) if field else ("", ""),
+            values={"email": email, "name": name, "role": role},
+        ),
+        heading="Add someone",
+    )
+    body += d.section(_role_reference(), heading="What the roles mean")
+    return HTMLResponse(
+        d.page(body, title="People · Ramos", section="settings", crumb="People")
+    )
+
+
+def _status_pill(enabled: bool, status: MembershipStatus) -> str:
+    """Status shown as a word, not only as a colour (§97, WCAG 1.4.1)."""
+    if not enabled:
+        return '<span class="chip neg"><span class="dot bad"></span>Disabled</span>'
+    if status is MembershipStatus.SUSPENDED:
+        return '<span class="chip warn"><span class="dot"></span>Suspended</span>'
+    return '<span class="chip bare"><span class="dot"></span>Active</span>'
+
+
+def _row_actions(
+    request: Request,
+    who: Principal,
+    user,
+    role: Role,
+    status: MembershipStatus,
+    is_self: bool,
+) -> str:
+    if is_self:
+        # Self-service role changes are refused by the policy; not offering them
+        # is the honest presentation of that.
+        return '<span class="muted">—</span>'
+
+    if not outranks(who, role).allowed:
+        # Somebody senior to the viewer of this page. The server refuses the change
+        # either way; showing no control is the honest rendering of that, and the
+        # protection is the policy rather than the missing button (§31).
+        return '<span class="muted">—</span>'
+
+    options = "".join(
+        f'<option value="{r.value}"{" selected" if r is role else ""}>{esc(r.label)}</option>'
+        for r in (Role.VIEWER, Role.MEMBER, Role.ADMIN, Role.OWNER)
+        if can_grant_role(who, r).allowed
+    )
+    suspend = "Restore" if status is MembershipStatus.SUSPENDED else "Suspend"
+    return f"""
+<div class="row-actions">
+  <form method="post" action="/admin/users/role" class="inline-form">
+    {_hidden_csrf(request)}
+    <input type="hidden" name="user" value="{esc(user.id)}">
+    <label class="sr-only" for="role-{esc(user.id)}">Role for {esc(user.display)}</label>
+    <select id="role-{esc(user.id)}" name="role">{options}</select>
+    <button class="btn" type="submit">Set role</button>
+  </form>
+  <form method="post" action="/admin/users/status" class="inline-form">
+    {_hidden_csrf(request)}
+    <input type="hidden" name="user" value="{esc(user.id)}">
+    <input type="hidden" name="action" value="{esc(suspend.lower())}">
+    <button class="btn ghost" type="submit">{esc(suspend)}</button>
+  </form>
+  <form method="post" action="/admin/users/password" class="inline-form">
+    {_hidden_csrf(request)}
+    <input type="hidden" name="user" value="{esc(user.id)}">
+    <label class="sr-only" for="pw-{esc(user.id)}">
+      New password for {esc(user.display)}
+    </label>
+    <input type="password" id="pw-{esc(user.id)}" name="password"
+           placeholder="New password" autocomplete="new-password"
+           minlength="{credentials.MINIMUM_PASSWORD_LENGTH}" required>
+    <button class="btn ghost" type="submit">Reset password</button>
+  </form>
+</div>
+"""
+
+
+def _invite_form(
+    request: Request,
+    who: Principal,
+    *,
+    problem: tuple[str, str] = ("", ""),
+    values: dict[str, str] | None = None,
+) -> str:
+    """Create an account directly.
+
+    No email invitation: this application sends no mail and has no queue to send
+    it from, so a flow that pretends to would be a button that silently does
+    nothing (§95). An admin sets an initial password and hands it over; the person
+    changes it from Settings.
+    """
+    kept = values or {}
+    chosen_role = kept.get("role") or Role.MEMBER.value
+    options = "".join(
+        f'<option value="{r.value}"{" selected" if r.value == chosen_role else ""}>'
+        f"{esc(r.label)}</option>"
+        for r in (Role.VIEWER, Role.MEMBER, Role.ADMIN, Role.OWNER)
+        if can_grant_role(who, r).allowed
+    )
+    named, message = problem
+    email_attrs, email_note = d.field_error("nu-email", message if named == "email" else "")
+    pw_attrs, pw_note = d.field_error("nu-pw", message if named == "password" else "")
+    role_attrs, role_note = d.field_error("nu-role", message if named == "role" else "")
+    return f"""
+<form method="post" action="/admin/users" class="stack">
+  {_hidden_csrf(request)}
+  <div class="field-row">
+    <div class="field">
+      <label for="nu-email">Email</label>
+      <input type="email" id="nu-email" name="email" required
+             value="{esc(kept.get("email", ""))}"
+             autocomplete="off" aria-describedby="nu-email-h"{email_attrs}>
+      <span class="hint" id="nu-email-h">Their sign-in address.</span>
+      {email_note}
+    </div>
+    <div class="field">
+      <label for="nu-name">Name</label>
+      <input type="text" id="nu-name" name="name" autocomplete="off"
+             value="{esc(kept.get("name", ""))}">
+    </div>
+    <div class="field">
+      <label for="nu-role">Role</label>
+      <select id="nu-role" name="role"{role_attrs}>{options}</select>
+      {role_note}
+    </div>
+  </div>
+  <div class="field">
+    <label for="nu-pw">Initial password</label>
+    <input type="password" id="nu-pw" name="password" required
+           autocomplete="new-password" minlength="{credentials.MINIMUM_PASSWORD_LENGTH}"
+           aria-describedby="nu-pw-h"{pw_attrs}>
+    <span class="hint" id="nu-pw-h">
+      At least {credentials.MINIMUM_PASSWORD_LENGTH} characters. Give it to them
+      over something other than email, and ask them to change it from Settings.
+      There is no reset link — this application sends no mail.
+    </span>
+    {pw_note}
+  </div>
+  <button class="btn primary" type="submit">{icon("plus")} Create account</button>
+</form>
+"""
+
+
+def _role_reference() -> str:
+    from ramos.platform.types import ROLE_PERMISSIONS
+
+    rows = []
+    for role in (Role.VIEWER, Role.MEMBER, Role.ADMIN, Role.OWNER):
+        granted = sorted(p.value for p in ROLE_PERMISSIONS[role])
+        rows.append(
+            [
+                f'<span class="chip bare role-{role.value}">{esc(role.label)}</span>',
+                esc(role.describes),
+                f'<span class="muted">{len(granted)}</span>',
+            ]
+        )
+    return _grid(
+        ["Role", "What it allows", "Permissions"],
+        rows,
+        caption="Roles and what each one carries",
+    )
+
+
+@router.post("/admin/users")
+def create_account(
+    request: Request,
+    email: str = Form(""),
+    name: str = Form(""),
+    role: str = Form("member"),
+    password: str = Form(""),
+) -> Response:
+    who = require_principal(request)
+    try:
+        wanted = Role(role)
+    except ValueError:
+        return _back("/admin/users", "That is not a role.", ok=False)
+
+    verdict = can_grant_role(who, wanted)
+    if not verdict.allowed:
+        _audit(who, "user.create", "denied", request, detail={"why": verdict.code})
+        return _back(
+            "/admin/users", verdict.public, ok=False, field="role",
+            email=email, name=name,
+        )
+
+    try:
+        hashed = credentials.hash_password(password)
+    except credentials.WeakPassword as exc:
+        # The password itself is never echoed back — the whole point of it.
+        return _back(
+            "/admin/users", str(exc), ok=False, field="password",
+            email=email, name=name, role=role,
+        )
+    finally:
+        # Same correction as `reset_password`: the plaintext stops existing
+        # before anything below can raise into a `log.exception`, rather than
+        # relying on a belief about which frames a traceback can reach.
+        password = ""  # noqa: F841 - deliberately clearing the frame
+
+    try:
+        with unscoped_session() as conn:
+            existing = store.user_by_email(conn, email)
+            if existing is not None:
+                # An address that already has an account elsewhere is added to this
+                # workspace rather than duplicated — but its password is *not*
+                # reset, because an admin here has no business changing a
+                # credential that also opens another workspace.
+                if store.membership(conn, existing.id, who.tenant_id) is not None:
+                    return _back(
+                        "/admin/users",
+                        "They are already in this workspace.",
+                        ok=False,
+                        field="email",
+                        name=name,
+                        role=role,
+                    )
+                store.upsert_membership(
+                    conn,
+                    tenant_id=who.tenant_id,
+                    user_id=existing.id,
+                    role=wanted,
+                    status=MembershipStatus.ACTIVE,
+                )
+                store.record_audit(
+                    conn,
+                    action="user.membership.add",
+                    result="allowed",
+                    tenant_id=who.tenant_id,
+                    user_id=who.user_id,
+                    resource_type="user",
+                    resource_id=existing.id,
+                    client_ip=client_ip_of(request),
+                    request_id=request_id_of(request),
+                    detail={"email": existing.email, "role": wanted.value},
+                )
+                return _back(
+                    "/admin/users",
+                    f"{existing.email} added as {wanted.label}. "
+                    "They keep the password they already had.",
+                )
+
+            created = store.create_user(
+                conn, email=email, name=name or None, password_hash=hashed
+            )
+            store.upsert_membership(
+                conn,
+                tenant_id=who.tenant_id,
+                user_id=created.id,
+                role=wanted,
+                status=MembershipStatus.ACTIVE,
+            )
+            store.record_audit(
+                conn,
+                action="user.create",
+                result="allowed",
+                tenant_id=who.tenant_id,
+                user_id=who.user_id,
+                resource_type="user",
+                resource_id=created.id,
+                client_ip=client_ip_of(request),
+                request_id=request_id_of(request),
+                detail={"email": created.email, "role": wanted.value},
+            )
+    except DatabaseNotConfigured:
+        return _back("/admin/users", "The database is unreachable.", ok=False)
+    except Exception:  # noqa: BLE001
+        rid = request_id_of(request)
+        log.exception("account creation failed [%s]", rid)
+        return _back("/admin/users", f"Could not create that account. Reference {rid}.",
+                     ok=False)
+
+    return _back("/admin/users", f"{email} can now sign in as {wanted.label}.")
+
+
+@router.post("/admin/users/role")
+def set_role(request: Request, user: str = Form(""), role: str = Form("")) -> Response:
+    who = require_principal(request)
+    try:
+        wanted = Role(role)
+    except ValueError:
+        return _back("/admin/users", "That is not a role.", ok=False)
+
+    try:
+        with unscoped_session() as conn:
+            # Locked, so the role this decision is authorized against cannot
+            # change between the check and the write. See `db.platform.membership`.
+            current = store.membership(conn, user, who.tenant_id, for_update=True)
+            if current is None:
+                # Not "no such user" — a user id from another workspace and a
+                # user id that does not exist give the same answer (§19).
+                return _back("/admin/users", "Not found.", ok=False)
+
+            # How many owners would remain if this change went through. Demoting
+            # the last one leaves a workspace nobody can administer.
+            remaining = store.owner_count(
+                conn,
+                who.tenant_id,
+                excluding_user=user if current.role is Role.OWNER else None,
+            )
+            if current.role is Role.OWNER and wanted is not Role.OWNER:
+                remaining_after = remaining
+            else:
+                remaining_after = max(remaining, 1)
+
+            verdict = can_change_membership(
+                who,
+                user,
+                wanted,
+                current_role=current.role,
+                owners_remaining=remaining_after,
+            )
+            if not verdict.allowed:
+                store.record_audit(
+                    conn,
+                    action="user.role.change",
+                    result="denied",
+                    tenant_id=who.tenant_id,
+                    user_id=who.user_id,
+                    resource_type="user",
+                    resource_id=user,
+                    client_ip=client_ip_of(request),
+                    request_id=request_id_of(request),
+                    detail={"why": verdict.code, "attempted": wanted.value},
+                )
+                return _back("/admin/users", verdict.public, ok=False)
+
+            store.upsert_membership(
+                conn,
+                tenant_id=who.tenant_id,
+                user_id=user,
+                role=wanted,
+                status=current.status,
+            )
+            store.record_audit(
+                conn,
+                action="user.role.change",
+                result="allowed",
+                tenant_id=who.tenant_id,
+                user_id=who.user_id,
+                resource_type="user",
+                resource_id=user,
+                client_ip=client_ip_of(request),
+                request_id=request_id_of(request),
+                detail={"from": current.role.value, "to": wanted.value},
+            )
+    except DatabaseNotConfigured:
+        return _back("/admin/users", "The database is unreachable.", ok=False)
+
+    return _back("/admin/users", f"Role set to {wanted.label}.")
+
+
+@router.post("/admin/users/status")
+def set_status(request: Request, user: str = Form(""), action: str = Form("")) -> Response:
+    who = require_principal(request)
+    if user == who.user_id:
+        return _back("/admin/users", "You cannot suspend your own access.", ok=False)
+
+    suspending = action == "suspend"
+    try:
+        with unscoped_session() as conn:
+            current = store.membership(conn, user, who.tenant_id, for_update=True)
+            if current is None:
+                return _back("/admin/users", "Not found.", ok=False)
+
+            verdict = can_change_status(
+                who,
+                user,
+                current_role=current.role,
+                suspending=suspending,
+                owners_remaining=store.owner_count(
+                    conn, who.tenant_id, excluding_user=user
+                ),
+            )
+            if not verdict.allowed:
+                store.record_audit(
+                    conn,
+                    action="user.status.change",
+                    result="denied",
+                    tenant_id=who.tenant_id,
+                    user_id=who.user_id,
+                    resource_type="user",
+                    resource_id=user,
+                    client_ip=client_ip_of(request),
+                    request_id=request_id_of(request),
+                    detail={"why": verdict.code, "target_role": current.role.value},
+                )
+                return _back("/admin/users", verdict.public, ok=False)
+
+            store.upsert_membership(
+                conn,
+                tenant_id=who.tenant_id,
+                user_id=user,
+                role=current.role,
+                status=MembershipStatus.SUSPENDED
+                if suspending
+                else MembershipStatus.ACTIVE,
+            )
+            revoked = 0
+            if suspending:
+                # Suspension has to bind now. Their live sessions would otherwise
+                # keep working until they happened to expire, which is scheduling
+                # a revocation rather than performing one.
+                revoked = store.revoke_user_sessions(conn, user)
+            store.record_audit(
+                conn,
+                action="user.status.change",
+                result="allowed",
+                tenant_id=who.tenant_id,
+                user_id=who.user_id,
+                resource_type="user",
+                resource_id=user,
+                client_ip=client_ip_of(request),
+                request_id=request_id_of(request),
+                detail={
+                    "to": "suspended" if suspending else "active",
+                    "sessions_revoked": revoked,
+                },
+            )
+    except DatabaseNotConfigured:
+        return _back("/admin/users", "The database is unreachable.", ok=False)
+
+    return _back(
+        "/admin/users",
+        "Access suspended and open sessions signed out."
+        if suspending
+        else "Access restored.",
+    )
+
+
+# ----------------------------------------------------------------- API keys
+
+
+@router.get("/admin/keys", response_class=HTMLResponse)
+def keys_screen(request: Request, error: str = "", done: str = "") -> Response:
+    """The keys screen. It has NO `secret` parameter, and that is the fix.
+
+    A newly issued key used to travel here as `?secret=...`, on the reasoning
+    that it rides the query string exactly once and is stored nowhere
+    retrievable. Both halves are true and the conclusion was wrong: a URL is not
+    a private channel. It lands in browser history, in the `Referer` of every
+    subsequent request the page makes, in Cloudflare's logs, in a reverse
+    proxy's access log and in the web server's own -- none of which are places a
+    credential is ever deleted from.
+
+    Removing the parameter from the signature rather than merely not linking to
+    it is deliberate: with it present, any caller could put a value there and
+    have the page render it, and a future `_back("/admin/keys", ..., secret=x)`
+    would silently work.
+
+    The secret is now rendered directly into the POST response. See `create_key`.
+    """
+    who = require_principal(request)
+    try:
+        with unscoped_session() as conn:
+            keys = store.list_api_keys(conn, who.tenant_id)
+    except DatabaseNotConfigured as exc:
+        return HTMLResponse(
+            d.database_down(str(exc), title="API keys", section_key="settings")
+        )
+
+    return HTMLResponse(_keys_page(request, keys, error=error, done=done))
+
+
+def _keys_page(
+    request: Request,
+    keys: list,
+    *,
+    error: str = "",
+    done: str = "",
+    secret: str = "",
+) -> str:
+    """The screen, with an optional one-time secret.
+
+    `secret` is a PARAMETER OF THIS FUNCTION AND OF NOTHING ELSE. It is never a
+    query parameter, never a form field and never stored: the only caller that
+    passes it is `create_key`, which has the value in a local because it just
+    generated it, and which returns this HTML as its own response body.
+    """
+    body = d.page_head(
+        "API keys",
+        sub=(
+            "Credentials for the public API. A key is scoped to this workspace and "
+            "can never reach another one, and it can do no more than the person who "
+            "created it — narrowing their role narrows every key they hold."
+        ),
+    )
+    body += _banner(error, done)
+
+    if secret:
+        # Shown once, and "once" is now literal rather than conventional: this
+        # string exists in one HTTP response body and in no URL, no store, no
+        # log and no audit row. Reloading the screen cannot produce it, because
+        # the GET route has nowhere to get it from.
+        body += d.callout(
+            "<b>Copy this now — it is not shown again.</b><br>"
+            f'<code class="secret-once">{esc(secret)}</code><br>'
+            "Only a hash of it is stored, so it cannot be looked up or re-sent. "
+            "Reloading this page will not show it again. If it is lost, revoke "
+            "the key and create another.",
+            tone="warn",
+            icon_name="key",
+            alert=True,
+        )
+
+    rows = []
+    for key in keys:
+        live = key["revoked_at"] is None
+        rows.append(
+            [
+                f'<b>{esc(key["name"])}</b><br>'
+                f'<span class="muted"><code>{esc(credentials.API_KEY_PREFIX)}'
+                f'{esc(key["prefix"])}…</code></span>',
+                ", ".join(esc(s) for s in key["scopes"]) or "—",
+                esc(key["owner"]),
+                esc(stamp(key["last_used_at"])) if key["last_used_at"] else "never",
+                '<span class="chip bare"><span class="dot"></span>Active</span>'
+                if live
+                else '<span class="chip neg"><span class="dot bad"></span>Revoked</span>',
+                _revoke_form(request, key["id"]) if live else "",
+            ]
+        )
+
+    body += d.section(
+        _grid(
+            ["Key", "Scopes", "Created by", "Last used", "Status", "Actions"],
+            rows,
+            caption="API keys in this workspace",
+        )
+        if rows
+        else d.callout("No keys yet.", icon_name="info"),
+        heading="Keys",
+    )
+    body += d.section(_key_form(request), heading="Create a key")
+    return d.page(
+        body, title="API keys · Ramos", section="settings", crumb="API keys"
+    )
+
+
+def _revoke_form(request: Request, key_id: str) -> str:
+    return f"""
+<form method="post" action="/admin/keys/revoke" class="inline-form">
+  {_hidden_csrf(request)}
+  <input type="hidden" name="key" value="{esc(key_id)}">
+  <button class="btn ghost" type="submit">Revoke</button>
+</form>
+"""
+
+
+def _key_form(request: Request) -> str:
+    boxes = "".join(
+        f"""
+    <label class="check">
+      <input type="checkbox" name="scopes" value="{s.value}">
+      <span><code>{esc(s.value)}</code> — {esc(s.label)}</span>
+    </label>"""
+        for s in Scope
+    )
+    return f"""
+<form method="post" action="/admin/keys" class="stack">
+  {_hidden_csrf(request)}
+  <div class="field">
+    <label for="nk-name">Name</label>
+    <input type="text" id="nk-name" name="name" required autocomplete="off"
+           placeholder="Nightly export" aria-describedby="nk-name-h">
+    <span class="hint" id="nk-name-h">What this key is for, so it can be told apart later.</span>
+  </div>
+  <fieldset class="field">
+    <legend>Scopes</legend>
+    {boxes}
+    <span class="hint">
+      Read-only, except one. Every scope below grants reads only, so a leaked key
+      cannot change a portfolio, generate a report or move money -- with a single
+      deliberate exception: `enrichment:sync` writes one thing, an enrichment
+      snapshot, and exists for the Bloomberg workstation agent. It is inert unless
+      the key's owner is an OWNER, because a key's authority is its scopes
+      intersected with its owner's role.
+    </span>
+  </fieldset>
+  <button class="btn primary" type="submit">{icon("key")} Create key</button>
+</form>
+"""
+
+
+@router.post("/admin/keys")
+async def create_key(request: Request) -> Response:
+    who = require_principal(request)
+    form = await request.form()
+    name = str(form.get("name") or "").strip()
+    if not name:
+        return _back("/admin/keys", "A key needs a name.", ok=False)
+
+    wanted: list[Scope] = []
+    for raw in form.getlist("scopes"):
+        try:
+            wanted.append(Scope(str(raw)))
+        except ValueError:
+            return _back("/admin/keys", "Unknown scope.", ok=False)
+    if not wanted:
+        # A key with no scopes can do nothing. Creating one is always a mistake,
+        # and it is a mistake that looks like a working key until it is used.
+        return _back("/admin/keys", "Choose at least one scope.", ok=False)
+
+    issued = credentials.issue_api_key()
+    try:
+        with unscoped_session() as conn:
+            key_id = store.create_api_key(
+                conn,
+                tenant_id=who.tenant_id,
+                user_id=who.user_id,
+                name=name,
+                key_prefix=issued.prefix,
+                key_hash=issued.hashed,
+                scopes=wanted,
+            )
+            # The audit row records the key's identity and never its secret:
+            # `resource_id` is the row id, and `detail` carries the name and the
+            # scopes. Nothing here can reconstruct the credential.
+            store.record_audit(
+                conn,
+                action="apikey.create",
+                result="allowed",
+                tenant_id=who.tenant_id,
+                user_id=who.user_id,
+                resource_type="api_key",
+                resource_id=key_id,
+                client_ip=client_ip_of(request),
+                request_id=request_id_of(request),
+                detail={"name": name, "scopes": [s.value for s in wanted]},
+            )
+            keys = store.list_api_keys(conn, who.tenant_id)
+    except DatabaseNotConfigured:
+        return _back("/admin/keys", "The database is unreachable.", ok=False)
+
+    # RENDERED HERE, NOT REDIRECTED TO.
+    #
+    # This used to be a 303 to `/admin/keys?secret=...`, defended on the grounds
+    # that the secret rode the URL exactly once and was stored nowhere
+    # retrievable. Both true, and beside the point: a URL is not a private
+    # channel. It is written to browser history, sent as the `Referer` of every
+    # subsequent request the page makes, and logged by Cloudflare, by any
+    # reverse proxy and by the web server -- none of which are places anybody
+    # deletes a credential from afterwards.
+    #
+    # So the POST answers with the page itself. The plaintext exists in exactly
+    # one HTTP response body and nowhere else: not in a URL, not in the
+    # database (only a SHA-256), not in the audit row, not in a cookie, not in a
+    # session, not in a log.
+    #
+    # NOT a server-side flash keyed by session, which was the other option the
+    # brief allowed. That needs somewhere to put the value between two requests,
+    # and the only process-local place is module state -- which this package
+    # deliberately has none of, and on which the multi-worker safety claim in
+    # `docs/deployment-aws.md` rests. A flash dict would be lost whenever the
+    # POST and the GET landed on different uvicorn workers, which is a
+    # credential that silently vanishes for the user who just created it.
+    #
+    # The cost, stated: this breaks POST-redirect-GET, so a browser reload
+    # re-submits the form. That creates a SECOND key -- visible in the list
+    # above, individually revocable, and named the same -- rather than
+    # re-revealing the first one's secret, which is the property that matters.
+    return HTMLResponse(
+        _keys_page(request, keys, done="Key created.", secret=issued.secret),
+        status_code=201,
+    )
+
+
+@router.post("/admin/keys/revoke")
+def revoke_key(request: Request, key: str = Form("")) -> Response:
+    who = require_principal(request)
+    try:
+        with unscoped_session() as conn:
+            # Scoped in the UPDATE itself: a key id belonging to another workspace
+            # matches nothing and is reported as not found, never as forbidden.
+            removed = store.revoke_api_key(conn, key_id=key, tenant_id=who.tenant_id)
+            store.record_audit(
+                conn,
+                action="apikey.revoke",
+                result="allowed" if removed else "denied",
+                tenant_id=who.tenant_id,
+                user_id=who.user_id,
+                resource_type="api_key",
+                resource_id=key,
+                client_ip=client_ip_of(request),
+                request_id=request_id_of(request),
+            )
+    except DatabaseNotConfigured:
+        return _back("/admin/keys", "The database is unreachable.", ok=False)
+
+    return _back(
+        "/admin/keys",
+        "Key revoked. It stops working immediately." if removed else "Not found.",
+        ok=removed,
+    )
+
+
+# ---------------------------------------------------------------- audit log
+
+
+@router.get("/admin/audit", response_class=HTMLResponse)
+def audit_screen(request: Request, action: str = "") -> Response:
+    who = require_principal(request)
+    try:
+        with unscoped_session() as conn:
+            actions = store.audit_actions(conn, who.tenant_id)
+            events = store.read_audit(
+                conn, who.tenant_id, limit=200, action=action or None
+            )
+    except DatabaseNotConfigured as exc:
+        return HTMLResponse(
+            d.database_down(str(exc), title="Audit", section_key="settings")
+        )
+
+    body = d.page_head(
+        "Audit log",
+        sub=(
+            "Who did what, to which object, and whether it was allowed. Separate "
+            "from Activity, which records the analytical work: this records the "
+            "security-relevant actions, and it is append-only — the database "
+            "refuses an update or a delete on it, including from here."
+        ),
+    )
+
+    # The `segmented` component rather than a bespoke chip row.
+    #
+    # The first version marked the active filter with a class that had no CSS rule
+    # anywhere and no ARIA at all, so the current filter was invisible to a screen
+    # reader and to everybody else. `segmented` already drives both the visual state
+    # and the accessible state from `aria-current`, and already meets the 24px
+    # target minimum with real spacing — three defects answered by using the
+    # component that exists.
+    def chip(label: str, href: str, *, current: bool) -> str:
+        mark = ' aria-current="true"' if current else ""
+        return f'<a href="{esc(href)}"{mark}>{esc(label)}</a>'
+
+    chips = [chip("All", "/admin/audit", current=not action)]
+    chips += [
+        chip(a, f"/admin/audit?action={quote(a)}", current=action == a) for a in actions
+    ]
+    body += (
+        '<nav class="segmented wrap" aria-label="Filter by action">'
+        + "".join(chips)
+        + "</nav>"
+    )
+
+    if not events:
+        body += d.callout(
+            "Nothing recorded under that filter."
+            if action
+            else "Nothing recorded yet.",
+            icon_name="info",
+        )
+        return HTMLResponse(
+            d.page(body, title="Audit · Ramos", section="settings", crumb="Audit")
+        )
+
+    rows = [
+        [
+            esc(stamp(e["occurred_at"])),
+            esc(e["email"] or f'({e["actor"]})'),
+            f'<code>{esc(e["action"])}</code>',
+            _result_pill(e["result"]),
+            (
+                f'{esc(e["resource_type"] or "")} '
+                f'<span class="muted">{esc((e["resource_id"] or "")[:40])}</span>'
+            ).strip()
+            or "—",
+            f'<span class="muted">{esc(str(e["detail"] or {})[:120])}</span>',
+        ]
+        for e in events
+    ]
+    body += d.section(
+        _grid(
+            ["When", "Who", "Action", "Result", "Object", "Detail"],
+            rows,
+            caption="Security audit events, most recent first",
+        ),
+        heading="Events",
+        meta=f"{len(events)} shown",
+    )
+    return HTMLResponse(
+        d.page(body, title="Audit · Ramos", section="settings", crumb="Audit")
+    )
+
+
+def _result_pill(result: str) -> str:
+    if result == "allowed":
+        return '<span class="chip bare"><span class="dot"></span>allowed</span>'
+    if result == "denied":
+        return '<span class="chip warn"><span class="dot"></span>denied</span>'
+    return '<span class="chip neg"><span class="dot bad"></span>failed</span>'
+
+
+def _audit(who: Principal, action: str, result: str, request: Request, **kw) -> None:
+    try:
+        with unscoped_session() as conn:
+            store.record_audit(
+                conn,
+                action=action,
+                result=result,
+                tenant_id=who.tenant_id,
+                user_id=who.user_id,
+                client_ip=client_ip_of(request),
+                request_id=request_id_of(request),
+                **kw,
+            )
+    except Exception:  # noqa: BLE001
+        log.exception("audit write failed for %s", action)
+
+
+@router.post("/admin/users/password")
+def reset_password(
+    request: Request, user: str = Form(""), password: str = Form("")
+) -> Response:
+    """Set a replacement password for somebody else's account.
+
+    THE CLOSED-SYSTEM RECOVERY PATH, and the only one that is not a shell on the
+    host. There is no Forgot Password, no emailed link and no self-service
+    recovery, deliberately: this application sends no mail, and a reset flow that
+    half-works is worse than one honestly absent. So recovery is an
+    administrator doing it on purpose, in front of an audit row.
+
+    Four things this route is careful about, in the order they bite:
+
+    * **The plaintext exists only inside this function.** It is hashed
+      immediately, never logged, never written to the audit detail, never put in
+      the redirect, and never echoed into the form -- `_back` is called without
+      it even on the `WeakPassword` path, which is the one place a well-meaning
+      "keep the input" would have leaked it into a URL and then into every proxy
+      log between here and the browser.
+    * **`can_reset_password` is asked before anything is hashed.** A reset is a
+      complete account takeover, so an admin who could reset an owner's password
+      would *be* an owner with no role change to audit -- escalation by
+      credential rather than by permission. `outranks` closes that.
+    * **Sessions are revoked in the same transaction as the hash.** A password
+      that no longer works while the old session still does is not a reset; it
+      is a locked-out user and an attacker who is still signed in.
+    * **The audit row records who, whom, where and when, and nothing else.**
+      No password, no hash, no length, no prefix.
+    """
+    who = require_principal(request)
+
+    if user == who.user_id:
+        # Refused, and not an oversight -- see `can_reset_password`. The
+        # self-service path requires the CURRENT password, which is the only
+        # thing standing between a stolen session and a permanent takeover.
+        return _back(
+            "/admin/users",
+            "Change your own password from Settings, which asks for your "
+            "current one.",
+            ok=False,
+        )
+
+    try:
+        with unscoped_session() as conn:
+            # AUTHORIZE FIRST, HASH SECOND, and both halves of that ordering
+            # were review findings.
+            #
+            # Hashing first spent ~40ms of Argon2id before discovering the
+            # caller was not allowed -- a CPU amplification any USER_MANAGE
+            # holder could trigger in a loop against a single-process
+            # deployment with no worker queue.
+            #
+            # `for_update=True` locks the membership row for the rest of this
+            # transaction, so the role this decision is made on cannot be
+            # changed underneath it. See `db.platform.membership`.
+            current = store.membership(conn, user, who.tenant_id, for_update=True)
+            if current is None:
+                # "Not yours" and "does not exist" are one answer (§19).
+                return _back("/admin/users", "Not found.", ok=False)
+
+            verdict = can_reset_password(who, user, current_role=current.role)
+            if not verdict.allowed:
+                store.record_audit(
+                    conn,
+                    action="user.password.reset",
+                    result="denied",
+                    tenant_id=who.tenant_id,
+                    user_id=who.user_id,
+                    resource_type="user",
+                    resource_id=user,
+                    client_ip=client_ip_of(request),
+                    request_id=request_id_of(request),
+                    detail={"why": verdict.code, "target_role": current.role.value},
+                )
+                return _back("/admin/users", verdict.public, ok=False)
+
+            try:
+                hashed = credentials.hash_password(password)
+            except credentials.WeakPassword as exc:
+                # Nothing is kept. The rejected password must not travel in a
+                # redirect -- a URL passes through every proxy log, browser
+                # history and referrer between here and the screen.
+                return _back(
+                    "/admin/users", str(exc), ok=False, field="password"
+                )
+            finally:
+                # THE PLAINTEXT STOPS EXISTING HERE, and the reason is a review
+                # finding that corrected a claim this code used to make.
+                #
+                # The old comment said `log.exception` below was safe "because
+                # `password` is not in any frame this traceback can reach". That
+                # was false: `password` is a parameter of THIS function, Python
+                # does not clear a live local, and the `except` block shares the
+                # frame. Nothing leaks into the log text today -- `Logger.exception`
+                # does not print locals -- but the first crash reporter anybody
+                # wires in captures frame locals by default, and Sentry's logging
+                # integration is a routine thing to add to a module that already
+                # calls `log.exception` expecting it to be seen.
+                #
+                # Rebinding breaks that path with no dependency on what a future
+                # observability tool does.
+                password = ""  # noqa: F841 - deliberately clearing the frame
+
+            store.set_password(conn, user, hashed)
+            # Every session issued under the old password is now untrustworthy.
+            # In the same transaction as the hash, so there is no window in
+            # which the new password works and the old session does too.
+            revoked = store.revoke_user_sessions(conn, user)
+            target = store.user_by_id(conn, user)
+            store.record_audit(
+                conn,
+                action="user.password.reset",
+                result="allowed",
+                tenant_id=who.tenant_id,
+                user_id=who.user_id,
+                resource_type="user",
+                resource_id=user,
+                client_ip=client_ip_of(request),
+                request_id=request_id_of(request),
+                # Who, whom, where, when. The email is an identifier the audit
+                # trail already carries elsewhere; the credential is not here in
+                # any form, not even its length.
+                detail={
+                    "email": target.email if target else None,
+                    "target_role": current.role.value,
+                    "sessions_revoked": revoked,
+                },
+            )
+    except DatabaseNotConfigured:
+        return _back("/admin/users", "The database is unreachable.", ok=False)
+    except Exception:  # noqa: BLE001
+        rid = request_id_of(request)
+        # Safe because the plaintext was rebound to "" above, inside a `finally`
+        # that runs on every path out of the hash -- not because of a belief
+        # about which frames a traceback reaches. The earlier version of this
+        # comment asserted the latter and was wrong.
+        log.exception("password reset failed [%s]", rid)
+        return _back(
+            "/admin/users", f"Could not reset that password. Reference {rid}.", ok=False
+        )
+
+    name = target.email if target else "That account"
+    return _back(
+        "/admin/users",
+        f"{name} now signs in with the password you set"
+        + (f", and {revoked} session(s) were signed out." if revoked else "."),
+    )

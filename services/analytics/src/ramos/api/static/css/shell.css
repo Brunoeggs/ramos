@@ -1,0 +1,743 @@
+/* ============================================================================
+   Shell — the persistent frame every screen loads into.
+
+   A rail plus a top bar, not a row of tabs. The rail is the decision that lets
+   this become a platform: a horizontal bar stops working at about six
+   destinations, and the section list here is already longer than that and will
+   keep growing. It also gives the sections somewhere to be grouped, which is
+   how an operator learns where a new screen lives without being told.
+   ========================================================================== */
+
+.app {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  min-height: 100dvh;
+}
+
+/* ---------------------------------------------------------------- the rail */
+
+.rail {
+  position: sticky;
+  top: 0;
+  z-index: var(--z-rail);
+  display: flex;
+  flex-direction: column;
+  width: var(--rail);
+  height: 100dvh;
+  background: var(--chrome);
+  border-right: var(--hair) solid var(--rule-2);
+  /* Collapse moves a real edge, so it is animated; it is also an occasional
+     action rather than a per-minute one, which is what earns the animation.
+
+     `width` is a layout property and a mechanical detector flags it. Kept
+     deliberately, for two reasons. First, there is no transform that produces
+     this effect: the content column has to genuinely reflow into the space, and
+     translating the rail would slide it over or away from content that stayed
+     put. Second, it was measured rather than assumed — 25 frames at 16.67ms
+     average and 16.8ms maximum, zero frames over 20ms, in both directions. The
+     rail has thirteen rows and no text reflow inside them (labels fade and clip
+     rather than rewrapping), so the layout pass is one column resize per frame.
+
+     If that ever stops holding, the correct fix is to make the collapse instant,
+     not to fake it with a transform. */
+  transition: width var(--d-panel) var(--ease-in-out);
+  overflow: hidden;
+}
+
+.rail-head {
+  display: flex;
+  align-items: center;
+  gap: var(--s-3);
+  height: var(--topbar);
+  padding: 0 var(--s-3) 0 var(--s-4);
+  border-bottom: var(--hair) solid var(--rule);
+  flex: 0 0 auto;
+}
+
+/* The mark: initials in a hairline square. Not a logo, and honest about it —
+   a placeholder graphic pretending to be a brand is worse than a wordmark. */
+.mark {
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  width: 22px;
+  height: 22px;
+  border: var(--hair) solid var(--accent-line);
+  border-radius: var(--r-sm);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  font-family: var(--mono);
+  font-size: var(--t-micro);
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+.wordmark {
+  min-width: 0;
+  font-size: var(--t-lead);
+  font-weight: 640;
+  letter-spacing: var(--tr-tight);
+  white-space: nowrap;
+}
+
+.wordmark span {
+  display: block;
+  font-family: var(--mono);
+  /* --t-micro, not 10px. 11px is the scale's floor for functional text and this
+     is functional: it names the product. Undercutting the scale for one label is
+     how a type system stops being one. */
+  font-size: var(--t-micro);
+  font-weight: 500;
+  letter-spacing: var(--tr-label);
+  text-transform: uppercase;
+  color: var(--faint);
+}
+
+.rail-body {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: var(--s-3) 0 var(--s-5);
+}
+
+.nav-group + .nav-group { margin-top: var(--s-4); }
+
+.nav-group > .u-label {
+  display: block;
+  padding: 0 var(--s-4) var(--s-2);
+  font-size: var(--t-micro);
+  color: var(--faint);
+  white-space: nowrap;
+}
+
+.nav-item {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: var(--s-3);
+  height: var(--ctl);
+  padding: 0 var(--s-4);
+  color: var(--ink-2);
+  font-size: var(--t-body);
+  text-decoration: none;
+  white-space: nowrap;
+  /* Colour only. Navigating is a many-times-a-day action, so it gets feedback
+     that lands within a frame and nothing that has to play out. */
+  transition: background-color var(--d-fast) ease, color var(--d-fast) ease;
+}
+
+/* The 2px rail on the current item is the accent's whole job here. It is drawn
+   as a pseudo-element rather than a border so the label never shifts by 2px
+   between states — a nav list that jitters as you move through it is the
+   classic version of this bug. */
+.nav-item::before {
+  content: "";
+  position: absolute;
+  inset: 3px auto 3px 0;
+  width: 2px;
+  border-radius: 0 var(--r-sm) var(--r-sm) 0;
+  background: var(--accent);
+  transform: scaleY(0);
+  transform-origin: center;
+  transition: transform var(--d-fast) var(--ease-out);
+}
+
+.nav-item[aria-current="page"] {
+  color: var(--ink);
+  font-weight: 600;
+  background: var(--chrome-deep);
+}
+
+.nav-item[aria-current="page"]::before { transform: scaleY(1); }
+
+.nav-item .icon { flex: 0 0 auto; color: var(--muted); }
+.nav-item[aria-current="page"] .icon { color: var(--accent); }
+
+.nav-item .label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Sections that do not exist yet say so, in the nav, with a mark rather than a
+   word — the word would double the width of every row for information that
+   only matters at the moment of clicking. The destination itself explains. */
+.nav-item .soon {
+  flex: 0 0 auto;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  border: var(--hair) solid var(--rule-2);
+  background: transparent;
+}
+
+.nav-item[data-state="planned"] { color: var(--muted); }
+.nav-item[data-state="planned"] .icon { color: var(--faint); }
+
+/* --- the open model --------------------------------------------------------
+   Phase 9. The contextual half of the rail: it exists only while a model is
+   open, and it carries that model's own fourteen destinations grouped into
+   four. This is the whole of the "depth appears when you enter the object"
+   idea, and it deliberately reuses `.nav-item` / `.nav-group` rather than
+   introducing a second navigation vocabulary — the active-state contract
+   (`aria-current="page"`, the 2px accent pseudo-element, the icon tint) is
+   already correct there and a parallel one would drift.
+
+   It sits BELOW the global rows rather than replacing them. A drill-in that
+   hides Models, Clients, Discovery and Reports makes every cross-navigation a
+   round trip through the model list. */
+.ws-nav {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border-top: var(--hair) solid var(--rule);
+  padding-bottom: var(--s-4);
+}
+
+/* When a model is open the global rows stop being the scrolling region and the
+   workspace becomes it: the four global rows always fit, the fourteen may not. */
+.ws-nav ~ * { flex: 0 0 auto; }
+.app:has(.ws-nav) .rail-body { flex: 0 0 auto; overflow: visible; }
+
+.ws-back {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  padding: var(--s-3) var(--s-4) var(--s-1);
+  color: var(--muted);
+  font-size: var(--t-micro);
+  letter-spacing: var(--tr-label);
+  text-transform: uppercase;
+  text-decoration: none;
+  white-space: nowrap;
+  transition: color var(--d-fast) ease;
+}
+
+/* Pointing back, so the chevron is turned around rather than a second glyph
+   being drawn for it. */
+.ws-back .icon {
+  flex: 0 0 auto;
+  transform: rotate(180deg);
+  transition: transform var(--d-fast) var(--ease-out);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .ws-back:hover { color: var(--ink); }
+  /* Two pixels in the direction of travel. The only motion in this block, and
+     it says which way the link goes. */
+  .ws-back:hover .icon { transform: rotate(180deg) translateX(2px); }
+}
+
+.ws-head {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  padding: 0 var(--s-4) var(--s-3);
+  min-width: 0;
+}
+
+.ws-head .ws-icon { flex: 0 0 auto; color: var(--accent); }
+
+.ws-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink);
+  font-size: var(--t-lead);
+  font-weight: 600;
+  letter-spacing: var(--tr-tight);
+}
+
+/* A draft is a state, so it is a pill — the one shape in this system that
+   carries meaning rather than style. */
+.ws-state {
+  flex: 0 0 auto;
+  padding: 0 var(--s-2);
+  border-radius: var(--r-pill);
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-family: var(--mono);
+  font-size: var(--t-micro);
+  line-height: 1.6;
+  text-transform: uppercase;
+  letter-spacing: var(--tr-label);
+}
+
+.ws-body { display: block; }
+.ws-body .nav-group + .nav-group { margin-top: var(--s-3); }
+
+:root[data-rail="collapsed"] .ws-back span,
+:root[data-rail="collapsed"] .ws-name,
+:root[data-rail="collapsed"] .ws-state {
+  visibility: hidden;
+  opacity: 0;
+  transition: opacity 80ms linear;
+}
+
+:root[data-rail="collapsed"] .ws-back,
+:root[data-rail="collapsed"] .ws-head { padding-inline: 0; justify-content: center; }
+
+.rail-foot {
+  flex: 0 0 auto;
+  padding: var(--s-3) var(--s-3) var(--s-3) var(--s-4);
+  border-top: var(--hair) solid var(--rule);
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+}
+
+/* --- collapsed -------------------------------------------------------------
+   Icons only. The labels are clipped rather than removed so the rail can be
+   animated at all; `visibility` rather than `display` keeps them out of the
+   accessibility tree and out of the tab order while they are unreadable. */
+:root[data-rail="collapsed"] .rail { width: var(--rail-collapsed); }
+
+:root[data-rail="collapsed"] .wordmark,
+:root[data-rail="collapsed"] .nav-group > .u-label,
+:root[data-rail="collapsed"] .nav-item .label,
+:root[data-rail="collapsed"] .nav-item .soon,
+:root[data-rail="collapsed"] .rail-foot .btn-label {
+  visibility: hidden;
+  opacity: 0;
+  transition: opacity 80ms linear;
+}
+
+:root[data-rail="collapsed"] .rail-head { padding-inline: 0; justify-content: center; }
+:root[data-rail="collapsed"] .nav-item { padding-inline: 0; justify-content: center; }
+:root[data-rail="collapsed"] .nav-group > .u-label { height: var(--s-2); padding: 0; }
+:root[data-rail="collapsed"] .rail-foot { padding-inline: 0; justify-content: center; }
+
+/* ------------------------------------------------------------------- main */
+
+.main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.topbar {
+  position: sticky;
+  top: 0;
+  z-index: var(--z-topbar);
+  display: flex;
+  align-items: center;
+  gap: var(--s-3);
+  height: var(--topbar);
+  padding: 0 var(--s-5);
+  background: color-mix(in oklab, var(--chrome) 88%, transparent);
+  /* The one place blur is used, and it is doing a specific job: the bar sits
+     over scrolling data, and an opaque bar there reads as a lid while a
+     transparent one lets figures collide with the controls. */
+  backdrop-filter: saturate(1.4) blur(10px);
+  border-bottom: var(--hair) solid var(--rule-2);
+}
+
+.topbar-spacer { flex: 1 1 auto; }
+
+.crumbs {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  min-width: 0;
+  font-size: var(--t-data);
+  color: var(--muted);
+}
+
+.crumbs a { color: var(--muted); text-decoration: none; }
+.crumbs a:hover { color: var(--ink-2); text-decoration: underline; }
+/* --faint, not --rule-2. A rule colour is tuned to be a 1px line against a
+   surface; as 12px text it measured 1.86:1. Borders and text are different jobs
+   and the palette keeps them separate for a reason. */
+.crumbs .sep { color: var(--faint); }
+.crumbs strong { color: var(--ink-2); font-weight: 600; }
+
+/* The menu button exists only where the rail becomes a drawer, and the collapse
+   button only where there is a rail to collapse.
+
+   Scoped through an ancestor on purpose. As a bare `.rail-toggle-mobile`, this
+   rule tied on specificity with `.btn { display: inline-flex }` in
+   components.css — which loads after this file — so the later rule won and the
+   hamburger sat in the top bar at every width. Anything that has to beat a
+   component's own display value needs to say so structurally rather than rely on
+   file order. */
+.topbar .rail-toggle-mobile { display: none; }
+
+/* ---------------------------------------------------------------- content */
+
+.content {
+  flex: 1 1 auto;
+  min-width: 0;
+  /* No max-width. A cap centred in a 2560px window is the single fastest way
+     to make a data tool feel like a brochure: the tables are what the width is
+     for. Padding does the containing instead. */
+  padding: var(--s-5) var(--s-5) var(--s-7);
+}
+
+/* Page header. Carries the title, the live state that an operator opens the
+   screen to read, and the screen's actions — in that reading order, on one
+   band, rather than as a hero. */
+.page-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: var(--s-3) var(--s-5);
+  padding-bottom: var(--s-3);
+  border-bottom: var(--hair) solid var(--rule-2);
+  margin-bottom: var(--s-5);
+}
+
+.page-title {
+  font-size: var(--t-title);
+  font-weight: 640;
+  letter-spacing: var(--tr-tight);
+}
+
+.page-title .qualifier {
+  color: var(--muted);
+  font-weight: 400;
+}
+
+.page-sub {
+  margin-top: 2px;
+  font-size: var(--t-data);
+  color: var(--muted);
+}
+
+.page-head-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  margin-left: auto;
+}
+
+/* State strip: the facts that are true of the whole screen. Mono, paired
+   key/value, wide gaps between pairs and a word space inside one, so the pairs
+   group rather than running together into one sentence. */
+.state-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s-1) var(--s-5);
+  font-family: var(--mono);
+  font-size: var(--t-micro);
+  color: var(--muted);
+}
+
+.state-strip > span { display: inline-flex; align-items: center; gap: var(--s-2); }
+.state-strip b { color: var(--ink-2); font-weight: 500; }
+.state-strip .k { color: var(--faint); }
+
+/* ------------------------------------------------------- mobile / narrow */
+
+/* Below this the rail is a drawer. The breakpoint is set by the rail plus a
+   usable table, not by a device name. */
+@media (max-width: 900px) {
+  .app { grid-template-columns: minmax(0, 1fr); }
+
+  .rail {
+    position: fixed;
+    inset: 0 auto 0 0;
+    z-index: var(--z-drawer);
+    width: min(84vw, 300px);
+    box-shadow: var(--lift-high);
+    border-right: 0;
+    transform: translateX(-100%);
+    /* Enter and exit share the curve but not the duration: the exit is faster
+       because by then the user has already decided. */
+    transition: transform var(--d-panel) var(--ease-drawer);
+  }
+
+  :root[data-drawer="open"] .rail { transform: translateX(0); }
+
+  /* Collapse is a desktop affordance; at this width the drawer already answers
+     the question the collapse was asking. */
+  :root[data-rail="collapsed"] .rail { width: min(84vw, 300px); }
+  :root[data-rail="collapsed"] .wordmark,
+  :root[data-rail="collapsed"] .nav-group > .u-label,
+  :root[data-rail="collapsed"] .nav-item .label,
+  :root[data-rail="collapsed"] .nav-item .soon,
+  :root[data-rail="collapsed"] .rail-foot .btn-label { visibility: visible; opacity: 1; }
+  :root[data-rail="collapsed"] .rail-head,
+  :root[data-rail="collapsed"] .nav-item { padding-inline: var(--s-4); justify-content: flex-start; }
+  :root[data-rail="collapsed"] .nav-group > .u-label { height: auto; padding: 0 var(--s-4) var(--s-2); }
+  :root[data-rail="collapsed"] .rail-foot { padding-inline: var(--s-4); justify-content: flex-start; }
+
+  .rail-foot .rail-toggle { display: none; }
+  .topbar .rail-toggle-mobile { display: inline-flex; }
+
+  .scrim {
+    position: fixed;
+    inset: 0;
+    z-index: var(--z-overlay);
+    background: rgb(6 10 14 / 0.5);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity var(--d-panel) var(--ease-drawer);
+  }
+
+  :root[data-drawer="open"] .scrim { opacity: 1; pointer-events: auto; }
+
+  .content { padding: var(--s-4) var(--s-4) var(--s-6); }
+  .topbar { padding: 0 var(--s-4); }
+}
+
+@media (min-width: 901px) {
+  .scrim { display: none; }
+}
+
+/* Very narrow: the state strip stops competing with the title for the same
+   line and takes the full width beneath it. */
+@media (max-width: 620px) {
+  .page-head { align-items: flex-start; }
+  .page-head-actions { margin-left: 0; width: 100%; }
+  .state-strip { width: 100%; gap: var(--s-1) var(--s-4); }
+}
+
+/* ------------------------------------------------------------ the account chip
+ *
+ * Phase 8. Who is signed in, at the end of the topbar's control cluster.
+ *
+ * The width is the whole design problem. The bar already carries a search box, a
+ * health pill and three icon buttons, and adding a name and a workspace to that
+ * overflowed a 390px viewport by 128px — caught by the browser check rather than
+ * by looking, which is what those checks are for. Below the breakpoint the chip
+ * is the avatar alone; the name and workspace live in the menu, which is where
+ * somebody looking for them opens anyway.
+ */
+.account-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s-2);
+  /* Wide enough that an ordinary workspace name is not clipped. The inspection
+     harness flags text an ellipsis is eating, and "Bootstrap workspace" needed
+     105px against the 92px the first cap allowed — a truncation nobody chose. */
+  max-width: 264px;
+  padding-inline: var(--s-2);
+}
+
+.avatar {
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  background: color-mix(in oklab, var(--accent) 18%, var(--raised));
+  color: var(--accent);
+  font-size: var(--t-micro);
+  font-weight: 650;
+  letter-spacing: 0.02em;
+}
+
+.account-who {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+  min-width: 0;
+  line-height: 1.15;
+}
+
+/* Both lines truncate rather than wrap: the bar is one row high, and a wrapped
+   name would push its own control out of it. */
+.account-name,
+.account-tenant {
+  max-width: 21ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.account-name { font-size: var(--t-small); font-weight: 550; }
+.account-tenant { font-size: var(--t-micro); color: var(--muted); }
+
+/* The menu's own header carries what the chip drops. */
+.menu-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: var(--s-2) var(--s-3) var(--s-3);
+  border-bottom: var(--hair) solid var(--rule);
+  margin-bottom: var(--s-1);
+}
+
+.menu-head b { font-size: var(--t-small); }
+.menu-head span { font-size: var(--t-micro); color: var(--muted); }
+
+/* A sign-out that works with scripting off has to be a form, and a form inside a
+   menu must not introduce its own box. */
+.menu-form { display: contents; }
+.menu-form .menu-item {
+  width: 100%;
+  border: 0;
+  background: none;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+@media (max-width: 900px) {
+  /* Name and workspace go; the avatar stays, and so does the way out. */
+  .account-who { display: none; }
+  .account-btn { max-width: none; }
+}
+
+/* --------------------------------------------------------- reduced motion */
+@media (prefers-reduced-motion: reduce) {
+  /* The back-link chevron's nudge is movement for its own sake once motion is
+     unwelcome. The rotation stays: it is the glyph's orientation, not an
+     animation. */
+  .ws-back:hover .icon { transform: rotate(180deg) !important; }
+}
+
+/* ------------------------------------------------------- data currency control
+   In the topbar, beside the connection chip, inside a model only. Two facts and
+   one action: how current the stored prices are, when the last refresh ran, and
+   the button that runs another.
+
+   It is a form, not a chip, because refreshing writes. The visual weight is
+   deliberately below the crumb and above nothing — it is a status readout that
+   happens to be actionable, not a primary control, and the one time it should
+   pull the eye is when it is telling the reader something is wrong. */
+
+/* The data group: the freshness readout, the refresh, and the export. One
+   subject — this model's current data — so one group, separated from the rest of
+   the bar rather than dissolved into it. The topbar sees a single child, which is
+   what it saw before the export existed; nothing in its flex layout changed. */
+.datagroup {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  min-width: 0;
+}
+
+.freshness {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  min-width: 0;
+}
+
+/* The export. Its shape, height, radius, padding and colour all come from
+   `.btn.ghost` in components.css, and that is deliberate — it sits immediately
+   beside the refresh button, which is the same class, and a control in a toolbar
+   should look like the controls next to it. The only thing added here is that it
+   does not flex.
+
+   An earlier version of this block also set a height, a square radius, a hairline
+   left border and a colour, meaning to make the pair read as one bordered group.
+   Every one of those was dead: `.btn.ghost` is two classes to this rule's one and
+   components.css is later in the cascade, so the browser discarded all of them —
+   measured, not assumed, and the border-left resolved to `transparent`. Removing
+   them is also the better design: giving one button in the bar a bespoke square
+   shape would have broken the shape consistency of every other button in it. The
+   grouping is carried by `.datagroup`'s tight gap instead, which is what makes
+   the freshness readout, the refresh and the export read as one thing. */
+.fr-xl {
+  flex: 0 0 auto;
+}
+
+.fr-xl-k {
+  text-transform: uppercase;
+  letter-spacing: var(--tr-label);
+}
+
+.fr-state {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s-2);
+  padding: 0 var(--s-2);
+  height: var(--ctl-sm);
+  font-size: var(--t-micro);
+  color: var(--ink-2);
+  white-space: nowrap;
+}
+
+.fr-state .fr-k {
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: var(--tr-label);
+}
+
+.fr-state b {
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+}
+
+.fr-state b.quiet { color: var(--muted); font-weight: 400; }
+
+/* Tone lives on the readout, not on a coloured left edge. `warn` and `neg` here
+   change the text and the dot, which is the whole of the state — a stale price is
+   a fact to notice, not an alarm to sound. */
+.fr-state.warn b { color: var(--warn); }
+.fr-state.neg b { color: var(--neg); }
+.fr-state.quiet { color: var(--muted); }
+
+.fr-last {
+  font-size: var(--t-micro);
+  color: var(--faint);
+  white-space: nowrap;
+}
+
+.fr-go { flex: 0 0 auto; }
+
+/* Busy. The icon turns, because a vendor round trip is seconds long and a
+   completely static control across that gap reads as a click that did not
+   register. `linear` and a full second: this is progress, not a transition, and
+   an eased spinner reads as a stutter. */
+.freshness[data-busy] .fr-go {
+  pointer-events: none;
+  opacity: 0.6;
+}
+
+.freshness[data-busy] .fr-go .icon {
+  animation: fr-spin 1s linear infinite;
+}
+
+@keyframes fr-spin {
+  to { transform: rotate(360deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .freshness[data-busy] .fr-go .icon { animation: none; }
+  /* Without the turn there has to be something, or a reduced-motion reader gets
+     no feedback at all: the control dims further and that is the signal. */
+  .freshness[data-busy] .fr-go { opacity: 0.4; }
+}
+
+/* Narrow. The date is the fact worth keeping; the label and the last-refresh
+   timestamp are the first things to go, and the button never is. */
+@media (max-width: 1180px) {
+  .fr-last { display: none; }
+}
+
+@media (max-width: 980px) {
+  .fr-state .fr-k { display: none; }
+  /* The word goes and the icon stays, which is what happens to every other
+     control in this bar at this width. A download glyph beside a refresh glyph
+     is unambiguous; a truncated word is not. */
+  .fr-xl-k { display: none; }
+}
+
+@media (max-width: 760px) {
+  .fr-state { display: none; }
+
+  /* The refresh button stays. What gives way is the search field's 148px floor,
+     which is what actually overflowed the bar once this control joined it: at
+     390px the topbar was 25px wider than the viewport and the account chip hung
+     off the edge.
+
+     Shrinking the field rather than hiding it is the whole point. Hiding it would
+     remove the security lookup on a phone, and hiding the refresh button instead
+     would remove the only way to fetch current data on a phone. A field narrow
+     enough to show a few characters while typing is worse than a wide one and is
+     not a lost capability, which is the trade this bar has room for. */
+  .topbar .search { flex: 1 1 88px; min-width: 88px; }
+  .search kbd { display: none; }
+}

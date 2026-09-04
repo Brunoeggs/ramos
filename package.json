@@ -1,0 +1,25 @@
+{
+  "name": "ramos-tooling",
+  "private": true,
+  "description": "Design and frontend-verification tooling only. The application is Python (services/analytics) and serves its own CSS and JS from services/analytics/src/ramos/api/static/. Nothing here ships at runtime and there is no build step.",
+  "scripts": {
+    "//": "All three need a server already running. BASE overrides the default http://127.0.0.1:8010",
+    "inspect": "node scripts/inspect-ui.mjs",
+    "verify": "node scripts/verify-ui.mjs",
+    "measure": "node scripts/measure-ui.mjs",
+    "detect": "node .agents/skills/impeccable/scripts/detect.mjs --json services/analytics/src/ramos/api/static/css services/analytics/src/ramos/api/static/js services/analytics/src/ramos/api",
+    "check-risk": "node scripts/check-risk-ui.mjs",
+    "check-alignment": "node scripts/check-alignment-ui.mjs",
+    "check-scenarios": "node scripts/check-scenarios-ui.mjs",
+    "check-reports": "node scripts/check-reports-ui.mjs",
+    "check-platform": "node scripts/check-platform-ui.mjs",
+    "check-export": "node scripts/check-export-ui.mjs"
+  },
+  "devDependencies": {
+    "css-select": "^7.0.0",
+    "css-tree": "^3.2.1",
+    "domutils": "^4.0.2",
+    "htmlparser2": "^12.0.0",
+    "puppeteer": "^25.8.0"
+  }
+}

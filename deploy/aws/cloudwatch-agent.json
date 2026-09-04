@@ -1,0 +1,86 @@
+{
+  "//": [
+    "CloudWatch agent configuration for the Ramos instance.",
+    "",
+    "Two jobs: ship the logs so `journalctl` is not the only copy of an",
+    "incident, and publish the handful of host metrics EC2 does not.",
+    "",
+    "WHY IT TAILS /var/log/syslog RATHER THAN READING THE JOURNAL.",
+    "  The agent's log collector consumes FILES. Ubuntu 24.04 ships rsyslog",
+    "  with journald forwarding enabled, so everything ramos.service and",
+    "  cloudflared.service write to the journal is also a line in",
+    "  /var/log/syslog carrying their SyslogIdentifier -- `ramos` and",
+    "  `cloudflared`, set explicitly in both units so the lines are greppable.",
+    "  Tailing a file that definitely exists beats a journald integration whose",
+    "  availability varies with the agent version.",
+    "",
+    "  Check it after provisioning:  grep -c ' ramos\\[' /var/log/syslog",
+    "  If that is zero, rsyslog is not running and this ships nothing:",
+    "  systemctl status rsyslog",
+    "",
+    "WHY DISK AND MEMORY.",
+    "  EC2 publishes CPU, network and EBS I/O for free. It does NOT publish",
+    "  disk usage or memory, because those need an agent inside the guest --",
+    "  and disk usage is the one that actually takes this deployment down: a",
+    "  full root volume stops the journal, the workbook sync and every",
+    "  Postgres client write at once.",
+    "",
+    "  Reported at 300s to match the alarm periods in infrastructure.yaml. An",
+    "  alarm evaluating faster than its data arrives flaps on missing data,",
+    "  and those alarms treat missing data as breaching on purpose."
+  ],
+
+  "agent": {
+    "metrics_collection_interval": 60,
+    "run_as_user": "cwagent"
+  },
+
+  "metrics": {
+    "namespace": "ramos",
+    "append_dimensions": {
+      "InstanceId": "${aws:InstanceId}"
+    },
+    "metrics_collected": {
+      "disk": {
+        "measurement": ["used_percent"],
+        "metrics_collection_interval": 300,
+        "resources": ["/"],
+        "ignore_file_system_types": ["sysfs", "devtmpfs", "tmpfs", "overlay", "squashfs"]
+      },
+      "mem": {
+        "measurement": ["mem_used_percent"],
+        "metrics_collection_interval": 300
+      }
+    }
+  },
+
+  "logs": {
+    "logs_collected": {
+      "files": {
+        "collect_list": [
+          {
+            "file_path": "/var/log/syslog",
+            "log_group_name": "/ramos/app",
+            "log_stream_name": "{instance_id}/syslog",
+            "timezone": "UTC",
+            "retention_in_days": 30
+          },
+          {
+            "//": [
+              "Every SSM Session Manager session, as a record of who logged in",
+              "and what they typed. This is the audit trail that replaces",
+              "'nobody else has the SSH key'. The path is where the SSM agent",
+              "writes when session logging is enabled in the SSM document."
+            ],
+            "file_path": "/var/log/amazon/ssm/amazon-ssm-agent.log",
+            "log_group_name": "/ramos/app",
+            "log_stream_name": "{instance_id}/ssm-agent",
+            "timezone": "UTC",
+            "retention_in_days": 30
+          }
+        ]
+      }
+    },
+    "force_flush_interval": 15
+  }
+}

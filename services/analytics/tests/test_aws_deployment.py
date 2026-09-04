@@ -1,0 +1,480 @@
+"""The AWS deployment's security claims, as assertions over the files.
+
+`docs/deployment-aws.md` makes a number of statements about what the production
+deployment does and does not do. Every one of them is a property of a file in
+`deploy/aws/`, and a property nobody checks is a property that drifts -- the
+Windows deployment pass found four separate cases of a script reporting success
+over a step that had not happened.
+
+These are static checks. They cannot tell you the stack deploys; nothing here
+has ever been run against AWS. What they can do is stop the four changes that
+would quietly undo the design:
+
+  - binding uvicorn to something other than loopback
+  - adding an inbound rule to the application security group
+  - making the database publicly accessible, unencrypted or undeletable-by-default
+  - putting a secret in the file that is committed
+
+No database, no network. ~1 s.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+import pytest
+
+DEPLOY = Path(__file__).resolve().parents[3] / "deploy" / "aws"
+DOCS = Path(__file__).resolve().parents[3] / "docs"
+
+
+def read(name: str) -> str:
+    path = DEPLOY / name
+    if not path.is_file():
+        pytest.fail(f"deploy/aws/{name} is missing; docs/deployment-aws.md refers to it")
+    return path.read_text(encoding="utf-8")
+
+
+@pytest.fixture(scope="module")
+def template() -> dict:
+    """The CloudFormation template, with intrinsics flattened to None.
+
+    `!Ref` and friends are not plain YAML, so a bare `safe_load` raises. The
+    structure is what is being asserted, not the resolved values.
+    """
+    yaml = pytest.importorskip(
+        "yaml", reason="pyyaml is a dev-only tool and is not in the production lock"
+    )
+
+    class Loader(yaml.SafeLoader):
+        pass
+
+    Loader.add_multi_constructor("!", lambda loader, suffix, node: None)
+    return yaml.load(read("infrastructure.yaml"), Loader=Loader)
+
+
+# --------------------------------------------------------------- the network
+
+
+def test_the_application_security_group_has_no_inbound_rule(template: dict) -> None:
+    """The primary control, and the one a well-meaning edit undoes.
+
+    Absent rather than empty: an empty list behaves the same, but a reviewer
+    reading `SecurityGroupIngress: []` cannot tell it from a rule someone
+    deleted, and the next person adds one back.
+    """
+    sg = template["Resources"]["AppSecurityGroup"]["Properties"]
+    assert "SecurityGroupIngress" not in sg, (
+        "the application security group has an inbound rule. Nothing may connect "
+        "to this instance -- cloudflared and the SSM agent both dial out."
+    )
+
+
+def test_only_the_application_security_group_may_reach_the_database(template: dict) -> None:
+    ingress = template["Resources"]["DBSecurityGroup"]["Properties"]["SecurityGroupIngress"]
+    assert len(ingress) == 1
+    rule = ingress[0]
+    assert rule["FromPort"] == rule["ToPort"] == 5432
+    # Sourced from a security group, not a CIDR: it keeps being correct when the
+    # instance is replaced and its address changes.
+    assert "SourceSecurityGroupId" in rule
+    assert "CidrIp" not in rule, "the database must not be reachable from a CIDR"
+
+
+def test_no_resource_opens_anything_to_the_whole_internet_inbound() -> None:
+    """`0.0.0.0/0` may appear in egress and in a route. Never in an ingress."""
+    text = read("infrastructure.yaml")
+    for block in re.finditer(
+        r"SecurityGroupIngress:(.*?)(?=\n      [A-Z]|\Z)", text, re.S
+    ):
+        assert "0.0.0.0/0" not in block.group(1)
+        assert "::/0" not in block.group(1)
+
+
+def test_the_instance_can_resolve_dns(template: dict) -> None:
+    """REGRESSION, and it would have been silent.
+
+    Specifying SecurityGroupEgress at all REPLACES the default allow-all
+    outbound rule. Queries to the VPC resolver are ordinary flows subject to
+    this security group -- they are not exempt the way 169.254.169.254 is.
+    Without port 53 the stack deploys cleanly and the instance cannot resolve a
+    single hostname: apt, every curl in bootstrap.sh, cloudflared's connection
+    to Cloudflare, and the vendor API all fail.
+    """
+    egress = template["Resources"]["AppSecurityGroup"]["Properties"]["SecurityGroupEgress"]
+    protocols = {(r["IpProtocol"], r["FromPort"]) for r in egress}
+    assert ("udp", 53) in protocols, "no DNS egress: the instance can resolve nothing"
+    assert ("tcp", 53) in protocols, "DNS responses above 512 bytes fall back to TCP"
+
+
+def test_the_disk_alarm_watches_a_metric_that_is_published(template: dict) -> None:
+    """An alarm with no Dimensions binds to the zero-dimension signature of the
+    metric name, which the agent never publishes. With TreatMissingData:
+    breaching -- chosen deliberately -- it fires on the first evaluation and
+    never clears. A daily false alarm is one nobody reads on the day it is real.
+    """
+    alarm = template["Resources"]["AlarmDiskSpace"]["Properties"]
+    assert "Dimensions" in alarm, "the disk alarm would sit permanently in ALARM"
+    names = {d["Name"] for d in alarm["Dimensions"]}
+    assert "InstanceId" in names
+
+
+def test_the_storage_parameter_cannot_exceed_the_autoscaling_ceiling(template: dict) -> None:
+    """RDS requires MaxAllocatedStorage > AllocatedStorage, so a parameter range
+    wider than the hardcoded ceiling lets an operator pick a documented, allowed
+    value that RDS then rejects at creation."""
+    allowed_max = template["Parameters"]["DBAllocatedStorage"]["MaxValue"]
+    ceiling = template["Resources"]["Database"]["Properties"]["MaxAllocatedStorage"]
+    assert allowed_max < ceiling
+
+
+def test_cloudwatch_logs_gets_the_region_scoped_kms_principal() -> None:
+    """CloudWatch Logs requires `logs.<region>.amazonaws.com` for a CMK-encrypted
+    log group, not the bare global form. With the wrong one the log group fails
+    to create and the whole stack rolls back."""
+    text = read("infrastructure.yaml")
+    assert "logs.${AWS::Region}.amazonaws.com" in text
+    assert "Service: [rds.amazonaws.com, s3.amazonaws.com, logs.amazonaws.com]" not in text
+
+
+def test_the_instance_requires_imdsv2(template: dict) -> None:
+    """IMDSv1 answers an unauthenticated GET.
+
+    Any server-side request forgery in an application that makes outbound HTTP
+    calls -- which this one does, to the vendor API -- would otherwise return
+    the instance role's credentials.
+    """
+    options = template["Resources"]["AppInstance"]["Properties"]["MetadataOptions"]
+    assert options["HttpTokens"] == "required"
+    assert options["HttpPutResponseHopLimit"] == 1
+
+
+# -------------------------------------------------------------- the database
+
+
+def test_the_database_is_private_encrypted_and_protected(template: dict) -> None:
+    db = template["Resources"]["Database"]["Properties"]
+    assert db["PubliclyAccessible"] is False, "the single most important line in the template"
+    assert db["StorageEncrypted"] is True
+    assert db["DeletionProtection"] is True
+    assert template["Resources"]["Database"]["DeletionPolicy"] == "Snapshot"
+
+
+def test_the_database_refuses_plaintext_connections(template: dict) -> None:
+    """Both halves are needed and they defend different ends.
+
+    `rds.force_ssl` stops a misconfigured client connecting in the clear;
+    `sslmode=verify-full` in DATABASE_URL is what checks the certificate. Either
+    alone is defeated by the other end.
+    """
+    params = template["Resources"]["DBParameterGroup"]["Properties"]["Parameters"]
+    assert params["rds.force_ssl"] == "1"
+    assert "sslmode=verify-full" in read("README.md")
+
+
+def test_the_master_password_is_never_in_the_template(template: dict) -> None:
+    db = template["Resources"]["Database"]["Properties"]
+    assert db["ManageMasterUserPassword"] is True
+    assert "MasterUserPassword" not in db, (
+        "a literal master password would appear in the template, in the stack "
+        "outputs and in the CloudFormation event log"
+    )
+
+
+# --------------------------------------------------------------------- IAM
+
+
+def test_the_instance_cannot_read_or_delete_its_own_backups(template: dict) -> None:
+    """An instance that can read its backups is one an attacker reads every
+    tenant's rows from without touching the database; one that can delete them
+    is a step from ransomware."""
+    policies = template["Resources"]["InstanceRole"]["Properties"]["Policies"]
+    bucket = next(p for p in policies if p["PolicyName"] == "backup-bucket")
+    actions = {
+        action
+        for statement in bucket["PolicyDocument"]["Statement"]
+        for action in (
+            statement["Action"]
+            if isinstance(statement["Action"], list)
+            else [statement["Action"]]
+        )
+    }
+    assert "s3:PutObject" in actions
+    assert "s3:GetObject" not in actions
+    assert "s3:DeleteObject" not in actions
+    assert not any(a.startswith("s3:*") or a == "*" for a in actions)
+
+
+def test_secret_access_is_scoped_to_this_deployments_prefix() -> None:
+    text = read("infrastructure.yaml")
+    assert "parameter/${ProjectName}/production/*" in text, (
+        "ssm:GetParameter must be scoped to this deployment's own prefix, not "
+        "to every parameter in the account"
+    )
+    assert not re.search(r"Action:\s*ssm:\*", text)
+
+
+# ---------------------------------------------------------------- the units
+
+
+def test_uvicorn_binds_loopback_only() -> None:
+    unit = read("ramos.service")
+    assert "--host 127.0.0.1" in unit
+    assert "--host 0.0.0.0" not in unit
+
+
+def test_uvicorn_does_not_rewrite_the_client_address() -> None:
+    """`--proxy-headers` would replace `scope["client"]` from X-Forwarded-For.
+
+    `api/security.py::_client_ip` resolves the caller itself and falls back to
+    the socket peer, which its own comment calls "the one address nobody can
+    assert". cloudflared sets X-Forwarded-For, so enabling uvicorn's rewrite
+    would turn that fallback into an attacker-chosen string -- silently, with
+    the application's own logic still looking correct.
+    """
+    unit = read("ramos.service")
+    assert "--no-proxy-headers" in unit
+    assert "--forwarded-allow-ips" not in unit
+
+
+def test_the_service_may_write_only_the_data_directory() -> None:
+    unit = read("ramos.service")
+    assert "ProtectSystem=strict" in unit
+    assert "ReadWritePaths=/var/lib/ramos" in unit
+    assert "NoNewPrivileges=yes" in unit
+    assert "CapabilityBoundingSet=" in unit
+
+
+def test_secrets_are_fetched_by_a_separate_unit_ordered_first() -> None:
+    """Not an ExecStartPre.
+
+    systemd computes the environment block once, when the service starts, and
+    reads EnvironmentFile= at that moment -- before any ExecStartPre runs. A
+    pre-start command that writes the env file writes it too late to be read.
+    """
+    app = read("ramos.service")
+    assert "Requires=ramos-secrets.service" in app
+    assert "After=" in app and "ramos-secrets.service" in app
+    assert "EnvironmentFile=/run/ramos/env" in app
+    assert "ExecStartPre" not in app
+
+    secrets = read("ramos-secrets.service")
+    assert "Type=oneshot" in secrets
+    assert "RemainAfterExit=yes" in secrets
+    # /run is tmpfs, so the values are never in an EBS snapshot.
+    assert "RuntimeDirectory=ramos" in secrets
+
+
+def test_the_committed_environment_file_holds_no_secret() -> None:
+    """The three secrets come from SSM. A value here would silently win or lose
+    depending on the order of the two EnvironmentFile lines."""
+    env = read("production.env.example")
+    for key in ("RAMOS_SESSION_SECRET", "DATABASE_URL", "UW_API_KEY"):
+        for line in env.splitlines():
+            if line.strip().startswith(f"{key}="):
+                pytest.fail(f"{key} must not be set in production.env.example")
+    # The two that ARE named must be explicitly empty, not merely absent: they
+    # name roles the application must never be able to reach.
+    assert "RAMOS_BACKUP_URL=\n" in env or env.rstrip().endswith("RAMOS_BACKUP_URL=")
+    assert "RAMOS_ALLOWED_HOSTS=" in env
+
+
+def test_the_tunnel_config_carries_no_credential_and_no_host_override() -> None:
+    cfg = read("cloudflared-config.yml")
+    assert "http://127.0.0.1:8000" in cfg
+    # Overriding the Host header makes every request fail RAMOS_ALLOWED_HOSTS
+    # with a 421 that reads like a tunnel fault. Absent, not empty.
+    assert not re.search(r"^\s*httpHostHeader:", cfg, re.M)
+    # The catch-all must refuse rather than proxy.
+    assert "http_status:404" in cfg
+    assert "BEGIN " not in cfg and "TunnelSecret" not in cfg
+
+
+# ------------------------------------------------------------------ backups
+
+
+def test_the_backup_never_passes_enable_row_security() -> None:
+    """The documented trap.
+
+    It silences the RLS refusal by dumping only the rows the connecting role
+    can see -- none, with no tenant scope -- and exits zero. A file of the right
+    shape with no client data, discovered at restore time.
+    """
+    script = read("backup-logical.sh")
+    invocation = script[script.index("pg_dump \"$URL\"") :]
+    invocation = invocation[: invocation.index("fi")]
+    assert "--enable-row-security" not in invocation
+
+
+def test_the_backup_verifies_by_counting_rows_not_tables() -> None:
+    """REGRESSION, and the most important assertion in this file.
+
+    The first version counted `TABLE DATA` entries from `pg_restore --list` and
+    required 40 of 50. pg_dump emits a TABLE DATA entry for an EMPTY table, so
+    that proves nothing about rows -- measured here, a dump pg_dump itself
+    reported as failed still listed all 50. It would have passed exactly the
+    `--enable-row-security` disaster the script warns about at length.
+    """
+    script = read("backup-logical.sh")
+    assert "pg_restore --data-only" in script, "the archive must be decoded and its rows counted"
+    assert "dumped_rows" in script and "live_rows" in script
+    # The discredited check must not come back.
+    assert "grep -c 'TABLE DATA'" not in script
+    assert "-ge 40" not in script
+
+
+def test_the_backup_witness_is_a_force_rls_table_counted_exactly() -> None:
+    """Two properties, each of which made the check vacuous when it was missing.
+
+    A shared table like `price_bar` is not under FORCE RLS, so an RLS-blanked
+    dump would still carry all its rows. And `reltuples` is a stale planner
+    estimate -- `activity_event` estimates 2,462 rows here and holds zero -- so
+    ordering by it picked an EMPTY witness.
+    """
+    script = read("backup-logical.sh")
+    assert "relforcerowsecurity" in script, "the witness must be a table RLS governs"
+    assert "query_to_xml" in script, "the witness must be chosen by an exact count"
+    assert "ORDER BY c.reltuples" not in script
+
+
+def test_the_backup_confirms_the_upload_without_needing_read_access() -> None:
+    """`head-object` is authorised by s3:GetObject, which the role must not have.
+
+    Asserted on the invocation, not on the file: the script mentions
+    `head-object` in a comment explaining why it is not used, and a substring
+    check would pass on that comment forever.
+    """
+    script = read("backup-logical.sh")
+    invocations = [
+        line for line in script.splitlines()
+        if "aws s3api" in line and not line.strip().startswith("#")
+    ]
+    assert invocations, "the upload is never confirmed"
+    assert all("list-objects-v2" in line for line in invocations)
+    assert not any("head-object" in line for line in invocations)
+
+
+def test_the_backup_does_not_run_as_the_application_user() -> None:
+    """The BYPASSRLS credential must not be readable by the internet-facing
+    process. Otherwise the S3 permission split protects nothing: a compromise
+    would skip the backups and open a direct unscoped connection instead."""
+    runbook = read("README.md")
+    assert "User=ramosbackup" in runbook
+    assert "User=ramos\n" not in runbook
+    script = read("backup-logical.sh")
+    assert "/var/lib/ramos-backups" in script
+    assert "/var/lib/ramos/backups" not in script, (
+        "a dump under the application's own directory is readable by it"
+    )
+    boot = read("bootstrap.sh")
+    assert "useradd --system --no-create-home --shell /usr/sbin/nologin ramosbackup" in boot
+    # Proved on the instance, not assumed.
+    assert "sudo -u ramos test -r /var/lib/ramos-backups" in boot
+
+
+def test_the_backup_client_is_not_older_than_the_server() -> None:
+    """pg_dump REFUSES a server whose major version is newer than its own.
+
+    Ubuntu 24.04's repositories stop at postgresql-client-16 and the RDS
+    instance is 17, so the distribution package would fail every night from the
+    first one.
+    """
+    boot = read("bootstrap.sh")
+    # What is INSTALLED, not what is mentioned. Both scripts explain the v16
+    # trap in prose, and a whole-file substring check passes on the explanation
+    # -- the same vacuous-assertion trap as `head-object` above.
+    code = [
+        line for line in boot.splitlines() if not line.strip().startswith("#")
+    ]
+    installs = "\n".join(code)
+    assert "postgresql-client-17" in installs
+    assert "postgresql-client-16" not in installs
+    assert "apt.postgresql.org" in installs, "client 17 needs the PGDG repository"
+    assert "$pg_major" in installs, "the installed version must be read back"
+
+
+# --------------------------------------------------------------- provenance
+
+
+def test_every_shell_script_is_strict_and_ascii() -> None:
+    """Pure ASCII is a rule inherited from the Windows scripts and it still
+    earns its place: a non-ASCII byte in a file edited on Windows and run on
+    Linux is a class of bug nobody debugs quickly."""
+    scripts = sorted(p.name for p in DEPLOY.glob("*.sh"))
+    assert scripts, "no shell scripts found in deploy/aws"
+    # Discovered rather than enumerated: a hardcoded list silently stops
+    # covering the next script somebody adds, which is how verify-rls-backup.sh
+    # shipped outside this check for one commit.
+    for name in scripts:
+        text = read(name)
+        assert "set -euo pipefail" in text, f"{name} is not strict"
+        assert text.isascii(), f"{name} contains a non-ASCII character"
+
+
+def test_the_rls_backup_verifier_cannot_be_satisfied_dishonestly() -> None:
+    """N2 is answered by measurement, and the measurement has to be real.
+
+    The script's whole purpose is to prove `ramos_backup` captures protected
+    rows. Every cheap way to fake that -- trusting the catalogue flag, trusting
+    pg_dump's exit code, counting tables instead of rows, or reaching for
+    --enable-row-security -- is what it exists to refuse.
+    """
+    script = read("verify-rls-backup.sh")
+
+    # It must look at the role's behaviour, not just pg_roles.rolbypassrls.
+    assert "rolbypassrls" in script, "the catalogue flag is one of the checks"
+    assert "relforcerowsecurity" in script, "the witness must be a table RLS governs"
+    assert "pg_restore --data-only" in script, "it must count rows inside the archive"
+
+    # The trap, never in an invocation.
+    invocations = [
+        line for line in script.splitlines()
+        if "pg_dump " in line and not line.strip().startswith("#")
+    ]
+    assert invocations, "it never actually takes a dump"
+    assert not any("--enable-row-security" in line for line in invocations)
+
+    # It must never reach for the two forbidden workarounds. Checked against
+    # the SQL it would execute, not against the file: the script *names*
+    # `ramos_app` and `NO FORCE ROW LEVEL SECURITY` in the advice it prints
+    # about what not to do, and a substring check passes on that advice --
+    # the third time that trap has been hit in this file.
+    # Every statement this script runs goes through the `q` / `q_soft` helpers
+    # or `psql` directly. Judging those lines is the difference between "the
+    # script does X" and "the script mentions X" -- and mention it does, at
+    # length, in the advice it prints about what not to do.
+    sql_lines = [
+        line for line in script.splitlines()
+        if not line.strip().startswith("#")
+        and ("q_soft " in line or line.strip().startswith("q ") or "psql " in line
+             or "=$(q " in line or "<<<\"$(q " in line)
+    ]
+    assert sql_lines, "no SQL-executing lines found; the check would be vacuous"
+    sql = "\n".join(sql_lines).upper()
+    assert "NO FORCE ROW LEVEL SECURITY" not in sql, "it must never weaken RLS"
+    assert "RAMOS_APP" not in sql, "the runtime role must never appear in a statement"
+    # The only role it may alter is the backup role.
+    for line in sql_lines:
+        if "ALTER ROLE" in line.upper():
+            assert "ramos_backup" in line, f"alters a role other than ramos_backup: {line.strip()}"
+
+    # And a refusal has to name the supported fallback rather than dead-ending.
+    assert "start-export-task" in script
+
+
+def test_the_documentation_points_at_files_that_exist() -> None:
+    doc = (DOCS / "deployment-aws.md").read_text(encoding="utf-8")
+    for name in re.findall(r"`deploy/aws/([A-Za-z0-9_.-]+)`", doc):
+        assert (DEPLOY / name).is_file(), f"deployment-aws.md names {name}, which does not exist"
+
+
+def test_the_windows_guide_says_it_is_no_longer_production() -> None:
+    """It documents `deploy-elevated.ps1`, which does a one-way REASSIGN OWNED
+    BY against an architecture being replaced."""
+    doc = (DOCS / "deployment.md").read_text(encoding="utf-8")
+    head = doc[:3000]
+    assert "no longer the production plan" in head
+    assert "deployment-aws.md" in head
+    assert "Do not run `scripts/deploy-elevated.ps1`" in head

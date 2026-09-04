@@ -1,0 +1,1198 @@
+"""Running a scenario against one portfolio, or against several.
+
+**No second return engine.** A historical replay is Phase 2's `analyze()` called
+with `window_start` and `window_end` pinned to the scenario's dates. Every figure
+it reports — cumulative return, drawdown, worst day, volatility, the wealth path,
+the per-security contributions — is the Phase 2 metric of the same name, computed
+from the one canonical `PortfolioSeries`. Phase 6 adds a window, a coverage
+policy, and a vocabulary for what it means; it adds no arithmetic.
+
+**What a replay claims, exactly.** Not "this portfolio lost 44% in 2008" — the
+portfolio did not exist in 2008, and most of its holdings were owned by somebody
+else. The claim is: *the composition held today, evaluated over that window, using
+each holding's own measured returns, under the stated rebalancing convention.*
+The screen says so in those words, because the shorter sentence is the one a
+reader will otherwise supply for themselves.
+
+**Coverage, and the one place renormalization happens.** A holding with no history
+in the window cannot be replayed. It is not forward-filled, not given a zero
+return, not proxied by an index, and not quietly dropped either — dropping it
+without adjustment would leave its weight to be read as cash, which asserts that
+the unknown part earned exactly nothing.
+
+Instead the covered holdings and the portfolio's cash are re-based onto one, in
+the proportion they already stand in, and the result is labelled throughout as the
+covered sleeve rather than as the portfolio. That is a renormalization, and §10 of the brief
+forbids a *silent* one: it is disclosed in the status, in the coverage block, in a
+finding, and on the screen, and below `MINIMUM_GROSS_COVERAGE` no figure is
+produced at all. When coverage is complete the rescaling is the identity.
+
+**And a replay can be read against a benchmark, through Phase 3 rather than
+through anything new here.** `replay_comparison` pins `pipeline.comparison`'s own
+window to the scenario's dates and asks it for the model and the chosen
+benchmarks. That reuse is the point: `AlignedComparison` already intersects the
+subjects onto one calendar, already re-indexes every wealth path to 1.0 on the
+window's first shared day, and already thins every line on one stride so the
+lines stay comparable point for point. A second alignment written here would be a
+second opinion about which days the comparison covers.
+
+Two things follow from doing it that way, and both are disclosed rather than
+smoothed over:
+
+- **The compared window can be shorter than the replayed one.** A benchmark whose
+  constituents have less stored history than the model's moves the shared start
+  forward, and the payload says so in `window.effective_start` and
+  `window.constraining`. The model's *own* scenario figures still come from the
+  canonical `HistoricalReplay` over the full window, so the two are not
+  interchangeable and the screen labels which is which.
+- **Only a historical replay has a time path at all.** An immediate shock has a
+  size and no duration; a covariance stress changes risk and never return. So
+  `replay_comparison` refuses any other kind by name instead of returning an empty
+  series that a caller might draw as a flat line.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import hashlib
+import logging
+import math
+import time
+from collections.abc import Mapping, Sequence
+from datetime import date
+from typing import Any
+from uuid import UUID
+
+from ramos.analytics.engine import analyze
+from ramos.analytics.series import wealth_index
+from ramos.config import settings
+from ramos.db import analytics as store
+from ramos.db import benchmarks as benchmark_store
+from ramos.db import portfolios as portfolio_store
+from ramos.db import scenarios as scenario_store
+from ramos.pipeline.analytics import load_security_inputs
+from ramos.pipeline.risk import PortfolioNotFound, build_state
+from ramos.portfolio.types import ConstructionMode, Holding, PortfolioDraft
+from ramos.portfolio.view import build_view
+from ramos.scenarios import registry
+from ramos.scenarios.engine import replay_findings, run_shock, run_stress
+from ramos.scenarios.types import (
+    MINIMUM_GROSS_COVERAGE,
+    Coverage,
+    HistoricalReplay,
+    HoldingCoverage,
+    ImmediateShock,
+    MoveSource,
+    PropagationModel,
+    RiskStress,
+    ScenarioDefinition,
+    ScenarioKind,
+    ScenarioRun,
+    ScenarioStatus,
+    SecurityMove,
+    sanitize,
+)
+
+log = logging.getLogger(__name__)
+
+
+# =================================================================== coverage
+
+
+def _coverage(
+    conn: Any,
+    weights: Mapping[str, float],
+    cash: float,
+    *,
+    start: date,
+    end: date,
+) -> tuple[Coverage, int]:
+    """Which holdings the window can speak for, and how many sessions it holds."""
+    stored = scenario_store.window_coverage(conn, weights.keys(), start=start, end=end)
+    spine = scenario_store.sessions_in(conn, start=start, end=end)
+
+    holdings: list[HoldingCoverage] = []
+    net_covered = gross_covered = 0.0
+    net_total = gross_total = 0.0
+
+    for ticker in sorted(weights):
+        weight = weights[ticker]
+        net_total += weight
+        gross_total += abs(weight)
+        found = stored.get(ticker)
+        if found is None:
+            holdings.append(
+                HoldingCoverage(
+                    ticker=ticker,
+                    weight=weight,
+                    covered=False,
+                    reason=(
+                        "No stored session inside this window. The holding is left "
+                        "out of the figures rather than given a return it did not "
+                        "have."
+                    ),
+                )
+            )
+            continue
+        first, last, sessions = found
+        # A holding present for only part of the window is still "covered": the
+        # engine's own alignment will narrow the effective window and name it as
+        # the constraint, which is a more precise report than excluding it here.
+        # What is excluded is a holding with nothing in the window at all.
+        holdings.append(
+            HoldingCoverage(
+                ticker=ticker,
+                weight=weight,
+                covered=True,
+                first_session=first,
+                last_session=last,
+                sessions=sessions,
+                reason=(
+                    ""
+                    if spine and sessions >= spine
+                    else f"{sessions} of {spine} sessions in this window."
+                ),
+            )
+        )
+        net_covered += weight
+        gross_covered += abs(weight)
+
+    return (
+        Coverage(
+            holdings=tuple(holdings),
+            net_covered=net_covered,
+            gross_covered=gross_covered,
+            net_total=net_total,
+            gross_total=gross_total,
+            cash_weight=cash,
+        ),
+        spine,
+    )
+
+
+def _data_fingerprint(days: Sequence[date], columns: Mapping[str, Sequence[float]]) -> str:
+    """A hash of the exact return series a replay consumed.
+
+    §50: a config fingerprint records the *methodology* and cannot notice that the
+    bars underneath an unchanged window were revised. This one can. It is kept
+    strictly separate from `config_hash` because the two answer different
+    questions — "was this computed the same way" and "was it computed from the same
+    numbers" — and a single hash conflating them would answer neither reliably.
+
+    Deliberately cheap: rounded to 10 decimal places so that a float printed
+    differently by two Python builds does not read as revised data, and built from
+    the aligned series rather than from raw bars so it covers exactly what was used.
+    """
+    digest = hashlib.sha256()
+    if days:
+        digest.update(f"{days[0].isoformat()}|{days[-1].isoformat()}|{len(days)}".encode())
+    for ticker in sorted(columns):
+        digest.update(b"\x00")
+        digest.update(ticker.encode())
+        for value in columns[ticker]:
+            digest.update(f"{value:.10f}".encode())
+    return digest.hexdigest()[:32]
+
+
+def _names(items: Sequence[str]) -> str:
+    """A readable list. Two names get "and"; more get commas and a final "and"."""
+    items = list(items)
+    if len(items) == 1:
+        return items[0]
+    if len(items) == 2:
+        return f"{items[0]} and {items[1]}"
+    return f"{', '.join(items[:-1])} and {items[-1]}"
+
+
+def _verb(items: Sequence[str]) -> str:
+    return "has" if len(items) == 1 else "have"
+
+
+# ============================================================ historical replay
+
+
+def replay(
+    conn: Any,
+    definition: ScenarioDefinition,
+    portfolio_id: UUID | str,
+    *,
+    version_no: int | None = None,
+    subject: PortfolioDraft | None = None,
+    subject_name: str = "",
+) -> HistoricalReplay:
+    """One historical replay of one pinned portfolio version, or of any draft.
+
+    `subject` replays a `PortfolioDraft` the caller already holds, skipping the
+    portfolio lookup. Everything after it is unchanged, and that is the whole
+    point: **a benchmark replayed this way goes through the same coverage
+    threshold, the same rescale, the same window and the same `analyze` call as a
+    model.** Its line on a scenario chart is therefore the same kind of object as
+    the model's line, rather than a second measurement that happens to be drawn
+    beside it.
+
+    It exists because a benchmark is not a row in `portfolio`. Phase 3 already
+    solved that with `BenchmarkDefinition.as_draft()`, which turns one into an
+    ordinary draft; this parameter is the other half of that -- somewhere to put
+    the draft. `pipeline.comparison` cannot serve here: it intersects its subjects
+    onto the days they *share*, so a model holding an ETF listed in 2024 has an
+    empty intersection with 2008 and the chart comes back blank. The scenario
+    engine's own policy is the right one for a scenario -- rescale to the covered
+    sleeve and disclose it -- and this is how a benchmark gets it too.
+    """
+    window = definition.window
+    if subject is not None:
+        record: Mapping[str, Any] = {"name": subject_name or "Benchmark"}
+        draft_override: PortfolioDraft | None = subject
+    else:
+        found = portfolio_store.get_portfolio(
+            conn, portfolio_id, version_no=version_no
+        )
+        if found is None:
+            raise PortfolioNotFound(str(portfolio_id))
+        record = found
+        draft_override = None
+
+    base = HistoricalReplay(
+        scenario_key=definition.key,
+        portfolio_id=str(portfolio_id),
+        portfolio_name=record.get("name") or "Portfolio",
+        portfolio_version_no=record.get("version_no"),
+        portfolio_version_id=str(record.get("version_id") or "") or None,
+        requested_start=window.start if window else None,
+        requested_end=window.end if window else None,
+        config_hash=definition.config_hash(),
+    )
+
+    problem = definition.validate()
+    if problem or window is None:
+        return dataclasses.replace(
+            base,
+            status=ScenarioStatus.INVALID_SCENARIO,
+            note=problem or "This scenario has no window.",
+        )
+
+    draft = (
+        draft_override
+        if draft_override is not None
+        else portfolio_store.as_draft(record)
+    )
+    if not draft.holdings:
+        return dataclasses.replace(
+            base,
+            status=ScenarioStatus.INSUFFICIENT_HISTORY,
+            note="This portfolio version has no holdings to replay.",
+        )
+
+    # Weights for the coverage arithmetic.
+    #
+    # **A share count is not a weight.** Review found that using raw quantities for
+    # a share-quantity book made one share of a $2 security count the same as one
+    # share of a $2,000 one, so a million penny shares alongside a single
+    # six-figure position that has no history in the window reported 99.99%
+    # coverage while 99% of the book's actual value was missing. That inverts the
+    # entire purpose of the threshold. Quantities are valued at the most recent
+    # stored close — deliberately *today's* prices, because coverage asks how much
+    # of the book as it stands now the window can speak for, and the holding the
+    # window cannot price is precisely the one whose size matters most.
+    weights: dict[str, float] = {}
+    if draft.construction_mode is ConstructionMode.POSITION_ACTUAL:
+        prices = scenario_store.latest_closes(conn, draft.tickers)
+        for holding in draft.holdings:
+            quantity = float(holding.signed_quantity or 0.0)
+            price = prices.get(holding.ticker)
+            if price is None:
+                # No stored price at all. Its size is unknown, so it is counted at
+                # zero rather than at its share count — which would be a number
+                # from a different unit — and it will be uncovered anyway.
+                weights[holding.ticker] = 0.0
+                continue
+            weights[holding.ticker] = quantity * price
+    else:
+        for holding in draft.holdings:
+            weights[holding.ticker] = float(holding.signed_weight or 0.0)
+
+    coverage, spine_sessions = _coverage(
+        conn, weights, draft.cash, start=window.start, end=window.end
+    )
+    # One session seeds the return series; the rest are returns.
+    expected = max(0, spine_sessions - 1)
+    base = dataclasses.replace(base, expected_sessions=expected)
+    status = coverage.status()
+    if status is ScenarioStatus.INSUFFICIENT_COVERAGE:
+        return dataclasses.replace(
+            base,
+            coverage=coverage,
+            status=status,
+            note=(
+                f"Only {coverage.gross_share * 100:.0f}% of this book's gross "
+                f"exposure has history over {window.name}. Below "
+                f"{MINIMUM_GROSS_COVERAGE * 100:.0f}% the remaining holdings are not "
+                "a useful stand-in for the portfolio, so no figure is reported "
+                "rather than a misleading one."
+            ),
+            findings=replay_findings(
+                dataclasses.replace(base, coverage=coverage, status=status)
+            ),
+        )
+    if status is ScenarioStatus.INSUFFICIENT_HISTORY:
+        return dataclasses.replace(
+            base,
+            coverage=coverage,
+            status=status,
+            note=(
+                f"None of this book's holdings has stored history over "
+                f"{window.name}."
+            ),
+        )
+
+    covered = {h.ticker for h in coverage.holdings if h.covered}
+    kept = tuple(h for h in draft.holdings if h.ticker in covered)
+
+    # The rescaling. Covered securities are put back on a base of one so the
+    # excluded weight is not read as cash earning nothing.
+    #
+    # **Cash is re-based with them, not held constant.** Dividing by
+    # `covered + cash` keeps the covered holdings and the cash in the proportion
+    # the investor actually holds them: a book of 50% covered, 30% uncovered and
+    # 20% cash becomes 71.4% and 28.6%, still 2.5:1. The alternative -- scaling
+    # only the securities so cash keeps its original 20% -- would reallocate the
+    # dropped holding's weight into equities alone and describe a sleeve more
+    # exposed than anything in the book. Review proposed exactly that, which is
+    # why this paragraph now says which of the two is meant.
+    #
+    # **Net, not gross.** `build_portfolio_series` derives cash as
+    # `1 - sum(signed weights)`, so the rescale has to restore *that* identity. An
+    # earlier version divided by gross exposure, which for a covered set mixing
+    # longs and shorts left the weights summing to something other than one — and
+    # the engine then filled the difference with exactly the phantom cash this
+    # rescale exists to prevent. Measured on a covered set of +0.65/+0.65/-0.10:
+    # gross gave a 14.3% cash position nobody asked for; net gives zero.
+    #
+    # `draft.cash` is not rescaled here because `_resolve_weights` never reads it
+    # in weight mode — the previous line doing so was dead code that looked load
+    # bearing. In share mode the engine recomputes weights from quantities over the
+    # remaining net asset value, which reaches the same place from the other
+    # direction, so only weight mode needs doing by hand.
+    if draft.construction_mode is not ConstructionMode.POSITION_ACTUAL:
+        if not coverage.complete:
+            denominator = math.fsum(
+                float(h.signed_weight or 0.0) for h in kept
+            ) + float(draft.cash)
+            if denominator <= 0.0:
+                # Dropping the uncovered holdings has left a sleeve with no
+                # positive net value to scale against — a covered remainder that is
+                # net short, or nets to nothing. There is no rescaling that makes
+                # that sleeve stand in for the book, so no figure is reported.
+                return dataclasses.replace(
+                    base,
+                    coverage=coverage,
+                    status=ScenarioStatus.INSUFFICIENT_COVERAGE,
+                    note=(
+                        "Once the holdings without history over this window are set "
+                        "aside, what remains has no positive net value to measure "
+                        "against. A return needs something to be a return *of*, so "
+                        "no figure is reported."
+                    ),
+                )
+            factor = 1.0 / denominator
+            kept = tuple(
+                dataclasses.replace(
+                    h,
+                    target_weight=(
+                        None
+                        if h.target_weight is None
+                        else float(h.target_weight) * factor
+                    ),
+                )
+                for h in kept
+            )
+
+    draft = draft.with_holdings(kept)
+    if definition.rebalance_override:
+        from ramos.portfolio.types import RebalancePolicy
+
+        try:
+            draft = dataclasses.replace(
+                draft, rebalance_policy=RebalancePolicy(definition.rebalance_override)
+            )
+        except ValueError:
+            return dataclasses.replace(
+                base,
+                coverage=coverage,
+                status=ScenarioStatus.INVALID_SCENARIO,
+                note=(
+                    f"{definition.rebalance_override!r} is not a rebalancing policy "
+                    "this engine implements."
+                ),
+            )
+
+    facts = portfolio_store.security_facts(conn, draft.tickers)
+    view = build_view(draft, facts)
+    conventions = settings.conventions
+    securities = load_security_inputs(
+        conn,
+        view,
+        return_basis=conventions.return_basis,
+        start=window.start,
+        end=window.end,
+    )
+    curve = store.load_risk_free_curve(conn, conventions.risk_free_tenor)
+
+    result = analyze(
+        view,
+        securities,
+        risk_free=curve,
+        trading_days_per_year=conventions.trading_days_per_year,
+        return_basis=conventions.return_basis,
+        risk_free_tenor=conventions.risk_free_tenor,
+        risk_free_interpolation=conventions.risk_free_interpolation,
+        window_start=window.start,
+        window_end=window.end,
+        window_spec=definition.key,
+        portfolio_version_id=str(record.get("version_id") or "") or None,
+        portfolio_version_no=record.get("version_no"),
+        basis=record.get("basis") or "simulated",
+    )
+
+    if not result.has_series:
+        return dataclasses.replace(
+            base,
+            coverage=coverage,
+            status=ScenarioStatus.INSUFFICIENT_HISTORY,
+            rebalance_policy=draft.rebalance_policy.value,
+            note=(
+                result.message
+                or "No return series could be built over this window."
+            ),
+        )
+
+    series = result.series
+    drawdown = result.drawdown
+    # Phase 2 already builds the wealth path while computing the underwater curve,
+    # so it is read rather than rebuilt; `wealth_index` is the same function that
+    # produced it and is the fallback if the drawdown family did not run.
+    path = (
+        list(drawdown.wealth)
+        if drawdown is not None and drawdown.wealth
+        else wealth_index(series.returns)
+    )
+    episode = drawdown.worst if drawdown is not None else None
+
+    # Phase 2's Carino-linked contributions, reused rather than recomputed. Their
+    # semantic precondition holds here: one portfolio, one window, no benchmark.
+    # Marked `DIRECT` because every one of them is measured — there is nothing
+    # modelled anywhere in a replay, and the source label is what the screen keys
+    # its observed/modelled styling off.
+    contributions: list[SecurityMove] = []
+    if result.contribution is not None:
+        for row in result.contribution.entries:
+            contributions.append(
+                SecurityMove(
+                    ticker=row.ticker,
+                    weight=row.average_weight if row.average_weight is not None else 0.0,
+                    move=row.own_return,
+                    source=MoveSource.DIRECT,
+                    contribution=row.contribution,
+                    note="Measured over the effective window.",
+                )
+            )
+
+    warnings: list[str] = []
+    if coverage.uncovered:
+        warnings.append(
+            f"{len(coverage.uncovered)} holding(s) have no history over this window "
+            "and are excluded. The remaining holdings are rescaled against the "
+            "portfolio's own cash so the excluded weight is not read as cash, and "
+            "the figures describe that covered sleeve rather than the whole book."
+        )
+    if result.window.observations < expected:
+        # Two different causes, and they need different sentences. A holding whose
+        # history *begins* inside the window shortens it from the front; holdings
+        # that merely missed a session each cost one day apiece to the alignment,
+        # which keeps only days every holding traded.
+        #
+        # `result.window.constraining` is not the right source for either: it names
+        # every holding tied at the latest start, which for a window all eight
+        # holdings span is all eight of them — a true statement that explains
+        # nothing, rendered with singular grammar over a list.
+        late = [
+            h.ticker
+            for h in coverage.holdings
+            if h.covered and h.first_session and h.first_session > window.start
+        ]
+        thin = sorted(
+            h.ticker
+            for h in coverage.holdings
+            if h.covered and spine_sessions and h.sessions < spine_sessions
+        )
+        shortfall = expected - result.window.observations
+        if late:
+            warnings.append(
+                f"The replay starts on {result.window.start.isoformat()} rather than "
+                f"{window.start.isoformat()}, because "
+                f"{_names(late)} {_verb(late)} no history before then."
+            )
+        elif thin:
+            warnings.append(
+                f"{shortfall} session(s) of {expected} are not in the replay: "
+                f"{_names(thin)} did not trade on every session of this window, and "
+                "a day any holding is missing is dropped rather than filled in."
+            )
+        else:
+            warnings.append(
+                f"The replay covers {result.window.observations} of the {expected} "
+                "sessions this window holds."
+            )
+
+    replay_result = dataclasses.replace(
+        base,
+        effective_start=result.window.start,
+        effective_end=result.window.end,
+        sessions=result.window.observations,
+        expected_sessions=expected,
+        coverage=coverage,
+        cumulative_return=result.returns.cumulative.value if result.returns else None,
+        max_drawdown=drawdown.max_drawdown.value if drawdown else None,
+        peak_to_trough=episode.depth if episode else None,
+        trough_day=episode.trough_on if episode else None,
+        recovered_on=episode.recovered_on if episode else None,
+        worst_day=result.returns.worst_day.value if result.returns else None,
+        worst_day_on=result.returns.worst_day_on if result.returns else None,
+        best_day=result.returns.best_day.value if result.returns else None,
+        best_day_on=result.returns.best_day_on if result.returns else None,
+        volatility=result.risk.volatility.value if result.risk else None,
+        path=tuple(path),
+        path_days=tuple(series.days),
+        contributions=tuple(contributions),
+        rebalance_policy=draft.rebalance_policy.value,
+        status=status,
+        warnings=tuple(warnings),
+        data_fingerprint=_data_fingerprint(series.days, series.asset_returns),
+    )
+    return dataclasses.replace(
+        replay_result, findings=replay_findings(replay_result)
+    )
+
+
+def replay_benchmark(
+    conn: Any,
+    definition: ScenarioDefinition,
+    benchmark: Any,
+) -> HistoricalReplay:
+    """One benchmark replayed over one scenario window.
+
+    `benchmark` is a `BenchmarkDefinition` from the Phase 3 registry. It becomes a
+    `PortfolioDraft` through the conversion Phase 3 already owns, and then it is an
+    ordinary replay: same coverage threshold, same rescale, same window, same
+    `analyze`. No arithmetic is added and no second engine is introduced.
+
+    The identity is `benchmark:<key>` rather than a uuid, so a caller keying
+    subjects by id cannot collide a benchmark with a portfolio.
+    """
+    draft = benchmark.as_draft()
+    return replay(
+        conn,
+        definition,
+        f"benchmark:{benchmark.key}",
+        subject=draft,
+        subject_name=benchmark.name,
+    )
+
+
+# ============================================================== modeled stress
+
+
+def _betas(conn: Any, bundle: Any) -> tuple[dict[str, float | None], str]:
+    """Per-security betas against the stamped benchmark, for a market shock.
+
+    Phase 4 already regresses every security individually against the benchmark
+    series it loaded; this reuses those numbers rather than fitting new ones, so a
+    market shock and the Risk screen's factor table cannot disagree about a
+    holding's beta.
+    """
+    from ramos.risk.factor import factor_split
+
+    if not bundle.benchmark_returns:
+        return {}, ""
+    split = factor_split(
+        bundle.state,
+        list(bundle.benchmark_returns),
+        benchmark_label=bundle.benchmark.name if bundle.benchmark else "",
+    )
+    label = bundle.benchmark.name if bundle.benchmark else "the market"
+    return {s.ticker: s.beta for s in split.securities}, label
+
+
+def _sector_members(conn: Any, tickers: Sequence[str], sector: str) -> list[str]:
+    """Holdings classified in one canonical sector.
+
+    Reuses Phase 0's `sector_canonical` rather than deriving a second taxonomy. A
+    fund is normally unclassified and therefore not a member: Phase 4's look-through
+    is a *current* snapshot and using it to decide a fund's sector membership inside
+    a scenario would import today's constituents into an answer that does not say it
+    did. Where propagation is enabled the fund still moves — estimated from the
+    covariance, which is a sounder route than assuming its published holdings.
+    """
+    if not tickers:
+        return []
+    rows = conn.execute(
+        """
+        SELECT ticker FROM security
+        WHERE ticker = ANY(%s) AND sector_canonical = %s
+        """,
+        (sorted({t.upper() for t in tickers}), sector),
+    ).fetchall()
+    return sorted(r[0] for r in rows)
+
+
+def run(
+    conn: Any,
+    definition: ScenarioDefinition,
+    portfolio_id: UUID | str,
+    *,
+    version_no: int | None = None,
+) -> ScenarioRun:
+    """One scenario against one portfolio version, whichever parts apply."""
+    started = time.perf_counter()
+
+    record = portfolio_store.get_portfolio(conn, portfolio_id, version_no=version_no)
+    if record is None:
+        raise PortfolioNotFound(str(portfolio_id))
+    # Resolve "current" once, here, and pin everything below to it — the fix Phase 5
+    # had to make after two unpinned reads could straddle a version switch.
+    pinned = version_no if version_no is not None else record.get("version_no")
+    name = record.get("name") or "Portfolio"
+
+    replay_result: HistoricalReplay | None = None
+    shock_result: ImmediateShock | None = None
+    stress_result: RiskStress | None = None
+
+    if definition.kind is ScenarioKind.HISTORICAL_REPLAY:
+        replay_result = replay(conn, definition, portfolio_id, version_no=pinned)
+    else:
+        bundle = build_state(conn, str(portfolio_id), version_no=pinned)
+        state = bundle.state
+
+        if definition.kind is ScenarioKind.IMMEDIATE_SHOCK:
+            betas, label = ({}, "")
+            if definition.market_move is not None:
+                betas, label = _betas(conn, bundle)
+            members = (
+                _sector_members(conn, state.tickers, definition.sector)
+                if definition.sector and definition.sector_move is not None
+                else []
+            )
+            shock_result = run_shock(
+                definition,
+                state,
+                portfolio_id=str(portfolio_id),
+                portfolio_name=name,
+                portfolio_version_no=pinned,
+                betas=betas,
+                benchmark_label=label,
+                sector_members=members,
+            )
+
+        if definition.stress.active:
+            stress_result = run_stress(
+                definition,
+                state,
+                portfolio_id=str(portfolio_id),
+                portfolio_name=name,
+                portfolio_version_no=pinned,
+            )
+
+    return ScenarioRun(
+        definition=definition,
+        portfolio_id=str(portfolio_id),
+        portfolio_name=name,
+        portfolio_version_no=pinned,
+        replay=replay_result,
+        shock=shock_result,
+        stress=stress_result,
+        compute_ms=int((time.perf_counter() - started) * 1000),
+    )
+
+
+def failed_run(
+    definition: ScenarioDefinition, portfolio_id: str, note: str
+) -> ScenarioRun:
+    """A result carrying `ENGINE_ERROR`, shaped for the kind that was asked for.
+
+    Used wherever something raised. `ScenarioStatus.ENGINE_ERROR` exists precisely
+    so a crash is distinguishable from a legitimate absence, and a status nothing
+    ever assigns is a distinction that lives only in the enum.
+    """
+    kind = definition.kind
+    return ScenarioRun(
+        definition=definition,
+        portfolio_id=portfolio_id,
+        portfolio_name="Portfolio",
+        replay=(
+            HistoricalReplay(
+                scenario_key=definition.key,
+                portfolio_id=portfolio_id,
+                status=ScenarioStatus.ENGINE_ERROR,
+                note=note,
+            )
+            if kind is ScenarioKind.HISTORICAL_REPLAY
+            else None
+        ),
+        shock=(
+            ImmediateShock(
+                scenario_key=definition.key,
+                portfolio_id=portfolio_id,
+                status=ScenarioStatus.ENGINE_ERROR,
+                note=note,
+            )
+            if kind is ScenarioKind.IMMEDIATE_SHOCK
+            else None
+        ),
+        stress=(
+            RiskStress(
+                scenario_key=definition.key,
+                portfolio_id=portfolio_id,
+                status=ScenarioStatus.ENGINE_ERROR,
+                note=note,
+            )
+            if kind is ScenarioKind.RISK_STRESS or definition.stress.active
+            else None
+        ),
+    )
+
+
+def run_safely(
+    conn: Any,
+    definition: ScenarioDefinition,
+    portfolio_id: UUID | str,
+    *,
+    version_no: int | None = None,
+) -> ScenarioRun:
+    """`run`, with an unexpected failure reported rather than raised.
+
+    `PortfolioNotFound` still propagates: a portfolio that does not exist is a fact
+    about the request and belongs in a 404, not in a payload describing a scenario
+    for a book that is not there.
+    """
+    try:
+        return run(conn, definition, portfolio_id, version_no=version_no)
+    except PortfolioNotFound:
+        raise
+    except Exception:  # noqa: BLE001 - reported as a status, not a bare 500
+        log.exception("scenario %s failed for %s", definition.key, portfolio_id)
+        return failed_run(
+            definition,
+            str(portfolio_id),
+            "Something failed while computing this scenario. That is a fault to be "
+            "looked into, not a statement about the portfolio.",
+        )
+
+
+def run_many(
+    conn: Any,
+    definition: ScenarioDefinition,
+    portfolio_ids: Sequence[UUID | str],
+    *,
+    versions: Mapping[str, int] | None = None,
+) -> list[ScenarioRun]:
+    """**One** scenario definition, evaluated against several portfolios.
+
+    The definition is passed to each run and never copied or mutated — the pattern
+    Phase 3 established with `BenchmarkDefinition.as_draft()`, and the reason every
+    result in the list is comparable: they are answers to the same question rather
+    than to N questions that resemble each other.
+
+    A portfolio that cannot be found is skipped rather than failing the batch; a
+    portfolio whose scenario cannot be computed still appears, carrying its status,
+    because a comparison that silently omits the portfolio that failed is a
+    comparison of the survivors presented as a comparison of everything.
+    """
+    versions = dict(versions or {})
+    out: list[ScenarioRun] = []
+    for portfolio_id in portfolio_ids:
+        key = str(portfolio_id)
+        try:
+            out.append(
+                run(conn, definition, portfolio_id, version_no=versions.get(key))
+            )
+        except PortfolioNotFound:
+            log.info("scenario %s: no portfolio %s", definition.key, key)
+        except Exception:  # noqa: BLE001 - one portfolio's failure is reported
+            log.exception("scenario %s failed for %s", definition.key, key)
+            out.append(
+                failed_run(
+                    definition,
+                    key,
+                    "Something failed while running this scenario for this "
+                    "portfolio. The other results are unaffected.",
+                )
+            )
+    return out
+
+
+# ================================================================= comparability
+
+
+def comparability(runs: Sequence[ScenarioRun]) -> dict[str, Any]:
+    """What differs between these results besides the portfolios themselves.
+
+    §39: two portfolios must not be ranked without disclosing that one of them had
+    materially less history behind its number. The scenario's own assumptions are
+    identical by construction — there is one definition — so the only thing that can
+    differ is coverage, and it is reported rather than left for a reader to notice.
+    """
+    shares = [
+        (r.portfolio_name, r.replay.coverage.gross_share)
+        for r in runs
+        if r.replay is not None and r.replay.coverage.gross_total
+    ]
+    if not shares:
+        return {"comparable": True, "coverage_spread": 0.0, "note": ""}
+
+    lowest = min(shares, key=lambda s: s[1])
+    highest = max(shares, key=lambda s: s[1])
+    spread = highest[1] - lowest[1]
+    note = ""
+    # Two points of gross coverage is noise; ten is a different book being measured.
+    if spread > 0.10:
+        note = (
+            f"These results do not rest on the same amount of history: "
+            f"{highest[0]} has {highest[1] * 100:.0f}% of its gross exposure covered "
+            f"and {lowest[0]} has {lowest[1] * 100:.0f}%. Ranking them by outcome "
+            "alone would partly be ranking them by how much of each book the window "
+            "can speak for."
+        )
+    return {
+        "comparable": spread <= 0.10,
+        "coverage_spread": spread,
+        "lowest": {"portfolio": lowest[0], "gross_share": lowest[1]},
+        "highest": {"portfolio": highest[0], "gross_share": highest[1]},
+        "note": note,
+    }
+
+
+# ================================================================ serialization
+
+
+#: The benchmark a scenario is read against when the caller names none.
+#:
+#: `sp500` rather than the string "SPY": the registry key resolves through
+#: `db.benchmarks.list_benchmarks` to a definition whose single component happens
+#: to be SPY today, and going through the key means a blend or a replacement proxy
+#: needs no change here. Hard-coding the ticker is what §5 of the brief forbids.
+DEFAULT_SCENARIO_BENCHMARK = "sp500"
+
+#: How many subjects one scenario chart carries. The engine takes any number.
+#:
+#: Four, matching `api.comparison.MAX_CHARTED`, and for the same reason: past
+#: four lines on one pair of axes a reader stops being able to follow any of
+#: them. The cap is applied where the request is read, so a caller asking for
+#: six is told that two were dropped rather than being handed a chart nobody
+#: can use.
+MAX_SCENARIO_SUBJECTS = 4
+
+
+def replay_comparison(
+    conn: Any,
+    definition: ScenarioDefinition,
+    portfolio_id: UUID | str,
+    *,
+    version_no: int | None = None,
+    benchmarks: Sequence[str] = (),
+) -> dict[str, Any]:
+    """One scenario window, the model and its comparison subjects, one engine.
+
+    Every subject is replayed by `replay` -- the model from its stored version, each
+    benchmark from `BenchmarkDefinition.as_draft()`. So each line on the resulting
+    chart is a `HistoricalReplay` over the *same requested window*, produced by the
+    same coverage policy, the same rescale, the same `analyze` call and the same
+    conventions. There is no second engine and no second alignment.
+
+    **Why not `pipeline.comparison`.** That is the right layer for a
+    "model against benchmark, over all the history they share" question, and it was
+    the first thing tried here. It intersects its subjects onto their shared days,
+    which is correct for its own purpose and wrong for this one: a model holding an
+    ETF listed in 2024 shares no days at all with 2008, so the comparison came back
+    with zero observations and a blank chart -- for a scenario the canonical engine
+    replays quite happily at 28% coverage, saying so. A scenario asks "what would
+    this composition have done then", and the scenario engine's answer to a holding
+    with no history is to rescale the covered sleeve and disclose it, not to shorten
+    the window until every subject fits.
+
+    **What is disclosed rather than smoothed.** Subjects can end up with different
+    effective windows -- a benchmark is usually covered for the whole window and a
+    model often is not. `aligned` says whether every subject that produced a path
+    covers the same first and last session; when it is false the payload carries
+    each subject's own window and the screen says so, because two cumulative
+    returns measured over different periods must not be read as a difference in
+    performance.
+    """
+    if definition.kind is not ScenarioKind.HISTORICAL_REPLAY:
+        # Refused by name, and this is the structural half of the brief's evidence
+        # rule. An immediate shock has a size and no duration; a covariance stress
+        # changes risk and never return. Returning an empty series instead would
+        # let a caller draw a flat line through a window nothing was measured over.
+        return {
+            "refused": (
+                f"A {definition.kind.value.replace('_', ' ')} has no time path, so "
+                f"there is nothing to draw one subject against another over."
+            ),
+            "kind": definition.kind.value,
+        }
+
+    window = definition.window
+    if window is None:  # pragma: no cover - a replay always carries one
+        return {
+            "refused": "This scenario carries no window.",
+            "kind": definition.kind.value,
+        }
+
+    wanted = [k for k in benchmarks if k] or [DEFAULT_SCENARIO_BENCHMARK]
+    # De-duplicated in order, then capped. `dict.fromkeys` rather than a set so the
+    # caller's order survives: the first benchmark is the one the screen treats as
+    # the reference.
+    wanted = list(dict.fromkeys(wanted))
+    room = MAX_SCENARIO_SUBJECTS - 1
+    dropped, wanted = wanted[room:], wanted[:room]
+
+    registry_by_key = {d.key: d for d in benchmark_store.list_benchmarks(conn)}
+    missing = [k for k in wanted if k not in registry_by_key]
+    wanted = [k for k in wanted if k in registry_by_key]
+
+    subjects: list[dict[str, Any]] = []
+
+    # --- the model, from the canonical replay
+    try:
+        own = replay(conn, definition, portfolio_id, version_no=version_no)
+    except PortfolioNotFound:
+        return {
+            "refused": "That model could not be read.",
+            "kind": definition.kind.value,
+        }
+    subjects.append(_subject_line(own, key="model", is_reference=False))
+
+    # --- each benchmark, through the same engine
+    for key in wanted:
+        bench = registry_by_key[key]
+        try:
+            got = replay_benchmark(conn, definition, bench)
+        except Exception as exc:  # noqa: BLE001 - one benchmark, never the screen
+            # One benchmark that cannot be built must not cost the others or the
+            # model. Named in `unavailable` so a reader learns which line is
+            # absent, rather than counting the legend and guessing.
+            log.warning(
+                "scenarios: benchmark %s could not be replayed over %s: %s",
+                key,
+                definition.key,
+                exc,
+            )
+            subjects.append(
+                {
+                    "key": f"benchmark:{key}",
+                    "label": bench.name,
+                    "kind": "benchmark",
+                    "is_reference": key == (wanted[0] if wanted else ""),
+                    "available": False,
+                    "why": f"could not be replayed ({type(exc).__name__})",
+                }
+            )
+            continue
+        subjects.append(
+            _subject_line(
+                got,
+                key=f"benchmark:{key}",
+                is_reference=key == wanted[0],
+                kind="benchmark",
+                proxy_note=getattr(bench, "proxy_note", "") or "",
+            )
+        )
+
+    drawn = [s for s in subjects if s.get("points")]
+    firsts = {s["first_day"] for s in drawn}
+    lasts = {s["last_day"] for s in drawn}
+    aligned = len(firsts) <= 1 and len(lasts) <= 1
+
+    payload: dict[str, Any] = {
+        "scenario": {
+            "key": definition.key,
+            "name": window.name,
+            "requested_start": window.start.isoformat(),
+            "requested_end": window.end.isoformat(),
+            "recovery_note": window.recovery_note or "",
+        },
+        "subjects": subjects,
+        "drawn": len(drawn),
+        "aligned": aligned,
+        "requested_benchmarks": list(wanted),
+        "config_hash": definition.config_hash(),
+    }
+    if dropped:
+        payload["dropped_benchmarks"] = list(dropped)
+    if missing:
+        payload["unknown_benchmarks"] = list(missing)
+    if not drawn:
+        payload["refused"] = (
+            "No subject could be replayed over this window, so there is no path "
+            "to draw. The scenario's own figures below say why."
+        )
+    return payload
+
+
+def _subject_line(
+    result: HistoricalReplay,
+    *,
+    key: str,
+    is_reference: bool,
+    kind: str = "model",
+    proxy_note: str = "",
+) -> dict[str, Any]:
+    """One subject's line and its headline figures, read off its own replay.
+
+    Every figure here is a field of `HistoricalReplay` -- nothing is recomputed
+    from the path, and the path is not recomputed from anything. `points` is empty
+    whenever the replay produced no path, which is how a refused subject reaches
+    the screen as a named absence rather than as a flat line at zero.
+    """
+    path = result.path or ()
+    days = result.path_days or ()
+    points = [
+        # Cumulative return, not the wealth index. The index starts at 1.0 and a
+        # legend reading "1.0000" beside a table reading "0.0%" for the same
+        # subject is the confusion `api.comparison._overlay` already had to fix
+        # with an `offset` parameter. Converted once, here, so no consumer has to.
+        {"day": day.isoformat(), "value": value - 1.0}
+        for day, value in zip(days, path)
+    ]
+    # **The opening point, at exactly zero, on the window's first session.**
+    #
+    # `path` is Phase 2's wealth curve, whose first element is already
+    # `1 * (1 + r0)` -- the first day's return, not the starting level. So without
+    # this the first plotted point is whatever the market did on day one, every
+    # line starts somewhere different, and "each line starts at 0%" -- the one
+    # thing that makes several cumulative-return lines comparable by eye -- is
+    # false. Measured before the fix: SPY's first point over the COVID round trip
+    # was -0.24%, the Nasdaq's -0.29%.
+    #
+    # The anchor is `requested_start`, and it is a definition rather than a
+    # measurement: cumulative return since the window's start is zero *at* the
+    # window's start. `effective_start` is no use for it -- measured, it equals
+    # `path_days[0]`, the first day the series reports a *return* for, which is
+    # one session later than the day returns are measured from.
+    #
+    # Guarded on `sessions == expected_sessions`, so the anchor is only added when
+    # the replay actually covered the window's whole spine. When coverage
+    # shortened it, the session the series is measured from is one before
+    # `path_days[0]` and this function does not know which day that was -- so it
+    # prepends nothing rather than putting a zero on a day it guessed. The first
+    # plotted point is then the first measured day, which is honest and is
+    # disclosed by `effective_start` travelling in the payload beside it.
+    #
+    # Prepended rather than subtracted from every value: re-basing would change
+    # what every point means and would make the last one disagree with
+    # `cumulative_return`, which is the engine's own figure.
+    anchored = False
+    if (
+        points
+        and result.requested_start is not None
+        and result.sessions == result.expected_sessions
+    ):
+        opening = result.requested_start.isoformat()
+        if opening < points[0]["day"]:
+            points.insert(0, {"day": opening, "value": 0.0})
+            anchored = True
+    return {
+        # Whether this line begins at exactly zero on the window's own start, or
+        # at its first measured session. Carried rather than left to be inferred
+        # from `points[0]["value"]`, because a first-session return that happens
+        # to round to zero is not the same statement as an anchor -- and because a
+        # caller comparing lines needs to know they share whichever case it is.
+        "anchored": anchored,
+        "key": key,
+        "label": result.portfolio_name,
+        "kind": kind,
+        "is_reference": is_reference,
+        "available": bool(points),
+        "why": result.note or "",
+        "status": result.status.value,
+        "proxy_note": proxy_note,
+        "points": points,
+        "first_day": points[0]["day"] if points else "",
+        "last_day": points[-1]["day"] if points else "",
+        "sessions": result.sessions,
+        "effective_start": (
+            result.effective_start.isoformat() if result.effective_start else None
+        ),
+        "effective_end": (
+            result.effective_end.isoformat() if result.effective_end else None
+        ),
+        "cumulative_return": result.cumulative_return,
+        "max_drawdown": result.max_drawdown,
+        "trough_day": result.trough_day.isoformat() if result.trough_day else None,
+        "recovered_on": (
+            result.recovered_on.isoformat() if result.recovered_on else None
+        ),
+        "worst_day": result.worst_day,
+        "worst_day_on": (
+            result.worst_day_on.isoformat() if result.worst_day_on else None
+        ),
+        "volatility": result.volatility,
+        "coverage_gross": result.coverage.gross_share,
+        "coverage_net": result.coverage.net_share,
+        # **The holdings to blame, largest first.**
+        #
+        # §1 of the brief asks for these by name, and the ordering is the reason
+        # they are useful: "CLIP, NVDY, EGGQ, EGGS and EGGY had not yet listed" is
+        # actionable where "28% coverage" alone is not. Sorted by the weight the
+        # coverage arithmetic itself used -- `abs`, because a short leg's absence
+        # costs the replay exactly as much as a long one's.
+        #
+        # Capped at eight. Past that the sentence stops being a sentence, and the
+        # per-holding coverage table further down the screen carries the rest.
+        "late_holdings": [
+            h.ticker
+            for h in sorted(
+                result.coverage.uncovered,
+                key=lambda h: abs(h.weight),
+                reverse=True,
+            )[:8]
+        ],
+        "late_total": len(result.coverage.uncovered),
+    }
+
+
+def scenario_payload(run: ScenarioRun) -> dict[str, Any]:
+    """One serialized result. The screen and the JSON route both read this."""
+    return sanitize(run.as_dict())
+
+
+def comparison_payload(
+    definition: ScenarioDefinition, runs: Sequence[ScenarioRun]
+) -> dict[str, Any]:
+    """One scenario across several portfolios, plus what differs between them."""
+    return sanitize(
+        {
+            "definition": definition.as_dict(),
+            "runs": [r.as_dict() for r in runs],
+            "comparability": comparability(runs),
+        }
+    )
+
+
+def catalogue(conn: Any | None = None) -> dict[str, Any]:
+    """Every scenario a caller can run, shipped and stored."""
+    payload = registry.definition()
+    if conn is not None:
+        try:
+            # Reconciling the table against the Python registry moved to
+            # `ramos.jobs.seed` in Phase 8. It used to happen here, on the reasoning
+            # that a table synced only at boot drifts when the registry is edited
+            # without a restart — which was right, and is now the seeder's job,
+            # because a request is scoped to a tenant and a tenant may not write a
+            # system row. The shipped definitions are still the source of truth and
+            # the table is still a projection of them; only the moment of
+            # projection changed.
+            payload["stored"] = scenario_store.list_scenarios(conn)
+        except Exception:  # noqa: BLE001 - the shipped registry still stands alone
+            log.exception("stored scenarios could not be synced")
+            payload["stored"] = []
+    return payload

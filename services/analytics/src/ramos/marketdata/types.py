@@ -33,6 +33,27 @@ class AdjustmentBasis(str, Enum):
     #: Could not be established with confidence. Quarantined from total-return analytics.
     UNKNOWN = "unknown"
 
+    @property
+    def is_actionable(self) -> bool:
+        """Whether a series on this basis can be turned into returns at all.
+
+        The one definition of "usable basis" in this system, lifted from
+        `AdjustmentClassification` (which now delegates to it) so that the three
+        places that need it cannot drift apart: `marketdata.returns`, which raises
+        `QuarantinedSeriesError` for a basis that is not actionable;
+        `analytics.engine`, which refuses a portfolio holding such a security; and
+        `db.refresh.with_usable_basis`, which decides whether a refresh may try the
+        classification again.
+
+        That last one is why this is on the enum rather than only on the
+        classification. The set of bases a refresh treats as settled has to be the
+        exact complement of the set Phase 2 quarantines, or a security ends up in
+        the gap between them -- either blocked forever with no retry, or
+        re-classified every refresh despite a perfectly good answer on record.
+        Deriving both from here makes the two impossible to state differently.
+        """
+        return self is not AdjustmentBasis.UNKNOWN
+
 
 class Confidence(str, Enum):
     HIGH = "high"
@@ -92,7 +113,10 @@ class AdjustmentClassification:
 
     @property
     def is_actionable(self) -> bool:
-        return self.basis is not AdjustmentBasis.UNKNOWN
+        # Delegated, not repeated. Confidence is deliberately not consulted: the
+        # classifier resolves the immaterial-yield case to `price_return` at
+        # `Confidence.LOW` on purpose, and that is a decision, not a non-answer.
+        return self.basis.is_actionable
 
 
 @dataclass(frozen=True, slots=True)

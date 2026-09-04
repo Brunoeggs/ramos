@@ -1,0 +1,27 @@
+# Cloudflare Tunnel configuration for Ramos.
+#
+# Fill in the tunnel UUID after `cloudflared tunnel create ramos-production`,
+# and run scripts/set-hostname.ps1 to replace RAMOS_PUBLIC_HOSTNAME.
+#
+# This file names a hostname and a loopback port. It contains no credentials:
+# those live in the JSON file `cloudflared tunnel create` writes into
+# %USERPROFILE%\.cloudflared\, which is gitignored and must stay out of git.
+
+tunnel: RAMOS_TUNNEL_UUID
+credentials-file: C:\Users\Bruno\.cloudflared\RAMOS_TUNNEL_UUID.json
+
+ingress:
+  - hostname: RAMOS_PUBLIC_HOSTNAME
+    service: http://127.0.0.1:8000
+    originRequest:
+      # cloudflared forwards the browser's own Host header by default, which is
+      # what RAMOS_ALLOWED_HOSTS is matched against. Do not set httpHostHeader
+      # here: overriding it to 127.0.0.1 would make every request fail the
+      # application's host check, with a 421 that looks like a tunnel fault.
+      connectTimeout: 30s
+      noTLSVerify: false
+
+  # The catch-all is required -- cloudflared refuses to start without a final
+  # rule that has no hostname. 404 rather than a proxy: a permissive fallback
+  # here turns the tunnel into a general-purpose route into this machine.
+  - service: http_status:404

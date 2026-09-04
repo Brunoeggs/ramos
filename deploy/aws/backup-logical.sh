@@ -1,0 +1,291 @@
+#!/usr/bin/env bash
+#
+# The SECONDARY backup: a logical pg_dump to S3, for portability.
+#
+# READ THIS FIRST -- IT IS NOT THE PRIMARY BACKUP.
+#
+# On RDS the primary backup is the automated snapshot plus point-in-time
+# recovery, which operate at the storage layer. They are not affected by row-
+# level security, need no role, and restore the whole instance to any second in
+# the retention window. Nothing here replaces them, and if this script has never
+# run the database is still backed up.
+#
+# What this adds is the one thing a snapshot cannot: a file you can restore
+# ANYWHERE -- a laptop, a different account, a different cloud, Postgres on
+# bare metal. An RDS snapshot can only ever become another RDS instance in the
+# same account. That is the whole argument for running this, and it is why it
+# lives here rather than being deleted as redundant.
+#
+# THE RLS TRAP, WHICH IS WHY THIS SCRIPT EXISTS AT ALL RATHER THAN A ONE-LINER.
+#
+#   `FORCE ROW LEVEL SECURITY` binds the table's OWNER too -- that is the point
+#   of it, and it is what makes tenant isolation hold. So `pg_dump` as
+#   ramos_owner fails outright:
+#
+#       ERROR: query would be affected by row-level security policy
+#              for table "activity_event"
+#
+#   The fix is a third role, ramos_backup, SELECT-only with BYPASSRLS. Reading
+#   every tenant's rows is exactly and only what a backup does.
+#
+#   The trap NEXT to it is `pg_dump --enable-row-security`, which makes the
+#   error go away and is the worst thing you could do. It does not grant
+#   access; it dumps only the rows the connecting role can currently SEE, which
+#   with no tenant scope set is NONE of them. And it exits zero. You get a file
+#   of the right shape containing no client data, and find out at restore time.
+#   This script never passes that flag and refuses if it detects the refusal.
+#
+# WHO THIS RUNS AS, AND WHY IT IS NOT THE APPLICATION USER.
+#
+#   `ramos_backup` is a BYPASSRLS database role. Its credential is therefore a
+#   key to every tenant's rows, unscoped -- strictly more powerful than anything
+#   the application itself holds, since `ramos_app` is NOBYPASSRLS and sees only
+#   what the connection's tenant scope allows.
+#
+#   So it must not be readable by the internet-facing process. This runs as
+#   **ramosbackup**, a separate system user; /etc/ramos/backup.env is 0600
+#   ramosbackup:ramosbackup, and /var/lib/ramos-backups is 0700 ramosbackup.
+#   The `ramos` user can read neither.
+#
+#   That distinction is what makes the S3 permission split worth anything. The
+#   instance role can PutObject and deliberately cannot GetObject or
+#   DeleteObject -- but if a web-application compromise could simply read this
+#   credential off the disk it runs on, it would not need S3 at all: it would
+#   open a direct unscoped connection and take a *live* copy rather than last
+#   night's. Splitting the IAM permission while sharing the OS user defends
+#   against an attacker holding only AWS credentials, which is the narrower and
+#   less likely case.
+#
+#   Stronger still, and the right answer if N2 goes the other way: run backups
+#   off this instance entirely, or use `aws rds start-export-task`, which needs
+#   no BYPASSRLS credential on any host.
+#
+# USAGE
+#     # as ramosbackup, from /etc/ramos/backup.env
+#     export RAMOS_BACKUP_URL='postgresql://ramos_backup:...@<rds>:5432/ramos?sslmode=verify-full&sslrootcert=/etc/ramos/rds-ca.pem'
+#     export RAMOS_BACKUP_BUCKET='ramos-backups-123456789012-us-west-2'
+#     deploy/aws/backup-logical.sh
+#
+# SCHEDULING: a systemd timer, not cron -- see README.md step 11.
+
+set -euo pipefail
+
+BUCKET="${RAMOS_BACKUP_BUCKET:-}"
+URL="${RAMOS_BACKUP_URL:-}"
+PREFIX="${RAMOS_BACKUP_PREFIX:-postgres}"
+
+# NOT under /var/lib/ramos. That directory is the application's, readable by the
+# `ramos` user -- and a dump there is every tenant's rows, RLS-bypassed, in one
+# flat file, sitting where a compromise of the internet-facing process can read
+# it without any database access at all. This path belongs to `ramosbackup`,
+# 0700, and the `ramos` user cannot enter it.
+KEEP_LOCAL="${RAMOS_BACKUP_KEEP_LOCAL:-/var/lib/ramos-backups}"
+
+log()  { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*"; }
+die()  { printf '%s \033[31m%s\033[0m\n' "$(date -u +%FT%TZ)" "$*" >&2; exit 1; }
+
+[ -n "$URL" ]    || die "RAMOS_BACKUP_URL is not set. It must name ramos_backup, NOT ramos_app -- the runtime role cannot dump and would produce the RLS refusal below."
+[ -n "$BUCKET" ] || die "RAMOS_BACKUP_BUCKET is not set."
+command -v pg_dump >/dev/null || die "pg_dump not found. Ubuntu 24.04's own repos stop at postgresql-client-16, which REFUSES a v17 server -- install postgresql-client-17 from PGDG; bootstrap.sh does this."
+command -v psql >/dev/null    || die "psql not found (same package as pg_dump)"
+command -v aws >/dev/null     || die "the AWS CLI is not installed"
+
+# The client must not be older than the server. pg_dump REFUSES a server whose
+# major version is newer than its own -- a hard error, not a warning, and it
+# would make this script fail every night from the first one. Checked here
+# rather than trusted from bootstrap.sh, because the package can be downgraded
+# by an unrelated apt operation months later.
+client_major=$(pg_dump --version | sed -E 's/.*[^0-9]([0-9]+)\.[0-9]+.*/\1/')
+server_major=$(psql "$URL" -tAc 'SHOW server_version_num') \
+    || die "cannot reach the database to check its version"
+server_major=${server_major%??}
+[ -n "$client_major" ] && [ -n "$server_major" ] \
+    || die "could not determine client ($client_major) or server ($server_major) major version"
+[ "$client_major" -ge "$server_major" ] \
+    || die "pg_dump is v${client_major} and the server is v${server_major}. pg_dump refuses a newer server; install postgresql-client-${server_major} from PGDG."
+
+# The dump must not be written where the application could read it.
+install -d -m 0700 "$KEEP_LOCAL"
+
+stamp=$(date -u +%Y%m%dT%H%M%SZ)
+dump="${KEEP_LOCAL}/ramos-${stamp}.dump"
+errfile=$(mktemp)
+trap 'rm -f "$errfile"' EXIT
+
+# --------------------------------------------------------------- the witness
+#
+# Chosen BEFORE the dump, and chosen for the property being tested.
+#
+# The row check below compares the archive against the live table. For that to
+# detect an RLS-blanked dump, the table has to be one row-level security
+# actually governs. A shared market-reference table like `price_bar` is NOT
+# under FORCE RLS -- a dump blanked by RLS would still carry all 98,799 of its
+# rows and the check would pass while every tenant table was empty.
+#
+# So: the FORCE-RLS table with the most rows, decided live rather than
+# hardcoded, so it keeps being the right table as the schema changes.
+#
+# COUNTED EXACTLY, NOT FROM `reltuples`. The first version ordered by
+# `c.reltuples`, which is a planner ESTIMATE refreshed by ANALYZE and freely
+# stale. Measured on the development database: `activity_event` estimates 2,462
+# rows and holds 0; `analysis_run` estimates 326 and holds 0. That ordering
+# picked an EMPTY table, which lands in the `live_rows -eq 0` branch below and
+# makes the whole check vacuous -- every night, silently, while logging a
+# reassuring line about a witness.
+#
+# `query_to_xml` runs a real count(*) per table inside one statement. It is 27
+# counts against an 85 MB database: milliseconds, once a night.
+read -r witness live_rows <<<"$(psql "$URL" -tAc "
+    SELECT relname || ' ' || cnt
+      FROM (SELECT c.relname,
+                   (xpath('/row/c/text()',
+                          query_to_xml(format('SELECT count(*) AS c FROM %I.%I',
+                                              n.nspname, c.relname),
+                                       false, true, '')))[1]::text::bigint AS cnt
+              FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname = 'public'
+               AND c.relkind = 'r'
+               AND c.relforcerowsecurity) t
+     ORDER BY cnt DESC, relname
+     LIMIT 1")" || die "could not choose a witness table"
+[ -n "$witness" ] || die "no table carries FORCE ROW LEVEL SECURITY. Either the migrations have not run, or RAMOS_BACKUP_URL points at the wrong database."
+log "witness table: ${witness} (${live_rows} rows live)"
+
+# --------------------------------------------------------------- the dump
+#
+# Custom format (-Fc): compressed, and restorable selectively with pg_restore.
+# --no-owner and --no-privileges: the roles on a restore target are almost never
+# the roles here, and a dump that insists on them fails at the first GRANT.
+log "dumping"
+if ! pg_dump "$URL" \
+        --format=custom \
+        --compress=9 \
+        --no-owner \
+        --no-privileges \
+        --file="$dump" 2>"$errfile"; then
+    if grep -q "row-level security" "$errfile"; then
+        cat >&2 <<'EOF'
+
+  pg_dump was refused by row-level security.
+
+  RAMOS_BACKUP_URL is pointing at a role without BYPASSRLS -- almost certainly
+  ramos_app or ramos_owner. FORCE ROW LEVEL SECURITY binds the owner too, so
+  ownership is not enough.
+
+  Create the backup role (as the RDS master user):
+
+      CREATE ROLE ramos_backup LOGIN PASSWORD '...' BYPASSRLS;
+      GRANT CONNECT ON DATABASE ramos TO ramos_backup;
+      GRANT USAGE ON SCHEMA public TO ramos_backup;
+      GRANT SELECT ON ALL TABLES IN SCHEMA public TO ramos_backup;
+      ALTER DEFAULT PRIVILEGES IN SCHEMA public
+          GRANT SELECT ON TABLES TO ramos_backup;
+
+  Do NOT reach for --enable-row-security. It silences this error by dumping
+  only the rows the connecting role can see -- none -- and exits zero. The
+  row-count check below is what would catch that, and it should never have to.
+
+EOF
+        exit 1
+    fi
+    cat "$errfile" >&2
+    die "pg_dump failed"
+fi
+
+bytes=$(stat -c %s "$dump") || die "the dump file disappeared"
+log "dumped ${bytes} bytes"
+
+# --------------------------------------------------------------- verify it
+#
+# THE ROW COUNT IS THE CHECK. The size and the table-of-contents are not.
+#
+# The first version of this script counted `TABLE DATA` entries in
+# `pg_restore --list` and required at least 40. That proves the archive holds a
+# data-loading step for 40 tables and NOTHING about rows: pg_dump emits a
+# TABLE DATA entry for an empty table too. So a dump taken with
+# --enable-row-security -- every table present, every table EMPTY, exit code
+# zero, the precise failure this file spends fifteen lines warning about --
+# passed that check, logged "verified: 50 tables with data", and uploaded. The
+# size check did not help either: schema, indexes, policies and comments for
+# 50 tables clear 100 KB on their own.
+#
+# So the archive is decoded and its rows are counted, for a table RLS governs.
+toc=$(pg_restore --list "$dump" 2>&1) || die "the dump is not readable by pg_restore: $toc"
+
+dumped_rows=$(pg_restore --data-only --table="$witness" -f - "$dump" 2>/dev/null \
+    | awk '/^COPY /{inside=1; next} /^\\\.$/{inside=0} inside{n++} END{print n+0}')
+
+if [ "$live_rows" -eq 0 ]; then
+    # Nothing to prove. Say so, rather than reporting a verification that could
+    # not have failed -- on a brand-new deployment every tenant table is empty.
+    log "WARNING: ${witness} has no live rows, so the row check proves nothing about this dump"
+else
+    [ "$dumped_rows" -gt 0 ] \
+        || die "the dump contains 0 rows of ${witness} but the table has ${live_rows} live. This is exactly what --enable-row-security produces. The local dump is kept at $dump."
+    # 90%: rows can be deleted between the snapshot and this count. A real RLS
+    # blanking is 0%, not 89%, so the floor does not need to be tight.
+    floor=$(( live_rows * 9 / 10 ))
+    [ "$dumped_rows" -ge "$floor" ] \
+        || die "the dump has ${dumped_rows} rows of ${witness} against ${live_rows} live -- below the ${floor} floor. The local dump is kept at $dump."
+    log "verified: ${dumped_rows}/${live_rows} rows of ${witness} are in the archive"
+fi
+
+# --------------------------------------------------------------- upload
+key="${PREFIX}/$(date -u +%Y/%m)/ramos-${stamp}.dump"
+log "uploading s3://${BUCKET}/${key}"
+aws s3 cp "$dump" "s3://${BUCKET}/${key}" \
+    --only-show-errors \
+    --sse aws:kms \
+    || die "upload failed -- the local dump is kept at $dump"
+
+# Confirm it arrived at the size it left. `aws s3 cp` exits zero on a completed
+# multipart upload, and the one failure it does not surface is a partial object.
+#
+# `list-objects-v2`, NOT `head-object`: HeadObject has no IAM action of its own
+# and is authorised by s3:GetObject, which this instance role deliberately does
+# not have. Using head-object would have meant either a backup that reports
+# failure on every successful night, or granting the instance read access to
+# every tenant's data -- and the second is the trade nobody would have noticed
+# being made.
+remote=$(aws s3api list-objects-v2 --bucket "$BUCKET" --prefix "$key" \
+    --query 'Contents[0].Size' --output text 2>/dev/null) \
+    || die "uploaded, but the bucket cannot be listed -- verify manually"
+[ "$remote" = "$bytes" ] \
+    || die "uploaded object is ${remote} bytes but the local dump is ${bytes}"
+log "confirmed ${remote} bytes in S3"
+
+# --------------------------------------------------------------- prune local
+# S3 lifecycle expires the remote copies at 90 days (infrastructure.yaml). The
+# local copies are only a convenience for a same-day restore, so keep a week.
+# `|| log` deliberately. The backup is already dumped, verified and confirmed
+# in S3 by this point. A permission error on one week-old local file must not
+# make systemd report the run as failed and send an operator to investigate a
+# nightly backup that in fact succeeded.
+find "$KEEP_LOCAL" -name 'ramos-*.dump' -mtime +7 -delete \
+    || log "WARNING: could not prune old local dumps; the backup itself succeeded"
+log "done"
+
+cat <<EOF
+
+  RESTORE DRILL -- run this quarterly. A backup nobody has restored is a
+  hypothesis.
+
+    aws s3 cp s3://${BUCKET}/${key} /tmp/drill.dump
+    createdb -h <rds-endpoint> -U ramos_master ramos_drill
+    pg_restore --dbname='postgresql://ramos_master:...@<rds>/ramos_drill' \\
+               --no-owner --no-privileges --exit-on-error /tmp/drill.dump
+    psql ... -c 'SELECT count(*) FROM price_bar'    # compare against live
+    dropdb -h <rds-endpoint> -U ramos_master ramos_drill
+    shred -u /tmp/drill.dump          # NOT optional -- see below
+
+  --exit-on-error matters: without it pg_restore reports every error and still
+  exits zero, so a restore that half-worked reads as a success.
+
+  And DESTROY THE FILE AFTERWARDS. /tmp/drill.dump is every tenant's complete
+  financial data, RLS-bypassed and decrypted, in one flat file. The whole
+  point of this backup is that it restores anywhere -- so the drill machine
+  is realistically a laptop, and /tmp is not cleared on reboot everywhere.
+  Prefer running the drill on the application instance, which is hardened and
+  has no other users.
+
+EOF

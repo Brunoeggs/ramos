@@ -22,6 +22,12 @@ WHERE ca.security_id = keep.security_id
 ALTER TABLE corporate_action
     DROP CONSTRAINT IF EXISTS corporate_action_security_id_action_type_effective_date_amo_key;
 
+-- Re-runnable: Phase 7 added a migration runner, and an ADD CONSTRAINT with no
+-- preceding drop made this file fail on a second pass with the constraint it had
+-- itself created.
+ALTER TABLE corporate_action
+    DROP CONSTRAINT IF EXISTS corporate_action_unique_action;
+
 ALTER TABLE corporate_action
     ADD CONSTRAINT corporate_action_unique_action
     UNIQUE NULLS NOT DISTINCT (security_id, action_type, effective_date, amount);

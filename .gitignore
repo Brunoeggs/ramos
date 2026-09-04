@@ -26,3 +26,67 @@ data/
 *.db
 .cache/
 scratch/
+
+# local agent tooling (installed skills — restored from skills-lock.json, never committed)
+# also keeps application-code searches out of ~4 MB of skill markdown
+.agents/
+.claude/skills/
+.claude/settings.local.json
+
+# Puppeteer screenshots from `npm run inspect`. Build output, not source.
+shots/
+
+# Generated client workbooks. `pipeline.export.filename()` produces
+# `Ramos_<Model>_<date>_<time>.xlsx` and `Ramos_Active_Models_<date>_<time>.xlsx`;
+# a download that lands in the repo root is a client's holdings, weights and
+# market values sitting one `git add -A` away from history. The export itself
+# streams from memory and writes no file — these are browser downloads.
+Ramos_*.xlsx
+
+# The Bloomberg master enrichment workbook, wherever RAMOS_DATA_DIR points. The
+# `data/` rule above already covers the default location; these cover an operator
+# who moved it, and its validate-then-replace temp and backup files.
+master_bloomberg_enrichment*.xlsx
+.*.ramos-tmp.*.xlsx
+
+# Service logs. The directory is committed (logs/README.md) because NSSM will
+# not create it and the deployment steps point at it; the logs themselves are
+# request paths, status codes and request ids, and belong to the machine.
+logs/*.log
+logs/*.err.log
+
+# Two workbooks in tests/fixtures that no test references, and that hold the
+# firm's real holdings. Named exactly rather than globbed, because their
+# neighbours ARE referenced — `generated_batch_2026-08-24.xlsx` and
+# `reference_client_workbook.xlsx` are both read by test_export_i3_span.py, and
+# a `generated_batch_*` pattern would silently drop one of them.
+#
+# Ignored rather than deleted: they are yours, and a workbook of real client
+# positions is not something to remove on somebody else's judgement. If they
+# are genuinely spare, delete them; if one is a reference you keep by hand, move
+# it outside the repository. Either way it should not reach a commit.
+services/analytics/tests/fixtures/advisor-reference-pasted-values-2026-08-24.xlsx
+services/analytics/tests/fixtures/generated_batch_2026-08-24_212316.xlsx
+
+# Cloudflare tunnel credentials. `cloudflared tunnel create` writes a JSON file
+# holding the tunnel's secret; it belongs in %USERPROFILE%\.cloudflared\ and
+# never in the repository. The config.yml beside this rule is safe to commit --
+# it names a hostname and a loopback port and nothing else.
+cloudflared/*.json
+.cloudflared/
+
+# --- AWS production deployment -------------------------------------------
+# The rendered, host-specific copies of the templates in deploy/aws/. The
+# templates themselves ARE committed and carry only placeholders; these are
+# what a hostname, a tunnel UUID or a database endpoint has been written into.
+deploy/aws/*.local.*
+/etc-ramos-*.env
+
+# Anything a `cloudformation deploy` or an `aws ssm get-parameter` was piped
+# into. There is no legitimate reason for a fetched SecureString to be on disk
+# in this repository.
+deploy/aws/*-outputs.json
+deploy/aws/*.secret*
+
+# pg_dump output, wherever an operator happens to run backup-logical.sh from.
+*.dump

@@ -1,0 +1,84 @@
+# Production dependency lock for Ramos.
+#
+# Every version here is the one this deployment was actually tested against on
+# 2026-08-29: the full suite, a live  reporting zero vulnerabilities,
+# and a real startup. It is a record of a verified state, not a preference.
+#
+# WHY THIS FILE EXISTS.  declares every dependency open-ended
+# (, no upper bound), and the drift that produces is not hypothetical. A
+# fresh resolve on the day this was written would have installed:
+#
+#     statsmodels 0.15.0  (a minor-version jump from the tested 0.14.6, which
+#                          pulls in four packages nothing here has ever run:
+#                          formulaic, narwhals, interface-meta, wrapt)
+#     pydantic 2.13.5, pydantic-core 2.46.5, scipy 1.18.1, uvicorn 0.52.4,
+#     click 8.5.0, idna 3.19, argon2-cffi-bindings 26.1.0
+#
+# None of that was tested. On a single-host deployment with no staging, the
+# difference between "the versions we tested" and "whatever resolves today" is
+# the difference between a redeploy and an outage.
+#
+# HOW TO USE IT
+#
+#     venv\Scripts\python.exe -m pip install -r requirements-production.txt
+#     venv\Scripts\python.exe -m pip install --no-deps -e services/analytics
+#
+# The second line installs the application itself without letting pip
+# re-resolve anything —  is what makes the lock binding rather than
+# advisory.
+#
+# HOW TO CHANGE IT. Deliberately, never incidentally: bump a pin, run the full
+# suite, run , start the application, then commit the new pin with
+# the reason. A lock file updated by accident is a lock file that has stopped
+# doing its job.
+#
+# WHAT THIS IS NOT. There are no hashes here. Pinning versions makes a build
+# reproducible; hashes would additionally make it tamper-evident, and adding
+# them means  and a download pass. Worth doing later; not
+# claimed now.
+#
+# NOTE, recorded rather than acted on: numpy, pandas, scipy, statsmodels and
+# sqlalchemy are declared dependencies that no module under
+#  imports — the engines use builtin floats and psycopg
+# by deliberate design, documented in their own docstrings. Removing them would
+# drop five packages and their transitive tail from every install. That is a
+# real reduction in surface and it is NOT done here, because this file's job is
+# to freeze a tested state, not to change one.
+
+annotated-doc==0.0.5
+annotated-types==0.8.0
+anyio==4.14.2
+argon2-cffi==25.1.0
+argon2-cffi-bindings==25.1.0
+certifi==2026.7.22
+cffi==2.1.1
+click==8.4.2
+et_xmlfile==2.0.0
+fastapi==0.141.1
+greenlet==3.5.5
+h11==0.16.0
+httpcore==1.0.9
+httpx==0.28.1
+idna==3.18
+numpy==2.5.2
+openpyxl==3.1.5
+packaging==26.3
+pandas==3.0.5
+patsy==1.0.2
+psycopg==3.3.4
+psycopg-binary==3.3.4
+pycparser==3.0
+pydantic==2.13.4
+pydantic_core==2.46.4
+python-dateutil==2.9.0.post0
+python-multipart==0.0.32
+scipy==1.18.0
+six==1.17.0
+SQLAlchemy==2.0.52
+starlette==1.6.0
+statsmodels==0.14.6
+truststore==0.10.4
+typing-inspection==0.4.4
+typing_extensions==4.16.0
+tzdata==2026.3
+uvicorn==0.52.3
