@@ -299,7 +299,50 @@ Resources:
           ToPort: 7844
           CidrIp: 0.0.0.0/0
           Description: cloudflared HTTP/2 fallback transport
+        # PostgreSQL is NOT here. It is `AppToDatabaseEgress` below, and it has
+        # to be, or the stack will not build at all -- see that resource.
       Tags: [{Key: Name, Value: !Sub "${ProjectName}-app-sg"}]
+
+  # ---------------------------------------------------------------------------
+  # PostgreSQL egress, and why it is a separate resource rather than a sixth
+  # entry in the list above.
+  #
+  # THE RULE ITSELF IS NOT OPTIONAL. Specifying SecurityGroupEgress at all
+  # replaces the default allow-all outbound rule -- the same fact the DNS
+  # comment above is about -- and it was caught for DNS and missed for the
+  # database. Without this the stack deploys cleanly, the instance boots, SSM
+  # Session Manager works, fetch-secrets reads SSM over 443 and cloudflared
+  # connects on 7844, and every single database connection hangs and times out.
+  # Migrations, bootstrap, every page. A green deploy producing an application
+  # that cannot reach its own data.
+  #
+  # WHY NOT INLINE. Written as an entry in AppSecurityGroup's own egress list,
+  # the destination `!GetAtt DBSecurityGroup.GroupId` makes the app group depend
+  # on the database group -- while DBSecurityGroup's ingress already does
+  # `!Ref AppSecurityGroup` and so depends on the app group. That is a circular
+  # dependency, and CloudFormation refuses the whole stack with
+  # "Circular dependency between resources", before creating anything.
+  #
+  # A standalone rule breaks the cycle: it depends on both groups and neither
+  # group depends on the other. This is the documented way to express a
+  # bidirectional security-group reference and it is the only way to express
+  # this one.
+  #
+  # To the security group, not to a CIDR: it keeps being correct when the
+  # database is replaced and its address changes, and it cannot be widened by
+  # accident the way a subnet CIDR can.
+  # ---------------------------------------------------------------------------
+  AppToDatabaseEgress:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !GetAtt AppSecurityGroup.GroupId
+      IpProtocol: tcp
+      FromPort: 5432
+      ToPort: 5432
+      DestinationSecurityGroupId: !GetAtt DBSecurityGroup.GroupId
+      Description: >-
+        PostgreSQL to RDS. Required because specifying egress at all replaces
+        the default allow-all rule.
 
   DBSecurityGroup:
     Type: AWS::EC2::SecurityGroup

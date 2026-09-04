@@ -55,6 +55,41 @@ def template() -> dict:
     return yaml.load(read("infrastructure.yaml"), Loader=Loader)
 
 
+
+@pytest.fixture(scope="module")
+def referenced() -> dict:
+    """The same template, with intrinsics PRESERVED rather than flattened.
+
+    `template` above deliberately drops `!Ref`/`!GetAtt` to `None` -- the
+    structure is what most of this module asserts, and forty-odd tests depend on
+    that fixture. This is a second view, added rather than substituted, for the
+    handful of assertions that are about *what a value points at*: a security
+    group rule whose destination is the wrong group is structurally identical to
+    one whose destination is right.
+
+    Each tag becomes `{"Ref": ...}` / `{"Fn::GetAtt": ...}`, which is exactly
+    CloudFormation's own long form, so `json.dumps` of a property contains the
+    referenced logical id.
+    """
+    yaml = pytest.importorskip(
+        "yaml", reason="pyyaml is a dev-only tool and is not in the production lock"
+    )
+
+    class Loader(yaml.SafeLoader):
+        pass
+
+    def keep(loader, suffix, node):
+        name = "Ref" if suffix == "Ref" else f"Fn::{suffix}"
+        if isinstance(node, yaml.ScalarNode):
+            return {name: loader.construct_scalar(node)}
+        if isinstance(node, yaml.SequenceNode):
+            return {name: loader.construct_sequence(node, deep=True)}
+        return {name: loader.construct_mapping(node, deep=True)}
+
+    Loader.add_multi_constructor("!", keep)
+    return yaml.load(read("infrastructure.yaml"), Loader=Loader)
+
+
 # --------------------------------------------------------------- the network
 
 
@@ -107,6 +142,112 @@ def test_the_instance_can_resolve_dns(template: dict) -> None:
     protocols = {(r["IpProtocol"], r["FromPort"]) for r in egress}
     assert ("udp", 53) in protocols, "no DNS egress: the instance can resolve nothing"
     assert ("tcp", 53) in protocols, "DNS responses above 512 bytes fall back to TCP"
+
+
+def test_the_instance_can_reach_its_own_database(referenced: dict) -> None:
+    """REGRESSION, and it would have been silent in exactly the same way as DNS.
+
+    `SecurityGroupEgress` replaces the default allow-all outbound rule. That was
+    caught for port 53 in the test above and missed for 5432, so the template
+    shipped a review pass with no way for the application to open a connection
+    to RDS.
+
+    Security groups are stateful, but the INITIATING direction must be permitted
+    by the source group. EC2 -> RDS:5432 is outbound from the instance, so the
+    app group's egress must allow it; the database group's ingress is only the
+    receiving half. Both are required.
+
+    What the omission produced: a clean CloudFormation deploy, an instance that
+    boots, SSM Session Manager working, secrets fetched over 443, cloudflared
+    connected on 7844 -- and every database connection hanging. Migrations,
+    bootstrap, every page.
+
+    Asserted as a PROPERTY of the security group rather than as a line in one
+    list, because the rule cannot live in that list: inline, its destination
+    would make the app group depend on the database group while the database
+    group already depends on the app group, which is a circular dependency
+    CloudFormation refuses. It is a standalone `AWS::EC2::SecurityGroupEgress`,
+    and this test looks in both places so a future move between them is not a
+    failure.
+    """
+    resources = referenced["Resources"]
+    rules = list(
+        resources["AppSecurityGroup"]["Properties"].get("SecurityGroupEgress", [])
+    )
+    app_group = {"Ref": "AppSecurityGroup"}
+    for name, body in resources.items():
+        if body.get("Type") != "AWS::EC2::SecurityGroupEgress":
+            continue
+        props = body["Properties"]
+        target = props.get("GroupId")
+        if target == app_group or "AppSecurityGroup" in json.dumps(target):
+            rules.append(props)
+
+    postgres = [
+        r for r in rules
+        if r.get("IpProtocol") == "tcp"
+        and r.get("FromPort") == 5432
+        and r.get("ToPort") == 5432
+    ]
+    assert postgres, (
+        "the application security group permits no outbound TCP 5432, so the "
+        "instance cannot open a connection to RDS at all. The stack will deploy "
+        "cleanly and every database query will time out."
+    )
+
+    for rule in postgres:
+        assert "DestinationSecurityGroupId" in rule, (
+            "PostgreSQL egress must target the database security group, so it "
+            "keeps being correct when the database is replaced"
+        )
+        assert "DBSecurityGroup" in json.dumps(rule["DestinationSecurityGroupId"]), (
+            f"egress 5432 goes somewhere other than DBSecurityGroup: {rule}"
+        )
+        assert "CidrIp" not in rule, "PostgreSQL egress must not target a CIDR"
+        assert "CidrIpv6" not in rule
+        assert "0.0.0.0/0" not in json.dumps(rule), (
+            "PostgreSQL egress is open to the whole internet"
+        )
+
+
+def test_the_database_ingress_is_unchanged_by_that_fix(referenced: dict) -> None:
+    """The other half of the pair, restated here so the two move together.
+
+    `test_only_the_application_security_group_may_reach_the_database` already
+    asserts this. It is repeated deliberately: the egress fix is the moment
+    somebody is most likely to "simplify" the ingress side to match, and a rule
+    sourced from a CIDR would still pass every other test in this module.
+    """
+    ingress = referenced["Resources"]["DBSecurityGroup"]["Properties"][
+        "SecurityGroupIngress"
+    ]
+    assert len(ingress) == 1, "the database gained an ingress rule"
+    rule = ingress[0]
+    assert rule["IpProtocol"] == "tcp"
+    assert rule["FromPort"] == rule["ToPort"] == 5432
+    assert "AppSecurityGroup" in json.dumps(rule["SourceSecurityGroupId"])
+    assert "CidrIp" not in rule and "CidrIpv6" not in rule
+
+
+def test_neither_security_group_references_the_other_directly(referenced: dict) -> None:
+    """The constraint that decides where the egress rule lives.
+
+    App -> DB and DB -> App at the same time is a circular dependency, and
+    CloudFormation refuses the entire stack before creating anything. Only one
+    of the two groups may name the other; the reverse direction has to be a
+    standalone rule.
+
+    This asserts the shape rather than trusting a comment, because the failure
+    is total and arrives at deploy time.
+    """
+    app = json.dumps(referenced["Resources"]["AppSecurityGroup"])
+    db = json.dumps(referenced["Resources"]["DBSecurityGroup"])
+    references = ("DBSecurityGroup" in app, "AppSecurityGroup" in db)
+    assert references != (True, True), (
+        "AppSecurityGroup and DBSecurityGroup reference each other, which is a "
+        "circular dependency -- the stack will fail with 'Circular dependency "
+        "between resources' and create nothing"
+    )
 
 
 def test_the_disk_alarm_watches_a_metric_that_is_published(template: dict) -> None:
