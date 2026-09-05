@@ -912,9 +912,15 @@ def test_the_refresh_post_is_accepted_with_the_page_s_own_token(client, book):
 
 
 def test_the_control_is_absent_outside_a_model(client):
-    """There is no model to be current about on the Clients list, and a refresh
-    button with no scope is one that has to guess."""
-    resp = client.get("/clients")
+    """There is no model to be current about on a root screen, and a refresh
+    button with no scope is one that has to guess.
+
+    The subject was `/clients` until that route was removed; Discovery is the
+    same kind of screen for this test's purpose -- a root destination outside any
+    model workspace -- and it is a real one rather than a placeholder, which
+    makes it the better subject anyway.
+    """
+    resp = client.get("/discovery")
     assert resp.status_code == 200
     assert 'class="freshness"' not in resp.text
 

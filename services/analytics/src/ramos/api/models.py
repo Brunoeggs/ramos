@@ -873,6 +873,22 @@ def ws_scenarios(
     request: Request,
     mode: str = Query(default="historical"),
     scenario: str | None = Query(default=None),
+    # DECLARED AND FORWARDED, and leaving it out was a real defect rather than a
+    # tidy omission. `scenarios_screen` declares `benchmark: list[str] =
+    # Query(default_factory=list)`, so a wrapper that does not pass it hands the
+    # screen that **`Query` object itself** as the value -- and it reaches
+    # `pipeline.scenarios.replay_comparison`, whose first act is to iterate it.
+    # `TypeError: 'Query' object is not iterable`, caught by the screen's own
+    # additive-comparison guard, rendered as "The comparison could not be built
+    # (TypeError)". Every request to this route, for every model, every scenario
+    # and every benchmark selection; the legacy `/scenarios` path was unaffected
+    # because FastAPI parses the parameter there.
+    #
+    # This is the hazard the module docstring already names -- "calling one
+    # without naming every parameter passes the `Query` *object* where a string
+    # is expected" -- and the reason each wrapper mirrors its target's signature
+    # rather than a generic dispatcher forwarding **kwargs.
+    benchmark: list[str] = Query(default_factory=list),
 ) -> Response:
     from ramos.api import scenarios
 
@@ -880,7 +896,11 @@ def ws_scenarios(
         model_id,
         "scenarios",
         lambda: scenarios.scenarios_screen(
-            request, portfolio=str(model_id), mode=mode, scenario=scenario
+            request,
+            portfolio=str(model_id),
+            mode=mode,
+            scenario=scenario,
+            benchmark=benchmark,
         ),
     )
 

@@ -1,29 +1,24 @@
-"""Section screens that are not the portfolio builder or the data spine.
+"""Settings — the conventions screen.
 
-Two kinds live here.
+**Real, and read-only.** The conventions here are the ones stamped onto every
+stored result, and they are set by environment rather than by a form on purpose:
+changing one invalidates every cached analytic, which is a deployment decision
+rather than a click.
 
-**Planned sections.** The navigation anticipates the platform this becomes, so the
-rail already lists Risk, Scenarios, Reports, Alignment,
-Strategies, Clients, Accounts and Activity. None of those are built. Rather than
-leave a dead link — or worse, render a convincing dashboard of numbers nobody
-computed — each routes to a screen that says which phase owns it, what it will
-contain, and where the work that does exist actually lives.
+**This module used to hold the planned-section screens as well**, and they are
+gone. `PLANNED`, `_planned_screen()` and the `/clients` and `/accounts` routes
+were the placeholder surface for a Phase 10 that will not be built: Clients was
+removed as a compliance requirement, and Accounts went with it because it had no
+rail row of its own, rendered under the *Clients* section, and described the
+accounts hanging off a client record. Nothing replaced them — there is no hidden
+route, no redirect and no feature flag, so both paths now 404 like any other
+address the application does not serve.
 
-**Every phase number here is read off the roadmap in `docs/architecture.html` §11.**
-Four were wrong on the first pass, which matters more here than anywhere else in
-the product: a screen whose entire job is to be honest about not existing cannot
-cite the wrong phase. `test_frontend.py` now checks each one against the document
-rather than trusting this file.
-
-That is a deliberate choice about honesty in an unfinished product. A mocked
-analytics page with plausible Sharpe ratios would be indistinguishable from a
-working one at a glance, and the first person to quote a figure off it would be
-quoting a number the engine never produced.
-
-**Settings.** Real, and read-only. The conventions on this screen are the ones
-stamped onto every stored result, and they are set by environment rather than by
-a form on purpose: changing one invalidates every cached analytic, which is a
-deployment decision rather than a click.
+Two things deliberately survived that removal, because neither is the Clients
+feature: the `planned` navigation state in `design.py` (generic machinery a
+future unbuilt section would use, and the thing that renders the rail's own
+markers), and the dormant `client`/`household` tables. See the removal notes in
+`test_no_clients_feature.py` for why the schema was left alone.
 """
 
 from __future__ import annotations
@@ -75,113 +70,6 @@ def _db_state() -> tuple[bool, str]:
         return True, "connected"
     except Exception as exc:
         return False, str(exc).split("\n")[0][:160]
-
-
-# =========================================================== planned screens
-
-#: What each planned section will contain, and what exists today that is the
-#: nearest real thing. Keyed by the nav key so a section cannot be described here
-#: and missing from the rail, or the reverse.
-PLANNED: dict[str, dict[str, object]] = {
-    "clients": {
-        "will": [
-            "The household, and the people in it.",
-            "Which portfolios belong to whom, and the accounts they sit in.",
-            "Notes and the record of what was discussed.",
-        ],
-        "why": "Clients are shown output but never given access — this is an advisor "
-               "tool. Until roles, permissions and row-level authorization exist, a "
-               "client record would be a grouping label with nothing enforcing who may "
-               "read it.",
-        "today": [
-            ("Portfolios, which will be grouped under a client", "/portfolios", "layers"),
-        ],
-    },
-    "accounts": {
-        "will": [
-            "Registration type, custodian and tax treatment per account.",
-            "Which holdings sit in which account, so an allocation can be placed rather "
-            "than only designed.",
-            "Contribution and withdrawal history.",
-        ],
-        "why": "Tax treatment changes which holding belongs where, so this cannot be a "
-               "label on a portfolio — it has to be its own record.",
-        "today": [
-            ("Holdings and weights, which accounts will locate", "/portfolios", "layers"),
-        ],
-    },
-}
-
-
-def _planned_screen(key: str) -> str:
-    item = d.section_of(key)
-    spec = PLANNED[key]
-    ok, detail = _db_state()
-
-    will = "".join(
-        f'<li>{icon("chevron-right")}<span>{esc(line)}</span></li>'
-        for line in spec["will"]  # type: ignore[union-attr]
-    )
-    today = "".join(
-        f'<a class="link-row" href="{href}">{icon(glyph)}<span>{esc(label)}</span>'
-        f'{icon("chevron-right", cls="go icon-sm")}</a>'
-        for label, href, glyph in spec["today"]  # type: ignore[union-attr]
-    )
-
-    body = d.page_head(
-        item.label if item else key.title(),
-        qualifier="not built yet",
-        sub=str(item.intent) if item and item.intent else "",
-        strip=d.state_strip([("owned by", esc(item.phase if item else ""))]),
-    )
-
-    body += f"""
-<div class="planned">
-  <div class="planned-phase">
-    <span class="chip info">{icon("clock")}{esc(item.phase if item else "")}</span>
-    <span class="note" style="margin:0">This section is declared in the navigation so the
-      shape of the platform is visible. It has no data and no computation behind it.</span>
-  </div>
-
-  {d.section(
-      f'<ul class="planned-list">{will}</ul>'
-      + d.callout(str(spec["why"]), icon_name="info"),
-      heading="What it will contain",
-  )}
-
-  {d.section(
-      f'<div class="panel"><div class="panel-body" style="padding:var(--s-2)">{today}</div></div>',
-      heading="What exists today",
-      note="These are working screens over real stored data. Nothing on this page is.",
-  )}
-</div>
-"""
-    return d.page(
-        body,
-        title=f"{item.label if item else key} / {d.APP_NAME}",
-        # Accounts has no rail row of its own: it is reached through Clients,
-        # which is the record it hangs off. Marking Clients is what tells a
-        # reader where they are rather than leaving the rail blank.
-        section="clients" if key == "accounts" else key,
-        health=d.health_chip(ok, detail),
-    )
-
-
-# One route per planned section. Explicit rather than a single catch-all
-# `/{section}` route: a catch-all would swallow every future typo'd URL and
-# answer it with a plausible-looking page instead of a 404.
-
-
-@router.get("/clients", response_class=HTMLResponse)
-def clients() -> str:
-    return _planned_screen("clients")
-
-
-@router.get("/accounts", response_class=HTMLResponse)
-def accounts() -> str:
-    return _planned_screen("accounts")
-
-
 
 
 # ================================================================== settings

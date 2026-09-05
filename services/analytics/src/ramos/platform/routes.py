@@ -306,12 +306,14 @@ ACCESS: Mapping[tuple[str, str], RouteAccess] = MappingProxyType(
         # --------------------------------------------------------- alignment
         ("GET", "/alignment"): _perm(P.ANALYTICS_READ),
         ("POST", "/alignment"): _perm(
-            P.CLIENT_WRITE, csrf=True, note="Stores an investor's answers."
+            P.INVESTOR_PROFILE_WRITE, csrf=True, note="Stores an investor's answers."
         ),
         ("GET", "/api/alignment"): _perm(P.ANALYTICS_READ),
         ("GET", "/api/questionnaire"): _auth("The question bank. Tenant-neutral."),
         ("GET", "/api/investor/tolerance"): _perm(P.ANALYTICS_READ),
-        ("POST", "/api/investor/questionnaire"): _perm(P.CLIENT_WRITE, csrf=True),
+        ("POST", "/api/investor/questionnaire"): _perm(
+            P.INVESTOR_PROFILE_WRITE, csrf=True
+        ),
         # --------------------------------------------------------- scenarios
         ("GET", "/scenarios"): _perm(P.SCENARIO_RUN),
         ("GET", "/api/scenarios"): _auth("The shipped catalogue. Tenant-neutral."),
@@ -358,9 +360,6 @@ ACCESS: Mapping[tuple[str, str], RouteAccess] = MappingProxyType(
         ("POST", "/api/projection"): _perm(P.ANALYTICS_READ, csrf=True),
         ("GET", "/activity"): _perm(P.PORTFOLIO_READ),
         ("GET", "/api/activity"): _perm(P.PORTFOLIO_READ),
-        # ---------------------------------------------------- planned screens
-        ("GET", "/clients"): _perm(P.CLIENT_READ),
-        ("GET", "/accounts"): _auth(),
         # ---------------------------------------------------------- optimizer
         ("GET", "/strategies"): _perm(P.OPTIMIZER_RUN),
         ("POST", "/strategies/adopt"): _perm(

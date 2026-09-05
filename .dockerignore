@@ -1,0 +1,98 @@
+# The Docker build context: DENY EVERYTHING, then re-admit, directory by
+# directory, only what the image needs.
+#
+# WHY AN ALLOW-LIST AND NOT A DENY-LIST. A deny-list is a list of the mistakes
+# somebody has already thought of. This repository's working directory was
+# scanned before this file was written, and it contains, right now:
+#
+#   .env                                        UW_API_KEY, DATABASE_URL and
+#                                               RAMOS_SESSION_SECRET -- all three
+#                                               production secrets, in the clear
+#   Ramos_Active_Models_<date>.xlsx             a real client workbook: holdings,
+#                                               weights, market values
+#   data/master_bloomberg_enrichment.*.xlsx     the Bloomberg master, x2
+#   services/analytics/data/master_*.xlsx       and again, in the second data
+#                                               directory RAMOS_DATA_DIR's
+#                                               relative-path bug created
+#   .git/                                       the entire history
+#   venv/, node_modules/, shots/, .agents/      ~20,000 files of nothing useful
+#
+# A `COPY . .` under a pattern-based ignore file ships whichever of those the
+# patterns missed, into a layer, into a registry, permanently. `.env` alone
+# would put a live database credential in ECR.
+#
+# THE PRIMARY CONTROL IS THE DOCKERFILE, NOT THIS FILE. Every `COPY` names an
+# exact path; there is no `COPY . .` anywhere. This file is the second layer,
+# for the day somebody adds one.
+#
+# WHY EACH PARENT DIRECTORY IS RE-ADMITTED EXPLICITLY. `*` excludes top-level
+# entries, `services` among them. Whether a later `!services/analytics/src`
+# re-admits something inside an excluded directory depends on the matcher:
+# BuildKit's descends when an exception could match a descendant, and the
+# legacy builder is less forgiving about pruned parents. Rather than depend on
+# which builder runs, each level is re-admitted and then narrowed with a
+# following `dir/*` exclusion. This is the documented idiom and it behaves the
+# same under both.
+#
+# Note the failure directions are not symmetric, which is why this is safe to
+# get slightly wrong: over-exclusion breaks the build loudly, under-exclusion
+# ships a secret silently.
+#
+# THE IMAGE STILL NEEDS THE REPOSITORY SHAPE. `ramos/config.py` computes
+# `REPO_ROOT = Path(__file__).resolve().parents[4]`, so the four directories
+# above it -- src, analytics, services, and the root -- must exist with those
+# names. `DOCS_DIR = REPO_ROOT / "docs"` is read by two routes.
+
+*
+
+# ---------------------------------------------------------------- the package
+!services
+services/*
+!services/analytics
+services/analytics/*
+!services/analytics/pyproject.toml
+!services/analytics/src
+
+# The pinned dependency set. `--no-deps` against this is the install contract;
+# `pip install .[api,db]` resolves differently and is not the same program.
+!requirements-production.txt
+
+# ------------------------------------------------------------------- the docs
+# Read at runtime by GET /architecture and GET /uw-api-findings.md, through
+# `DOCS_DIR`. Two files, and only those two.
+!docs
+docs/*
+!docs/architecture.html
+!docs/uw-api-findings.md
+
+# ----------------------------------------------------------- the health check
+# Derives its Host header from RAMOS_ALLOWED_HOSTS so it cannot drift from what
+# the middleware allows.
+!deploy
+deploy/*
+!deploy/aws
+deploy/aws/*
+!deploy/aws/fargate
+deploy/aws/fargate/*
+!deploy/aws/fargate/healthcheck.py
+
+# ------------------------------------------- re-excluded inside allowed paths
+#
+# `!services/analytics/src` above is a whole subtree. These take parts back out.
+
+# Two real Bloomberg master workbooks live under services/analytics/data/.
+# Already excluded by `services/analytics/*`, and named here so a future
+# `!services/analytics` cannot quietly re-admit them.
+services/analytics/data
+services/analytics/tests
+
+# Stale bytecode from the developer's interpreter. The image compiles its own
+# during the build -- a 3.14 .pyc in a 3.12 image is ignored, but shipping it
+# is noise in a layer and a false signal to anyone reading the image.
+**/__pycache__
+**/*.pyc
+**/*.pyo
+
+# Editable-install metadata from the host venv.
+**/*.egg-info
+**/*.egg-link

@@ -56,7 +56,7 @@ def test_a_viewer_holds_the_export_permission_and_no_write_permission():
     assert Permission.WORKBOOK_EXPORT in viewer
     for forbidden in (
         Permission.PORTFOLIO_WRITE,
-        Permission.CLIENT_WRITE,
+        Permission.INVESTOR_PROFILE_WRITE,
         Permission.MONITORING_WRITE,
         Permission.TRANSITION_WRITE,
         Permission.SNAPSHOT_CREATE,
@@ -81,7 +81,10 @@ def test_the_new_permission_did_not_widen_any_other_role():
     assert viewer < member < admin < owner
     assert member - viewer == {
         Permission.PORTFOLIO_WRITE,
-        Permission.CLIENT_WRITE,
+        # Was CLIENT_WRITE. Renamed, not re-granted: the same role holds the same
+        # authority over the same two Alignment routes. The exact-set assertion is
+        # what proves the Clients removal did not widen anything.
+        Permission.INVESTOR_PROFILE_WRITE,
         Permission.SNAPSHOT_CREATE,
         Permission.REPORT_GENERATE,
         Permission.MONITORING_WRITE,

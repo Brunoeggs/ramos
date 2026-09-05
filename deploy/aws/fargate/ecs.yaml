@@ -1,0 +1,823 @@
+AWSTemplateFormatVersion: "2010-09-09"
+
+Description: >-
+  Ramos on ECS/Fargate -- CANDIDATE, not deployed. Adds ECR, an ECS cluster, a
+  two-container task (Ramos + cloudflared sidecar), roles, logs and an optional
+  EFS mount to an existing network and database. Creates no VPC, no subnet and
+  no RDS instance: it consumes the ones the reviewed base stack already builds,
+  so the EC2 and Fargate options can be compared and switched without either
+  one owning the network.
+
+# =============================================================================
+# WHY THIS IS A SEPARATE TEMPLATE AND NOT AN EDIT OF infrastructure.yaml
+#
+# The platform decision is not ours to make -- the firm's AWS team has to say
+# whether ECS/Fargate is the standard. Until they do, both options have to
+# remain reviewable side by side, and the EC2 implementation has to keep
+# working. Editing the base template in place would have made the choice by
+# deleting the alternative.
+#
+# So: infrastructure.yaml is untouched, and everything Fargate-specific is
+# here. The two share VPC, subnets, RDS, KMS, S3 and SNS by parameter.
+#
+# WHAT REPLACES WHAT, if Fargate is chosen:
+#   AppInstance, InstanceProfile, InstanceRole    -> TaskDefinition + two roles
+#   LatestAmiIdArm/X86, UseArm, SSHKeyName        -> the container image
+#   AlarmInstanceStatus, AlarmDiskSpace           -> ECS service alarms
+#   AppSecurityGroup, AppToDatabaseEgress         -> TaskSecurityGroup + TaskToDatabaseEgress
+#   bootstrap.sh, ramos.service, ramos-secrets    -> the image + `secrets:`
+#   fetch-secrets.sh + AWS CLI on the host        -> ECS secret injection
+#   cloudwatch-agent.json                         -> awslogs driver
+#
+# THE SECURITY INVARIANT IS UNCHANGED. There is no inbound rule on the task
+# security group, no load balancer, no public listener and no target group.
+# Ingress is Cloudflare Tunnel only, dialled OUT by the sidecar. There is no
+# alternate route to Ramos that bypasses Cloudflare Access, and adding one is
+# not a configuration change here -- it would require a new resource.
+# =============================================================================
+
+Parameters:
+
+  ProjectName:
+    Type: String
+    Default: ramos
+    Description: Prefix for every resource name and tag.
+
+  # ---- consumed from the base stack -----------------------------------------
+
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: The VPC the base stack created.
+
+  TaskSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: >-
+      Where the tasks run. The base stack's PUBLIC subnet, with
+      AssignPublicIp=ENABLED, matches the EC2 design's deliberate trade: a
+      routable address and no NAT Gateway, with a security group that has no
+      inbound rule so nothing can reach it. Private subnets work too and cost
+      roughly ten times more for outbound-only traffic, because they need a NAT
+      Gateway. See AssignPublicIp below.
+
+  DatabaseSecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+    Description: The base stack's DBSecurityGroup. This template adds an ingress rule to it.
+
+  EncryptionKeyArn:
+    Type: String
+    Description: The base stack's customer-managed KMS key, reused for ECR, logs and EFS.
+
+  # ---- image ----------------------------------------------------------------
+
+  ImageDigest:
+    Type: String
+    Default: ""
+    Description: >-
+      The image to run, as an immutable digest: sha256:abc123... Deploying by
+      digest rather than by tag is what makes a rollback exact and a deploy
+      reproducible -- a tag can be moved, and `latest` is a moving target by
+      definition. Left empty the stack still creates the ECR repository and
+      every other resource, so the registry can exist before the first build.
+
+  # ---- runtime configuration ------------------------------------------------
+
+  PublicHostname:
+    Type: String
+    Description: >-
+      The hostname users reach, e.g. ramos.yourfirm.com. Becomes
+      RAMOS_ALLOWED_HOSTS, and the container health check sends it as its Host
+      header -- see healthcheck.py. The application refuses to boot if this is
+      left as a placeholder.
+    AllowedPattern: "^(?!RAMOS_PUBLIC_HOSTNAME$)[a-zA-Z0-9.-]+$"
+    ConstraintDescription: A real hostname. The literal placeholder is refused here and at startup.
+
+  TaskCpu:
+    Type: String
+    Default: "1024"
+    AllowedValues: ["512", "1024", "2048", "4096"]
+    Description: >-
+      Fargate CPU units; 1024 = 1 vCPU. The EC2 design used a t4g.medium (2
+      vCPU) running two uvicorn workers. One task at 1 vCPU with one worker is
+      the like-for-like starting point; scale with DesiredCount rather than
+      with workers.
+
+  TaskMemory:
+    Type: String
+    Default: "2048"
+    AllowedValues: ["1024", "2048", "3072", "4096", "8192"]
+    Description: >-
+      MiB. Measured RSS is ~108 MB per worker at import, so this is not tight.
+      pandas/numpy/scipy are declared and imported by nothing, which is where
+      most of the resident set goes.
+
+  DesiredCount:
+    Type: Number
+    Default: 1
+    MinValue: 0
+    MaxValue: 4
+    Description: >-
+      Number of tasks. Multiple tasks are safe -- there is no module-level
+      mutable state in the package and every session, throttle, rate limit and
+      lock is authoritative in Postgres -- on two conditions, both enforced
+      elsewhere in this template: RAMOS_SESSION_SECRET is one shared value
+      (SessionSecretArn below, never generated per task), and the A' master
+      workbook workflow needs EnableEfs if it is wanted at all.
+
+  # ---- secrets: ARNs only, never values -------------------------------------
+
+  SessionSecretArn:
+    Type: String
+    Description: >-
+      SSM SecureString or Secrets Manager ARN holding RAMOS_SESSION_SECRET.
+      ONE value shared by every task: it signs CSRF tokens, so two tasks with
+      different secrets reject each other's forms intermittently. The
+      application refuses to start without it outside development rather than
+      generating a per-process key, which is what makes this a configuration
+      error instead of a heisenbug.
+
+  DatabaseUrlArn:
+    Type: String
+    Description: >-
+      ARN holding DATABASE_URL for the RUNTIME role (ramos_app, NOBYPASSRLS).
+      Not the owner role and not the backup role.
+
+      It must carry sslmode=verify-full and
+      sslrootcert=/etc/ramos/rds-ca.pem -- the path the image bakes the Amazon
+      RDS global bundle to. RDS certificates chain to Amazon's own RDS PKI
+      rather than to a publicly trusted root, so the system trust store cannot
+      verify them and omitting sslrootcert fails every connection.
+
+  VendorApiKeyArn:
+    Type: String
+    Description: ARN holding UW_API_KEY.
+
+  CpuArchitecture:
+    Type: String
+    Default: X86_64
+    AllowedValues: [X86_64, ARM64]
+    Description: >-
+      MUST match the architecture the image was actually built for. The
+      Dockerfile builds for whatever the builder is, so an image built on an
+      Apple Silicon laptop is arm64 and will not run on an X86_64 task -- it
+      fails at task start with an exec format error, which reads as a broken
+      image rather than a mismatched setting.
+
+      ARM64 is roughly 20% cheaper on Fargate and is what the EC2 design chose
+      (t4g Graviton). To use it, build with `docker build --platform
+      linux/arm64` and set this to ARM64. Both halves, or neither.
+
+  CloudflaredImage:
+    Type: String
+    Default: ""
+    Description: >-
+      The cloudflared image, PINNED BY DIGEST:
+      cloudflare/cloudflared@sha256:... Not a tag.
+
+      This container terminates the whole inbound path -- it is the only route
+      into the task -- so `:latest` here would mean a redeploy, a scale-out or a
+      circuit-breaker replacement silently picks up different bytes from the
+      ones last verified, with no CloudFormation change and no record of what
+      shipped. Every other image in this design is digest-pinned and the reason
+      is written on ImageDigest; the sidecar being the exception was an
+      oversight, and the test that was meant to catch it only inspected the
+      application container.
+
+      The AllowedPattern refuses anything without an @sha256: digest, so this
+      cannot regress to a tag by editing a default.
+    AllowedPattern: "^$|^[a-z0-9./_-]+@sha256:[a-f0-9]{64}$"
+    ConstraintDescription: >-
+      Empty, or a digest reference such as
+      cloudflare/cloudflared@sha256:<64 hex>. A tag is refused.
+
+  TunnelTokenArn:
+    Type: String
+    Description: >-
+      ARN holding the Cloudflare Tunnel token (TUNNEL_TOKEN). Injected at
+      runtime like every other secret: never baked into an image, never on the
+      container command line where `ps` and the ECS console would both show it,
+      and never in this template. The token both identifies the tunnel and
+      authorises it, so it is a credential rather than configuration.
+
+  # ---- optional persistent storage ------------------------------------------
+
+  EnableExecuteCommand:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      Break-glass shell access into the running task (ECS Exec). DEFAULT OFF,
+      and it is wired to the read-only root filesystem because AWS does not
+      support having both.
+
+      AWS documents it in the ECS Exec considerations, verbatim: "The SSM agent
+      requires that the container file system can be written to in order to
+      create the required directories and files. Therefore, making the root
+      file system read-only using the readonlyRootFilesystem task definition
+      parameter, or any other method, isn't supported."
+
+      So this parameter sets BOTH: true turns Exec on AND drops
+      ReadonlyRootFilesystem to false; false keeps the root filesystem
+      read-only and Exec off. They cannot be set independently, because the
+      combination that looks most secure -- read-only root with Exec enabled --
+      is the one that is unsupported, and it fails at session time, during an
+      incident, which is the worst moment to discover it.
+
+      THE ONE-OFF PROCEDURES DO NOT NEED THIS. Migrations, bootstrap and owner
+      recovery are `aws ecs run-task` with a command override and their own
+      role; none of them opens a shell. Exec is for diagnosis only, so the
+      steady state keeps the read-only root filesystem and this stays false.
+
+  EnableEfs:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      OPTION C -- NO EFS REQUIRED. Normal operation reads Bloomberg reference
+      data from the enrichment SNAPSHOT in Postgres; the workstation agent holds
+      the workbook. Nothing in the steady state needs a file to survive a task
+      replacement, so the data directory is an EPHEMERAL volume when this is
+      false -- writable, and discarded with the task.
+
+      It is deliberately not left unwritable. An earlier version of this
+      template claimed workbook.save() turns every OSError into WorkbookLocked
+      and that reading was wrong: the mkdir runs before the try block that
+      performs the conversion, so an unwritable path raises a bare OSError
+      which only two layers of broad `except Exception` happen to contain. The
+      deployment supplies a writable path instead of depending on a graceful
+      degradation the application does not implement.
+
+      OPTION C + A' -- EFS REQUIRED. The A' emergency workflow (download the
+      master from the admin screen, refresh it in Excel, upload it back) needs
+      the file to survive between those two clicks and to be the same file on
+      every task. Ephemeral per-task storage gives neither.
+
+      Set true only if A' is to remain available. It is not needed to migrate:
+      the agent's first successful submission crosses the enrichment epoch and
+      the snapshot path takes over permanently.
+
+Conditions:
+  HasEfs: !Equals [!Ref EnableEfs, "true"]
+  HasExec: !Equals [!Ref EnableExecuteCommand, "true"]
+  # BOTH images, because a task definition naming one pinned image and one
+  # unpinned one is not a reproducible deployment. The stack still creates the
+  # registry, the roles, the logs and the security groups with neither set, so
+  # the infrastructure can exist before the first build.
+  HasImage: !And
+    - !Not [!Equals [!Ref ImageDigest, ""]]
+    - !Not [!Equals [!Ref CloudflaredImage, ""]]
+
+Resources:
+
+  # ===========================================================================
+  # Registry
+  # ===========================================================================
+
+  Repository:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Ref ProjectName
+      # A tag that cannot be moved. Without this, `v1.2.3` can be repointed at
+      # different bytes and the record of what is running becomes a claim
+      # rather than a fact.
+      ImageTagMutability: IMMUTABLE
+      ImageScanningConfiguration: {ScanOnPush: true}
+      EncryptionConfiguration:
+        EncryptionType: KMS
+        KmsKey: !Ref EncryptionKeyArn
+      LifecyclePolicy:
+        LifecyclePolicyText: |
+          {
+            "rules": [
+              {
+                "rulePriority": 1,
+                "description": "Keep the last 20 images; older ones are recoverable from git.",
+                "selection": {
+                  "tagStatus": "any",
+                  "countType": "imageCountMoreThan",
+                  "countNumber": 20
+                },
+                "action": {"type": "expire"}
+              }
+            ]
+          }
+      Tags: [{Key: Name, Value: !Sub "${ProjectName}-ecr"}]
+
+  # ===========================================================================
+  # Networking
+  #
+  # The task security group has NO SecurityGroupIngress key. Absent, not empty:
+  # both behave identically and the absence reads as intent. cloudflared dials
+  # out; nothing dials in.
+  # ===========================================================================
+
+  TaskSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: >-
+        Ramos ECS task. NO INBOUND RULES -- deliberate, and the primary control.
+        Ingress is Cloudflare Tunnel, established outbound by the sidecar.
+      VpcId: !Ref VpcId
+      SecurityGroupEgress:
+        # DNS, and its absence is silent. Specifying egress at all REPLACES the
+        # default allow-all, and queries to the VPC resolver are ordinary flows
+        # subject to this group -- not exempt the way 169.254.169.254 is.
+        # Without these the task starts and resolves nothing.
+        - {IpProtocol: udp, FromPort: 53, ToPort: 53, CidrIp: 0.0.0.0/0, Description: DNS}
+        - {IpProtocol: tcp, FromPort: 53, ToPort: 53, CidrIp: 0.0.0.0/0, Description: DNS over TCP}
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0,
+           Description: Cloudflare, ECR, Secrets/SSM, CloudWatch, the vendor API}
+        - {IpProtocol: udp, FromPort: 7844, ToPort: 7844, CidrIp: 0.0.0.0/0,
+           Description: cloudflared QUIC transport}
+        - {IpProtocol: tcp, FromPort: 7844, ToPort: 7844, CidrIp: 0.0.0.0/0,
+           Description: cloudflared HTTP/2 fallback}
+        # PostgreSQL is NOT here -- see TaskToDatabaseEgress.
+        # EFS (2049) is not here either -- see EfsEgress.
+
+  # ---------------------------------------------------------------------------
+  # PostgreSQL egress, as a standalone rule.
+  #
+  # THE SAME DEFECT THE EC2 TEMPLATE SHIPPED AND THE SAME FIX. Egress must
+  # include 5432 or the task cannot open a connection to RDS at all -- security
+  # groups are stateful, but the initiating direction has to be permitted by
+  # the source group, and the database group's ingress is only the receiving
+  # half. A green deploy with an application that cannot reach its data.
+  #
+  # Standalone rather than inline because inline would make this group depend
+  # on the database group while the database group's new ingress rule below
+  # depends on this one: a circular dependency CloudFormation refuses outright,
+  # creating nothing.
+  # ---------------------------------------------------------------------------
+  TaskToDatabaseEgress:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !GetAtt TaskSecurityGroup.GroupId
+      IpProtocol: tcp
+      FromPort: 5432
+      ToPort: 5432
+      DestinationSecurityGroupId: !Ref DatabaseSecurityGroupId
+      Description: PostgreSQL to RDS.
+
+  DatabaseIngressFromTasks:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref DatabaseSecurityGroupId
+      IpProtocol: tcp
+      FromPort: 5432
+      ToPort: 5432
+      SourceSecurityGroupId: !GetAtt TaskSecurityGroup.GroupId
+      Description: Ramos ECS tasks.
+
+  # ===========================================================================
+  # Logs
+  # ===========================================================================
+
+  AppLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/${ProjectName}/ecs/app"
+      RetentionInDays: 30
+      KmsKeyId: !Ref EncryptionKeyArn
+
+  TunnelLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/${ProjectName}/ecs/cloudflared"
+      RetentionInDays: 30
+      KmsKeyId: !Ref EncryptionKeyArn
+
+  ExecLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      # ECS Exec replaces SSM Session Manager as the administrative path, and
+      # replaces its audit trail too -- but only if this is configured. Without
+      # it, exec sessions happen and nothing records them.
+      LogGroupName: !Sub "/${ProjectName}/ecs/exec"
+      RetentionInDays: 90
+      KmsKeyId: !Ref EncryptionKeyArn
+
+  # ===========================================================================
+  # IAM -- two roles, and the split is the point
+  #
+  # The EXECUTION role belongs to the ECS agent: it pulls the image, reads the
+  # secrets and writes the log streams, all BEFORE the container starts. The
+  # TASK role belongs to the running application. Ramos calls no AWS API at
+  # runtime -- it reads Postgres and the vendor's HTTPS API -- so its task role
+  # grants nothing except the ECS Exec channel.
+  #
+  # Collapsing the two into one role is the common shortcut and it would give
+  # the application permission to read its own secrets from SSM and to pull
+  # from ECR, neither of which it needs and both of which widen what a code
+  # execution bug reaches.
+  # ===========================================================================
+
+  ExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-ecs-execution"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ecs-tasks.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: {"aws:SourceAccount": !Ref "AWS::AccountId"}
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy"
+      Policies:
+        - PolicyName: read-own-secrets
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # Named ARNs only. Not a wildcard over the parameter path: this
+              # role should be able to read these three values and nothing
+              # else that happens to live under the same prefix.
+              - Effect: Allow
+                Action: [ssm:GetParameters, secretsmanager:GetSecretValue]
+                Resource:
+                  - !Ref SessionSecretArn
+                  - !Ref DatabaseUrlArn
+                  - !Ref VendorApiKeyArn
+              - Effect: Allow
+                Action: kms:Decrypt
+                Resource: !Ref EncryptionKeyArn
+
+  TaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-ecs-task"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ecs-tasks.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: {"aws:SourceAccount": !Ref "AWS::AccountId"}
+      Policies:
+        - PolicyName: ecs-exec-channel
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # The SSM messages channel ECS Exec runs over. This is the whole
+              # of the application's AWS access: no S3, no SSM parameters, no
+              # ECR, no KMS.
+              - Effect: Allow
+                Action:
+                  - ssmmessages:CreateControlChannel
+                  - ssmmessages:CreateDataChannel
+                  - ssmmessages:OpenControlChannel
+                  - ssmmessages:OpenDataChannel
+                Resource: "*"
+              # DescribeLogGroups is account-wide in AWS's own documented
+              # policy -- it takes no resource qualifier -- while the stream
+              # actions are scoped to the exec log group alone.
+              - Effect: Allow
+                Action: logs:DescribeLogGroups
+                Resource: "*"
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:DescribeLogStreams
+                  - logs:PutLogEvents
+                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/${ProjectName}/ecs/exec:*"
+              # THE CLUSTER ENCRYPTS EXEC SESSIONS WITH THE CUSTOMER-MANAGED
+              # KEY, so the TASK role needs kms:Decrypt -- the container is what
+              # decrypts the session data. The execution role's kms:Decrypt is a
+              # different grant for a different job (reading the three secrets)
+              # and does not cover this. Without it Exec fails to start a
+              # session while every other part of the task looks healthy.
+              - Effect: Allow
+                Action: kms:Decrypt
+                Resource: !Ref EncryptionKeyArn
+
+  # ===========================================================================
+  # Optional EFS -- A' only. See the EnableEfs parameter.
+  # ===========================================================================
+
+  FileSystem:
+    Type: AWS::EFS::FileSystem
+    Condition: HasEfs
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Encrypted: true
+      KmsKeyId: !Ref EncryptionKeyArn
+      PerformanceMode: generalPurpose
+      ThroughputMode: bursting
+      FileSystemTags: [{Key: Name, Value: !Sub "${ProjectName}-data"}]
+
+  AccessPoint:
+    Type: AWS::EFS::AccessPoint
+    Condition: HasEfs
+    Properties:
+      FileSystemId: !Ref FileSystem
+      # The uid/gid the image creates. Fixed in the Dockerfile precisely so
+      # this does not have to guess, and so the 0700 directory mode that
+      # separates one workspace's workbook from another's survives the move off
+      # the EC2 filesystem.
+      PosixUser: {Uid: 10001, Gid: 10001}
+      RootDirectory:
+        Path: /ramos-data
+        CreationInfo: {OwnerUid: 10001, OwnerGid: 10001, Permissions: "0700"}
+
+  # ONE MOUNT TARGET, IN THE FIRST SUBNET, AND THAT IS A CONSTRAINT RATHER THAN
+  # AN OVERSIGHT.
+  #
+  # EFS mount targets are per availability zone. A task placed in a subnet with
+  # no mount target cannot mount the filesystem and fails to start -- not a
+  # degraded mount, a task that never becomes healthy.
+  #
+  # CloudFormation cannot iterate a `List<AWS::EC2::Subnet::Id>` parameter, so
+  # a mount target per subnet cannot be expressed here without fixing the count.
+  # Rather than pretend, the rule is stated: **with EnableEfs=true, pass exactly
+  # one subnet in TaskSubnetIds**, or add mount targets for the others by hand
+  # and record it.
+  #
+  # That is an acceptable limit for what EFS is for here. It exists only for the
+  # A' emergency workflow, which is a single operator doing one thing at a time
+  # on a workspace that has not yet crossed the enrichment epoch -- not the
+  # steady state, which needs no persistent storage at all and can spread across
+  # every AZ.
+  MountTargetA:
+    Type: AWS::EFS::MountTarget
+    Condition: HasEfs
+    Properties:
+      FileSystemId: !Ref FileSystem
+      SubnetId: !Select [0, !Ref TaskSubnetIds]
+      SecurityGroups: [!Ref EfsSecurityGroup]
+
+  EfsSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: HasEfs
+    Properties:
+      GroupDescription: EFS for the Ramos data directory. NFS from the task security group only.
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 2049
+          ToPort: 2049
+          SourceSecurityGroupId: !GetAtt TaskSecurityGroup.GroupId
+          Description: NFS from Ramos tasks.
+
+  EfsEgress:
+    Type: AWS::EC2::SecurityGroupEgress
+    Condition: HasEfs
+    Properties:
+      GroupId: !GetAtt TaskSecurityGroup.GroupId
+      IpProtocol: tcp
+      FromPort: 2049
+      ToPort: 2049
+      DestinationSecurityGroupId: !GetAtt EfsSecurityGroup.GroupId
+      Description: NFS to the Ramos data filesystem.
+
+  # ===========================================================================
+  # Cluster, task, service
+  # ===========================================================================
+
+  Cluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: !Sub "${ProjectName}-cluster"
+      ClusterSettings: [{Name: containerInsights, Value: enabled}]
+      Configuration:
+        ExecuteCommandConfiguration:
+          KmsKeyId: !Ref EncryptionKeyArn
+          Logging: OVERRIDE
+          LogConfiguration:
+            CloudWatchLogGroupName: !Ref ExecLogGroup
+            CloudWatchEncryptionEnabled: true
+
+  TaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Condition: HasImage
+    Properties:
+      Family: !Ref ProjectName
+      NetworkMode: awsvpc
+      RequiresCompatibilities: [FARGATE]
+      Cpu: !Ref TaskCpu
+      Memory: !Ref TaskMemory
+      ExecutionRoleArn: !GetAtt ExecutionRole.Arn
+      TaskRoleArn: !GetAtt TaskRole.Arn
+      RuntimePlatform:
+        CpuArchitecture: !Ref CpuArchitecture
+        OperatingSystemFamily: LINUX
+      # TWO WRITABLE VOLUMES, AND THE ROOT FILESYSTEM STAYS READ-ONLY.
+      #
+      # A Fargate volume with a name and no configuration is an empty writable
+      # volume backed by the task's ephemeral storage. That is what makes
+      # `ReadonlyRootFilesystem: true` survivable rather than merely strict.
+      #
+      # ramos-tmp -> /tmp
+      #   Starlette's multipart parser spools an upload to a real temp file
+      #   above `spool_max_size` (1 MiB, starlette 1.6.0), and the A' workbook
+      #   upload accepts up to MAX_UPLOAD_BYTES = 8 MiB. This workspace's own
+      #   master is 25 KB so it stays in memory, but a 500-security universe
+      #   (MAX_UNIVERSE) would not, and the failure is an OSError surfacing as
+      #   "That upload could not be read" on the one emergency path.
+      #
+      # ramos-data -> /var/lib/ramos/data (RAMOS_DATA_DIR)
+      #   EFS when A' is enabled, ephemeral otherwise. Ephemeral is correct for
+      #   Option C -- the file need not survive -- but it must be WRITABLE, not
+      #   absent: `workbook.save()` calls mkdir before the try block that makes
+      #   an OSError into WorkbookLocked, so an unwritable path raises a bare
+      #   OSError rather than degrading the way this template used to claim.
+      Volumes: !If
+        - HasEfs
+        - - Name: ramos-tmp
+          - Name: ramos-data
+            EFSVolumeConfiguration:
+              FilesystemId: !Ref FileSystem
+              TransitEncryption: ENABLED
+              AuthorizationConfig:
+                AccessPointId: !Ref AccessPoint
+                IAM: DISABLED
+        - - Name: ramos-tmp
+          - Name: ramos-data
+
+      ContainerDefinitions:
+
+        # ------------------------------------------------------------- Ramos
+        - Name: ramos
+          Image: !Sub "${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${ProjectName}@${ImageDigest}"
+          Essential: true
+          # Read-only root, EXCEPT when ECS Exec is enabled -- see
+          # EnableExecuteCommand. The SSM agent cannot run on a read-only root
+          # filesystem and AWS says so outright, so the two are one decision
+          # rather than two settings that can contradict each other.
+          #
+          # The image compiles its bytecode at build time for exactly this
+          # reason -- CPython does not error on an unwritable __pycache__, it
+          # silently recompiles every module on every start.
+          ReadonlyRootFilesystem: !If [HasExec, false, true]
+          User: "10001:10001"
+          LinuxParameters:
+            Capabilities: {Drop: [ALL]}
+            InitProcessEnabled: true
+          PortMappings: [{ContainerPort: 8000, Protocol: tcp}]
+          # Longer than the ECS default of 30s. A batch export of every active
+          # model is measured in tens of seconds, and the default would SIGKILL
+          # one mid-flight on every deploy -- a regression the EC2 deployment
+          # does not have.
+          StopTimeout: 120
+          # Unconditional. The data volume is EFS or ephemeral depending on
+          # EnableEfs, but it is always mounted and always writable -- the
+          # difference is whether it survives the task, never whether the
+          # application can write to it.
+          MountPoints:
+            - {SourceVolume: ramos-tmp, ContainerPath: /tmp, ReadOnly: false}
+            - {SourceVolume: ramos-data, ContainerPath: /var/lib/ramos/data, ReadOnly: false}
+          Environment:
+            - {Name: RAMOS_ENV, Value: production}
+            - {Name: RAMOS_ALLOWED_HOSTS, Value: !Ref PublicHostname}
+            # cloudflared overwrites this header at the edge, so it cannot
+            # carry a caller-supplied value. That is true ONLY while the tunnel
+            # is the sole ingress -- put an ALB in front and this becomes a
+            # login-throttle bypass, because an ALB does not overwrite it.
+            - {Name: RAMOS_CLIENT_IP_HEADER, Value: cf-connecting-ip}
+            - {Name: RAMOS_TRUST_FORWARDED_FOR, Value: "0"}
+            - {Name: RAMOS_COOKIE_SAMESITE, Value: lax}
+            # Staged, matching production.env.example. A year with
+            # includeSubDomains from the first deploy is a year-long commitment
+            # made before anyone has confirmed HTTPS is stable on the final
+            # domain -- and it is not revocable by turning the header off,
+            # because browsers have already cached it. Raise both after a
+            # settled period.
+            - {Name: RAMOS_HSTS_MAX_AGE, Value: "86400"}
+            - {Name: RAMOS_HSTS_INCLUDE_SUBDOMAINS, Value: "0"}
+            - {Name: RAMOS_EXPOSE_DOCS, Value: "0"}
+            - {Name: RAMOS_USE_OS_TRUSTSTORE, Value: "1"}
+            - {Name: RAMOS_DATA_DIR, Value: /var/lib/ramos/data}
+          Secrets:
+            # `valueFrom` takes an SSM Parameter ARN or a Secrets Manager ARN --
+            # the same field either way, which is why the platform choice does
+            # not change this template.
+            #
+            # NEVER also declared in Environment above: ECS resolves `secrets`
+            # after `environment`, so a duplicate silently wins and the
+            # plaintext one is what shows in the console.
+            - {Name: RAMOS_SESSION_SECRET, ValueFrom: !Ref SessionSecretArn}
+            - {Name: DATABASE_URL, ValueFrom: !Ref DatabaseUrlArn}
+            - {Name: UW_API_KEY, ValueFrom: !Ref VendorApiKeyArn}
+          HealthCheck:
+            # Sends a Host the middleware accepts, read from
+            # RAMOS_ALLOWED_HOSTS itself. `curl localhost` would get 421 -- the
+            # host check runs before routing, and /api/health is no exception.
+            Command: ["CMD", "python", "/app/deploy/aws/fargate/healthcheck.py"]
+            Interval: 30
+            Timeout: 10
+            Retries: 3
+            StartPeriod: 60
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref AppLogGroup
+              awslogs-region: !Ref "AWS::Region"
+              awslogs-stream-prefix: ramos
+
+        # ------------------------------------------------------ cloudflared
+        - Name: cloudflared
+          Image: !Ref CloudflaredImage
+          Essential: true
+          ReadonlyRootFilesystem: true
+          User: "65532:65532"
+          LinuxParameters:
+            Capabilities: {Drop: [ALL]}
+          # `run` with the token on stdin-equivalent: the token is a secret and
+          # is injected, never baked into an image and never on the command
+          # line, where `ps` and the ECS console would both show it.
+          Command: ["tunnel", "--no-autoupdate", "--metrics", "0.0.0.0:20241", "run"]
+          Secrets:
+            - {Name: TUNNEL_TOKEN, ValueFrom: !Ref TunnelTokenArn}
+          # It reaches Ramos over the loopback interface they share. AWS
+          # documents this for awsvpc: "all containers in a task are
+          # addressable by the IP addresses of the ENI, and they can
+          # communicate with each other over the localhost interface."
+          #
+          # DependsOn is not a readiness gate for correctness -- cloudflared
+          # retries -- but starting it after Ramos is healthy avoids a window
+          # where the tunnel is up and every request 502s.
+          DependsOn:
+            - {ContainerName: ramos, Condition: HEALTHY}
+          StopTimeout: 30
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref TunnelLogGroup
+              awslogs-region: !Ref "AWS::Region"
+              awslogs-stream-prefix: cloudflared
+
+  Service:
+    Type: AWS::ECS::Service
+    Condition: HasImage
+    Properties:
+      ServiceName: !Ref ProjectName
+      Cluster: !Ref Cluster
+      TaskDefinition: !Ref TaskDefinition
+      DesiredCount: !Ref DesiredCount
+      LaunchType: FARGATE
+      PlatformVersion: LATEST
+      # No LoadBalancers block, and no ServiceRegistries. There is no target
+      # group, no listener and no discovery namespace -- the sidecar reaches
+      # the app inside the task, and Cloudflare reaches the sidecar outbound.
+      # Adding a load balancer here is what would create a second, non-Access
+      # route to the application.
+      # Off by default, and it carries the root filesystem with it. See the
+      # EnableExecuteCommand parameter.
+      EnableExecuteCommand: !Ref EnableExecuteCommand
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          # ENFORCED, NOT DOCUMENTED. EFS mount targets are per availability
+          # zone and this template creates exactly one, in the first subnet. A
+          # task placed anywhere else could not mount the filesystem and would
+          # never start -- so with EFS on, the service is pinned to the subnet
+          # that has the mount target instead of being trusted to be given one
+          # subnet. A comment saying "pass exactly one subnet" is advice; this
+          # is the same rule the scheduler cannot violate.
+          #
+          # The cost is single-AZ placement while A' is enabled, which is what
+          # a single mount target already meant. Without EFS every subnet is
+          # used and the service spreads normally.
+          Subnets: !If
+            - HasEfs
+            - [!Select [0, !Ref TaskSubnetIds]]
+            - !Ref TaskSubnetIds
+          SecurityGroups: [!GetAtt TaskSecurityGroup.GroupId]
+          # ENABLED because the tasks sit in the base stack's public subnet and
+          # need outbound reach to Cloudflare, ECR, Secrets Manager, CloudWatch
+          # and the vendor API. The security group has no inbound rule, so a
+          # routable address is not a reachable one -- the same trade the EC2
+          # design made, and for the same reason: a NAT Gateway is roughly ten
+          # times the cost for outbound-only traffic.
+          #
+          # In a private subnet set this to DISABLED and add a NAT Gateway.
+          AssignPublicIp: ENABLED
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 100
+        MaximumPercent: 200
+        # systemd's StartLimitBurst=5 had no ECS equivalent, and without this
+        # a crash-looping task restarts forever while the service reports
+        # "deploying". The circuit breaker is what replaces it.
+        DeploymentCircuitBreaker: {Enable: true, Rollback: true}
+      PropagateTags: SERVICE
+      Tags: [{Key: Name, Value: !Ref ProjectName}]
+
+Outputs:
+
+  RepositoryUri:
+    Description: Push images here.
+    Value: !GetAtt Repository.RepositoryUri
+
+  ClusterName:
+    Value: !Ref Cluster
+
+  TaskSecurityGroupId:
+    Value: !GetAtt TaskSecurityGroup.GroupId
+
+  LogGroup:
+    Value: !Ref AppLogGroup
+
+  FileSystemId:
+    Condition: HasEfs
+    Description: Only when EnableEfs=true, i.e. when A' is to remain available.
+    Value: !Ref FileSystem

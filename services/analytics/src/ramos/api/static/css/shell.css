@@ -185,8 +185,8 @@
    already correct there and a parallel one would drift.
 
    It sits BELOW the global rows rather than replacing them. A drill-in that
-   hides Models, Clients, Discovery and Reports makes every cross-navigation a
-   round trip through the model list. */
+   hides Models, Discovery and Reports makes every cross-navigation a round trip
+   through the model list. */
 .ws-nav {
   flex: 1 1 auto;
   min-height: 0;

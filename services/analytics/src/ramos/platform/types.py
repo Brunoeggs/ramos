@@ -72,8 +72,15 @@ class Permission(str, Enum):
 
     PORTFOLIO_READ = "portfolio.read"
     PORTFOLIO_WRITE = "portfolio.write"
-    CLIENT_READ = "client.read"
-    CLIENT_WRITE = "client.write"
+    #: Store an investor's questionnaire answers (Phase 5, Alignment).
+    #:
+    #: Named `client.write` until the Clients feature was removed, which is what
+    #: made the misnomer visible: it never gated a client record. Its only two
+    #: consumers are `POST /alignment` and `POST /api/investor/questionnaire`,
+    #: both of which write a `risk_profile` row whose `subject_type` is always
+    #: `user`. Renamed rather than deleted, because deleting it would have taken
+    #: Alignment's write path with it.
+    INVESTOR_PROFILE_WRITE = "investor_profile.write"
     ANALYTICS_READ = "analytics.read"
     SNAPSHOT_CREATE = "snapshot.create"
     REPORT_READ = "report.read"
@@ -154,7 +161,6 @@ class Permission(str, Enum):
 _VIEWER: frozenset[Permission] = frozenset(
     {
         Permission.PORTFOLIO_READ,
-        Permission.CLIENT_READ,
         Permission.ANALYTICS_READ,
         Permission.REPORT_READ,
         Permission.MONITORING_READ,
@@ -167,7 +173,7 @@ _VIEWER: frozenset[Permission] = frozenset(
 _MEMBER: frozenset[Permission] = _VIEWER | frozenset(
     {
         Permission.PORTFOLIO_WRITE,
-        Permission.CLIENT_WRITE,
+        Permission.INVESTOR_PROFILE_WRITE,
         Permission.SNAPSHOT_CREATE,
         Permission.REPORT_GENERATE,
         Permission.MONITORING_WRITE,

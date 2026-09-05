@@ -244,9 +244,6 @@ SECTIONS: tuple[NavGroup, ...] = (
         "",
         (
             NavItem("models", "Models", "/models", "layers"),
-            NavItem("clients", "Clients", "/clients", "users", "planned", "Phase 10",
-                "The household and the people in it, the models they hold, and the "
-                "conversations attached to each."),
             NavItem("discovery", "Discovery", "/discovery", "search"),
             NavItem("reports", "Reports", "/reports", "doc"),
         ),
@@ -1645,7 +1642,7 @@ def data_control() -> str:
     it being an action rather than a read.
 
     Outside a workspace this renders nothing. There is no model to be current
-    about on the Clients list, and a refresh button with no scope is a button that
+    about on a root screen, and a refresh button with no scope is a button that
     has to guess.
     """
     ws = workspace.active()

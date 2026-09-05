@@ -47,7 +47,6 @@ def test_an_advisor_can_read_the_things_the_brief_lists() -> None:
     """"Can view permitted model information" -- every read the screens need."""
     for permission in (
         P.PORTFOLIO_READ,
-        P.CLIENT_READ,
         P.ANALYTICS_READ,
         P.REPORT_READ,
         P.MONITORING_READ,
@@ -78,7 +77,7 @@ def test_an_advisor_cannot_modify_holdings_or_weights() -> None:
         P.REPORT_GENERATE,
         P.TRANSITION_WRITE,
         P.MONITORING_WRITE,
-        P.CLIENT_WRITE,
+        P.INVESTOR_PROFILE_WRITE,
         P.SECURITY_ONBOARD,
     ):
         assert permission not in held(ADVISOR), (
@@ -139,9 +138,11 @@ def test_the_only_write_an_advisor_shares_is_the_workbook_export() -> None:
     is the point. Read permissions are enumerated here so that adding one is a
     deliberate edit to this list rather than a silent widening.
     """
+    # CLIENT_READ was here until the Clients feature was removed. It gated
+    # exactly one route, GET /clients, and nothing else consulted it -- so it
+    # left with the route rather than being re-pointed at something.
     reads = {
         P.PORTFOLIO_READ,
-        P.CLIENT_READ,
         P.ANALYTICS_READ,
         P.REPORT_READ,
         P.MONITORING_READ,
@@ -230,7 +231,8 @@ def test_an_agent_key_can_reach_nothing_but_enrichment() -> None:
     granted = SCOPE_PERMISSIONS[Scope.ENRICHMENT_SYNC]
     assert granted == frozenset({P.ENRICHMENT_SYNC})
     for forbidden in (
-        P.PORTFOLIO_READ, P.PORTFOLIO_WRITE, P.CLIENT_READ, P.ANALYTICS_READ,
+        P.PORTFOLIO_READ, P.PORTFOLIO_WRITE, P.INVESTOR_PROFILE_WRITE,
+        P.ANALYTICS_READ,
         P.REPORT_READ, P.WORKBOOK_EXPORT, P.USER_MANAGE, P.APIKEY_MANAGE,
     ):
         assert forbidden not in granted, f"the agent scope grants {forbidden.value}"

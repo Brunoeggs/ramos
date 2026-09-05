@@ -156,15 +156,17 @@ def active_model(client, securities):
 # ==================================================== the global navigation
 
 
-def test_the_root_navigation_is_four_destinations_and_a_platform_row():
+def test_the_root_navigation_is_three_destinations_and_a_platform_row():
     """The whole point of the phase, asserted as a list.
 
-    Twenty-two root destinations became five. If a later change adds a sixth
-    without a decision, this fails rather than the navigation quietly growing back
-    into what it was.
+    Twenty-two root destinations became five, and five became four when Clients
+    was removed. Still an equality rather than a subset: if a later change adds a
+    fifth without a decision, this fails rather than the navigation quietly
+    growing back into what it was -- and that is exactly how a Clients row would
+    return.
     """
     keys = [item.key for group in d.SECTIONS for item in group.items]
-    assert keys == ["models", "clients", "discovery", "reports", "platform"], keys
+    assert keys == ["models", "discovery", "reports", "platform"], keys
 
 
 def test_no_analytical_screen_is_reachable_from_the_root_navigation():
@@ -178,7 +180,7 @@ def test_no_analytical_screen_is_reachable_from_the_root_navigation():
         "/analytics", "/benchmarks", "/risk", "/alignment", "/scenarios",
         "/options", "/monitoring", "/transition", "/projection", "/strategies",
         "/portfolios", "/import", "/data-spine", "/admin/users", "/admin/keys",
-        "/admin/audit", "/settings", "/activity", "/accounts",
+        "/admin/audit", "/settings", "/activity", "/accounts", "/clients",
     ):
         assert gone not in hrefs, f"{gone} is back in the root navigation"
 
@@ -190,9 +192,15 @@ def test_every_old_navigation_destination_still_answers(client):
     because several of these are now redirects to their canonical model route; a
     4xx or 5xx is not.
     """
+    # `/clients` and `/accounts` are deliberately NOT here. They are the one
+    # pre-Phase-9 pair that no longer answers, because the Clients feature was
+    # removed for compliance rather than relocated -- so a 404 is the correct
+    # result and this test, which reads 4xx as a dead link, would call it a
+    # regression. Their removal is asserted positively in
+    # test_no_clients_feature.py instead of being a hole in this list.
     old = [
         "/", "/activity", "/portfolios", "/import", "/transition", "/strategies",
-        "/clients", "/accounts", "/alignment", "/projection", "/analytics",
+        "/alignment", "/projection", "/analytics",
         "/benchmarks", "/risk", "/options", "/scenarios", "/monitoring",
         "/reports", "/data-spine", "/settings",
     ]

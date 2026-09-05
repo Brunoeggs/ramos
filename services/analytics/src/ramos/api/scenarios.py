@@ -1353,7 +1353,35 @@ def scenarios_screen(
                     # The comparison is additive. The scenario's own figures and
                     # its per-security detail are computed above and do not
                     # depend on it, so losing the chart must not lose the screen.
-                    log.warning("scenarios: comparison failed: %s", exc)
+                    #
+                    # WITH THE TRACEBACK, AND WITH WHAT WAS BEING BUILT.
+                    #
+                    # This logged `%s` of the exception and nothing else, which
+                    # is how a `TypeError: 'Query' object is not iterable` --
+                    # raised on the first line of `replay_comparison`, on every
+                    # workspace request, for a year -- left no evidence anywhere
+                    # except the words "(TypeError)" rendered into the sentence
+                    # below. Reasoning from a type name produces plausible
+                    # candidates and every one of them was wrong; the fault was
+                    # a missing parameter one frame above the engine.
+                    #
+                    # What is caught is deliberately unchanged. Narrowing it
+                    # would put the scenario's own figures behind the chart's
+                    # reliability, which is the coupling this handler exists to
+                    # break. What changes is that the next one is diagnosable.
+                    # `%r` of the value itself, never `list(benchmark)`: the
+                    # failure this handler was blind to was *caused* by that
+                    # value not being iterable, so a log line that iterates it
+                    # would raise inside the except block and turn a contained
+                    # failure into a 500. A repr always succeeds, and in that
+                    # case it is also the single most useful thing on the line.
+                    log.exception(
+                        "scenarios: comparison failed for model=%s scenario=%s "
+                        "benchmarks=%r",
+                        chosen,
+                        definition.key,
+                        benchmark,
+                    )
                     comparison = {
                         "refused": (
                             f"The comparison could not be built "

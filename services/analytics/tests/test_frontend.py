@@ -34,7 +34,6 @@ from fastapi.testclient import TestClient  # noqa: E402
 from ramos.api import design as d  # noqa: E402
 from ramos.api.app import app  # noqa: E402
 from tests.authenticated import signed_in  # noqa: E402
-from ramos.api.sections import PLANNED  # noqa: E402
 
 
 @pytest.fixture(scope="module")
@@ -66,8 +65,6 @@ SCREENS = [
     "/projection",
     "/alignment",
     "/strategies",
-    "/clients",
-    "/accounts",
     "/activity",
 ]
 
@@ -161,12 +158,19 @@ def test_planned_sections_say_so_rather_than_faking_a_screen(client):
         for item in group.items
         if item.state == "planned"
     ]
-    assert planned, "the navigation should anticipate the platform"
-
+    # There are none today. Clients and Accounts were the only two, and the
+    # Clients removal took both -- so the assertion that USED to stand here,
+    # `assert planned, "the navigation should anticipate the platform"`, was
+    # asserting a product fact that is no longer true and would now fail for the
+    # right reason at the wrong place. What it was protecting is kept: the rule
+    # below still binds the moment anybody marks a section planned again, which
+    # is the only time it has anything to say.
+    #
+    # That no section is planned *right now* is asserted where it belongs, in
+    # test_no_clients_feature.py, against the routes rather than the rail.
     for item in planned:
         assert item.phase, f"{item.key} is planned but names no phase"
         assert item.intent, f"{item.key} is planned but does not say what it will do"
-        assert item.key in PLANNED, f"{item.key} is in the rail with no destination content"
 
         html = client.get(item.href).text
         assert "not built yet" in html, f"{item.href} does not say it is unbuilt"
@@ -190,7 +194,10 @@ ROADMAP = {
     7: "Deliverables",
     8: "Platform hardening",
     9: "Model workspace",
-    10: "Clients",
+    # Phase 10 was "Clients & accounts". It was removed from
+    # docs/architecture.html together with the feature, because a roadmap that
+    # still advertises a capability the product deliberately does not have is a
+    # claim, not a record -- and that document is served by a live route.
 }
 
 
@@ -282,30 +289,27 @@ def test_a_built_phase_is_not_still_advertised_as_planned():
     )
 
 
-def test_planned_content_and_the_rail_cannot_drift(client):
-    """Both directions: content without a nav entry is unreachable, a nav entry
-    without content is a 500 waiting to happen."""
-    keys = {
-        item.key
+def test_a_planned_rail_entry_answers_and_says_it_is_unbuilt(client):
+    """A nav entry with nowhere to go is a 500 waiting to happen.
+
+    This was a two-directional check against `sections.PLANNED`, the content map
+    behind the placeholder screens. That map is gone -- it held exactly Clients
+    and Accounts, and both went with the Clients removal -- so the direction it
+    protected ("content that no rail entry reaches") has no subject and cannot be
+    written. The direction that still means something is this one, and it binds
+    against whatever the rail actually claims rather than against a second list
+    that could disagree with it.
+    """
+    for item in (
+        item
         for group in d.SECTIONS
         for item in group.items
         if item.state == "planned"
-    }
-    orphan_rail = keys - set(PLANNED)
-    assert not orphan_rail, (
-        f"rail entries marked planned with no content: {sorted(orphan_rail)}"
-    )
-
-    # Phase 9: Accounts is reached through Clients — the record it hangs off —
-    # rather than from a root-level rail row, so set equality with the rail would
-    # force it back into the root navigation to satisfy a test. The invariant the
-    # equality was protecting is the one checked here: no planned content is
-    # orphaned, and none of it fakes a finished screen.
-    for key in PLANNED:
-        resp = client.get(f"/{key}")
-        assert resp.status_code == 200, f"/{key} has content but does not answer"
+    ):
+        resp = client.get(item.href)
+        assert resp.status_code == 200, f"{item.href} is in the rail but does not answer"
         assert "not built" in resp.text.lower(), (
-            f"/{key} is declared planned but its screen does not say so"
+            f"{item.href} is declared planned but its screen does not say so"
         )
 
 
@@ -337,7 +341,7 @@ def test_the_current_section_is_marked_on_every_screen(client):
     for route in (
         "/", "/data-spine", "/portfolios", "/import", "/settings",
         "/analytics", "/benchmarks", "/models", "/discovery", "/platform",
-        "/platform/overview", "/reports", "/activity", "/clients", "/accounts",
+        "/platform/overview", "/reports", "/activity",
     ):
         html = client.get(route).text
         assert _current_markers(html, "rail-body") == 1, (
