@@ -79,6 +79,7 @@ from ramos.scenarios.engine import replay_findings, run_shock, run_stress
 from ramos.scenarios.types import (
     MINIMUM_GROSS_COVERAGE,
     Coverage,
+    ExclusionReason,
     HistoricalReplay,
     HoldingCoverage,
     ImmediateShock,
@@ -99,6 +100,95 @@ log = logging.getLogger(__name__)
 # =================================================================== coverage
 
 
+def _why_uncovered(
+    *,
+    listed_on: date | None,
+    delisted_on: date | None,
+    first_stored: date | None,
+    last_stored: date | None,
+    start: date,
+) -> dict[str, Any]:
+    """The cause of an absence, claimed only where the evidence supports it.
+
+    Four outcomes, in the order they can be established:
+
+    1. **Not yet listed.** The security's own listing date falls after the window
+       opened, so it did not exist to be replayed. This is the only case in which
+       "had not yet listed" is a true sentence, and the date is quoted so a reader
+       can check it.
+    2. **Delisted.** Its `delisting_date` is before the window opened.
+    3. **History ends before the window.** It was listed in time, and the series
+       Ramos holds stops before the window starts. Deliberately NOT reported as a
+       data gap: a series that stops and a security that stopped trading look the
+       same from here, and `delisting_date` is populated far less reliably than
+       `ipo_date`, so claiming "we are missing this" would be the same kind of
+       overclaim this function exists to remove.
+    4. **No stored history.** It was listed in time and the history Ramos holds
+       begins after the window. THAT one is a gap in this system rather than a
+       fact about the security, and the distinction matters because it is fixable
+       by ingesting data.
+    5. **Undetermined.** No listing date on file. The holding is still excluded;
+       the decision never needed a cause. What changes is that no cause is
+       invented for it.
+
+    Order matters: the listing tests come first because they are facts about the
+    security, and the stored-range tests after, because they are facts about
+    Ramos.
+
+    T-Mobile is why this function exists. `ipo_date` 2007-04-19, a GFC window
+    opening 2007-10-09, and an earliest stored bar of 2013-05-01: case 3, reported
+    for years as case 1.
+    """
+    if listed_on is not None and listed_on > start:
+        return {
+            "reason_code": ExclusionReason.NOT_YET_LISTED,
+            "reason": (
+                f"Listed {listed_on.isoformat()}, after this window opened on "
+                f"{start.isoformat()}, so there is nothing to replay."
+            ),
+        }
+    if delisted_on is not None and delisted_on < start:
+        return {
+            "reason_code": ExclusionReason.DELISTED,
+            "reason": (
+                f"Delisted {delisted_on.isoformat()}, before this window opened "
+                f"on {start.isoformat()}."
+            ),
+        }
+    if listed_on is not None:
+        if last_stored is not None and last_stored < start:
+            return {
+                "reason_code": ExclusionReason.HISTORY_ENDS_BEFORE_WINDOW,
+                "reason": (
+                    f"Listed {listed_on.isoformat()}, and the last bar held for "
+                    f"it is {last_stored.isoformat()}, before this window opened "
+                    f"on {start.isoformat()}. Nothing on file says whether it "
+                    f"stopped trading or the history simply ends there."
+                ),
+            }
+        held = (
+            f" The earliest bar held for it is {first_stored.isoformat()}."
+            if first_stored is not None
+            else " No price history is stored for it at all."
+        )
+        return {
+            "reason_code": ExclusionReason.NO_STORED_HISTORY,
+            "reason": (
+                f"Listed {listed_on.isoformat()}, so it was trading over this "
+                f"window, but no stored history covers it.{held} This is a gap in "
+                f"Ramos's data rather than a fact about the security."
+            ),
+        }
+    return {
+        "reason_code": ExclusionReason.UNDETERMINED,
+        "reason": (
+            "No stored session inside this window, and no listing date on file "
+            "to say why. The holding is left out of the figures rather than "
+            "given a return it did not have."
+        ),
+    }
+
+
 def _coverage(
     conn: Any,
     weights: Mapping[str, float],
@@ -110,6 +200,18 @@ def _coverage(
     """Which holdings the window can speak for, and how many sessions it holds."""
     stored = scenario_store.window_coverage(conn, weights.keys(), start=start, end=end)
     spine = scenario_store.sessions_in(conn, start=start, end=end)
+    # WHY a holding is missing, read from the security master rather than assumed.
+    # The coverage decision below does not use this and does not depend on it --
+    # `stored` alone still decides covered/uncovered, and the arithmetic is
+    # untouched. This only answers "why", which the screen was previously
+    # answering on its own with a single guess applied to every case.
+    #
+    # Only asked when something is actually missing. `_coverage` runs for every
+    # subject of every replay -- the model and each benchmark -- and the common
+    # case is a fully covered book, where this query's result would be built and
+    # never read.
+    missing = [t for t in weights if t not in stored]
+    evidence = scenario_store.listing_evidence(conn, missing) if missing else {}
 
     holdings: list[HoldingCoverage] = []
     net_covered = gross_covered = 0.0
@@ -121,15 +223,23 @@ def _coverage(
         gross_total += abs(weight)
         found = stored.get(ticker)
         if found is None:
+            listed_on, delisted_on, first_stored, last_stored = evidence.get(
+                ticker, (None, None, None, None)
+            )
             holdings.append(
                 HoldingCoverage(
                     ticker=ticker,
                     weight=weight,
                     covered=False,
-                    reason=(
-                        "No stored session inside this window. The holding is left "
-                        "out of the figures rather than given a return it did not "
-                        "have."
+                    listed_on=listed_on,
+                    first_stored=first_stored,
+                    last_stored=last_stored,
+                    **_why_uncovered(
+                        listed_on=listed_on,
+                        delisted_on=delisted_on,
+                        first_stored=first_stored,
+                        last_stored=last_stored,
+                        start=start,
                     ),
                 )
             )
@@ -1138,18 +1248,41 @@ def _subject_line(
         "volatility": result.volatility,
         "coverage_gross": result.coverage.gross_share,
         "coverage_net": result.coverage.net_share,
-        # **The holdings to blame, largest first.**
+        # **The holdings to blame, largest first, each with its own cause.**
         #
         # §1 of the brief asks for these by name, and the ordering is the reason
-        # they are useful: "CLIP, NVDY, EGGQ, EGGS and EGGY had not yet listed" is
-        # actionable where "28% coverage" alone is not. Sorted by the weight the
-        # coverage arithmetic itself used -- `abs`, because a short leg's absence
-        # costs the replay exactly as much as a long one's.
+        # they are useful: naming the holdings is actionable where "28% coverage"
+        # alone is not. Sorted by the weight the coverage arithmetic itself used
+        # -- `abs`, because a short leg's absence costs the replay exactly as much
+        # as a long one's.
+        #
+        # THE REASON TRAVELS WITH THE TICKER, and it did not used to. This carried
+        # bare ticker strings, so the screen had nothing to render but a single
+        # sentence covering all of them -- and the sentence it chose,
+        # "had not yet listed", was a causal claim the engine never made. For
+        # T-Mobile it was false: `ipo_date` 2007-04-19 against a window opening
+        # 2007-10-09. `_why_uncovered` establishes the cause per holding from the
+        # security master; this stops the screen having to guess one.
         #
         # Capped at eight. Past that the sentence stops being a sentence, and the
         # per-holding coverage table further down the screen carries the rest.
         "late_holdings": [
             h.ticker
+            for h in sorted(
+                result.coverage.uncovered,
+                key=lambda h: abs(h.weight),
+                reverse=True,
+            )[:8]
+        ],
+        "late_reasons": [
+            {
+                "ticker": h.ticker,
+                "reason_code": h.reason_code.value if h.reason_code else None,
+                "reason": h.reason,
+                "listed_on": h.listed_on.isoformat() if h.listed_on else None,
+                "first_stored": h.first_stored.isoformat() if h.first_stored else None,
+                "last_stored": h.last_stored.isoformat() if h.last_stored else None,
+            }
             for h in sorted(
                 result.coverage.uncovered,
                 key=lambda h: abs(h.weight),

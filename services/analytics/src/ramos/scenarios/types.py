@@ -146,6 +146,47 @@ MINIMUM_GROSS_COVERAGE = 0.80
 COMPLETE_COVERAGE = 0.999
 
 
+class ExclusionReason(str, Enum):
+    """WHY a holding could not be replayed -- as a fact, not as a guess.
+
+    The coverage DECISION has always been sound: a holding with no stored session
+    inside the window cannot be replayed, whatever the cause. What was wrong was
+    the screen's explanation of it. Every uncovered holding was rendered as
+    "had not yet listed", a causal claim nothing had established, and it was
+    demonstrably false for at least one real holding: T-Mobile carries
+    `ipo_date` 2007-04-19 against a GFC window opening 2007-10-09, and its
+    earliest stored bar is 2013-05-01. It existed; Ramos has no history for it.
+
+    Those are different problems with different remedies -- one is a fact about
+    the security, the other is a gap somebody could fill -- and reporting the
+    second as the first tells an operator there is nothing to fix.
+
+    A cause is only ever claimed from evidence this system holds. Where the
+    security master says nothing, `UNDETERMINED` says so rather than picking the
+    likeliest story.
+    """
+
+    #: The security did not exist at the window's start -- its own listing date
+    #: says so. The one case where "had not yet listed" is a true sentence.
+    NOT_YET_LISTED = "not_yet_listed"
+    #: It had already stopped trading before the window opened.
+    DELISTED = "delisted"
+    #: It was listed in time, and the history Ramos holds STARTS after the
+    #: window. A data gap, not a fact about the security.
+    NO_STORED_HISTORY = "no_stored_history"
+    #: It was listed in time, and the history Ramos holds ENDS before the window.
+    #:
+    #: Deliberately not folded into NO_STORED_HISTORY, which asserts "a gap in
+    #: this system's data" -- true when history begins late, an overclaim when it
+    #: stops early. A series that stops and a security that stopped trading look
+    #: identical from here, and `delisting_date` is populated far less reliably
+    #: than `ipo_date`, so this says what is known and no more.
+    HISTORY_ENDS_BEFORE_WINDOW = "history_ends_before_window"
+    #: No listing date on file, so no cause can be established. The holding is
+    #: still excluded -- the decision does not depend on knowing why.
+    UNDETERMINED = "undetermined"
+
+
 @dataclass(frozen=True, slots=True)
 class HoldingCoverage:
     """Whether one holding can be replayed over a window, and what it weighs."""
@@ -157,6 +198,18 @@ class HoldingCoverage:
     last_session: date | None = None
     sessions: int = 0
     reason: str = ""
+    #: Set only when `covered` is false. Structured so the screen groups by cause
+    #: instead of re-deriving one from prose.
+    reason_code: ExclusionReason | None = None
+    #: The listing date the cause was read from, when there was one.
+    listed_on: date | None = None
+    #: The earliest bar Ramos holds for this security, at any date. What makes
+    #: "it existed and we have no history" checkable rather than asserted.
+    first_stored: date | None = None
+    #: The latest bar Ramos holds. Carried for the same reason as `first_stored`:
+    #: a series that ENDS before the window is a different situation from one
+    #: that begins after it, and without this the two were reported alike.
+    last_stored: date | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -167,6 +220,10 @@ class HoldingCoverage:
             "last_session": self.last_session.isoformat() if self.last_session else None,
             "sessions": self.sessions,
             "reason": self.reason,
+            "reason_code": self.reason_code.value if self.reason_code else None,
+            "listed_on": self.listed_on.isoformat() if self.listed_on else None,
+            "first_stored": self.first_stored.isoformat() if self.first_stored else None,
+            "last_stored": self.last_stored.isoformat() if self.last_stored else None,
         }
 
 

@@ -29,6 +29,50 @@ _KIND_FOR_STORAGE = {
 }
 
 
+def listing_evidence(
+    conn: Any,
+    tickers: Iterable[str],
+) -> dict[str, tuple[date | None, date | None, date | None, date | None]]:
+    """What the security master knows about when each ticker could have traded.
+
+    Returns `(listed_on, delisted_on, first_stored_bar, last_stored_bar)` per
+    ticker, all nullable, none of them window-scoped.
+
+    THIS EXISTS TO STOP THE SCREEN GUESSING A CAUSE. `window_coverage` answers
+    "are there bars in this window", which is the only question the coverage
+    DECISION needs. It is not enough to say WHY there are none, and the screen was
+    saying why anyway -- every uncovered holding was reported as "had not yet
+    listed", which for T-Mobile was contradicted by this system's own
+    `ipo_date` of 2007-04-19 against a window opening 2007-10-09. Its first
+    stored bar is 2013-05-01: the security existed and Ramos has no history for
+    it, which is a different fact with a different remedy.
+
+    `ipo_date` before `inception_date` because the former is what the ingest
+    populates for a listed share and the latter is a fund's own inception; a
+    security may legitimately carry either, neither, or both.
+    """
+    wanted = sorted({t.strip().upper() for t in tickers if t and t.strip()})
+    if not wanted:
+        return {}
+
+    rows = conn.execute(
+        """
+        SELECT s.ticker,
+               COALESCE(s.ipo_date, s.inception_date),
+               s.delisting_date,
+               min(b.day),
+               max(b.day)
+        FROM security s
+        LEFT JOIN price_bar b
+               ON b.security_id = s.id AND b.session = 'r'
+        WHERE s.ticker = ANY(%s)
+        GROUP BY s.ticker, s.ipo_date, s.inception_date, s.delisting_date
+        """,
+        (wanted,),
+    ).fetchall()
+    return {r[0]: (r[1], r[2], r[3], r[4]) for r in rows}
+
+
 def window_coverage(
     conn: Any,
     tickers: Iterable[str],

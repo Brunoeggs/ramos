@@ -374,6 +374,103 @@ def _comparison_controls(
     )
 
 
+#: One sentence per cause, and every one of them is checkable against the
+#: security master. The order is "settled fact" first, then "gap in our data",
+#: then "we do not know" -- so a reader meets what cannot change before what can.
+_ABSENCE_PHRASING: tuple[tuple[str, str, str], ...] = (
+    (
+        "not_yet_listed",
+        "had not yet listed when this window opened, so {verb} be replayed.",
+        "had not yet listed when this window opened, so it cannot be replayed.",
+    ),
+    (
+        "delisted",
+        "had already stopped trading before this window opened.",
+        "had already stopped trading before this window opened.",
+    ),
+    (
+        "no_stored_history",
+        "were listed over this window, but Ramos holds no history covering it "
+        "— a gap in this system's data, not a fact about the securities.",
+        "was listed over this window, but Ramos holds no history covering it "
+        "— a gap in this system's data, not a fact about the security.",
+    ),
+    (
+        "history_ends_before_window",
+        "have no history on file after dates before this window opened; nothing "
+        "on file says whether they stopped trading or the history simply ends.",
+        "has no history on file after a date before this window opened; nothing "
+        "on file says whether it stopped trading or the history simply ends.",
+    ),
+    (
+        "undetermined",
+        "have no stored history in this window, and no listing date on file to "
+        "say why.",
+        "has no stored history in this window, and no listing date on file to "
+        "say why.",
+    ),
+)
+
+
+def _absence_sentences(
+    subject: Mapping[str, Any],
+    late: Sequence[Any],
+    more: str,
+) -> list[str]:
+    """The named holdings, grouped by why each one is missing.
+
+    Falls back to one cause-free sentence when the payload carries no reasons --
+    an older cached payload, or a caller that predates `late_reasons`. That
+    fallback deliberately does NOT say "had not yet listed": stating no cause is
+    honest where stating the wrong one is not.
+    """
+    reasons = subject.get("late_reasons") or []
+    by_code: dict[str, list[str]] = {}
+    for entry in reasons:
+        if not isinstance(entry, Mapping):
+            continue
+        code = str(entry.get("reason_code") or "undetermined")
+        by_code.setdefault(code, []).append(str(entry.get("ticker") or ""))
+
+    if not by_code:
+        return [
+            f'<p class="cov-line">{esc(_names([str(x) for x in late]))} '
+            f"{'has' if len(late) == 1 else 'have'} no stored history over this "
+            f"window, so {'it' if len(late) == 1 else 'they'} cannot be "
+            f"replayed.{more}</p>"
+        ]
+
+    out: list[str] = []
+    rendered: set[str] = set()
+    for code, plural, singular in _ABSENCE_PHRASING:
+        names = [t for t in by_code.get(code, []) if t]
+        if not names:
+            continue
+        rendered.update(names)
+        one = len(names) == 1
+        phrase = singular if one else plural
+        phrase = phrase.format(verb="it cannot" if one else "they cannot")
+        out.append(f'<p class="cov-line">{esc(_names(names))} {phrase}</p>')
+
+    # A reason code with no phrasing row must not make its holdings disappear.
+    # `_ABSENCE_PHRASING` is a second enumeration of `ExclusionReason`, and two
+    # enumerations of one vocabulary are how they come to disagree -- a fifth
+    # member added without a row here would silently shrink this paragraph while
+    # the coverage table below still listed the holding. A test pins the two
+    # together; this is what happens if it is ever bypassed.
+    leftover = [t for names in by_code.values() for t in names if t and t not in rendered]
+    if leftover:
+        out.append(
+            f'<p class="cov-line">{esc(_names(sorted(set(leftover))))} '
+            f"{'has' if len(set(leftover)) == 1 else 'have'} no stored history "
+            f"over this window.</p>"
+        )
+
+    if out and more:
+        out[-1] = out[-1][: -len("</p>")] + f"{more}</p>"
+    return out
+
+
 def _unavailable_subject(subject: Mapping[str, Any]) -> str:
     """A subject with no line, named, with its coverage and the holdings to blame.
 
@@ -382,9 +479,18 @@ def _unavailable_subject(subject: Mapping[str, Any]) -> str:
     coverage figure and the tickers turn "nothing here" into "this much of the
     book existed, and these are the holdings that did not".
 
-    **Nothing is normalized or proxied to fill the gap.** The holdings named below
-    had not listed; substituting an index for them would produce a line that looks
-    like a measurement and is not one.
+    **Nothing is normalized or proxied to fill the gap.** Substituting an index
+    for a missing holding would produce a line that looks like a measurement and
+    is not one.
+
+    **And the reason is now read rather than assumed.** This block used to say
+    every named holding "had not yet listed", which is a claim about the security
+    that the coverage engine never made and that was false for real holdings --
+    T-Mobile carries a listing date of 2007-04-19 against a GFC window opening
+    2007-10-09, and is missing because Ramos holds no history for it, not because
+    it did not exist. Those need different sentences because they need different
+    responses: one is a fact to accept, the other is a gap somebody can fill.
+    `_why_uncovered` establishes the cause per holding; this groups them.
     """
     gross = subject.get("coverage_gross")
     late = subject.get("late_holdings") or []
@@ -395,8 +501,6 @@ def _unavailable_subject(subject: Mapping[str, Any]) -> str:
             f"had history over this window.</p>"
         )
     if late:
-        names = _names([str(x) for x in late])
-        one = len(late) == 1
         # `late_total` is the true count and `late_holdings` is capped at eight.
         # Naming eight of eleven and stopping reads as "these are the holdings",
         # which is the same silent-truncation defect the ribbon diagram's own
@@ -407,10 +511,7 @@ def _unavailable_subject(subject: Mapping[str, Any]) -> str:
             if total > len(late)
             else ""
         )
-        lines.append(
-            f'<p class="cov-line">{esc(names)} had not yet listed, so '
-            f"{'it' if one else 'they'} cannot be replayed.{more}</p>"
-        )
+        lines.extend(_absence_sentences(subject, late, more))
     why = str(subject.get("why") or "")
     if why:
         lines.append(f'<p class="cov-line quiet">{esc(why)}</p>')
