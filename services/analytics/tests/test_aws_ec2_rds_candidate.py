@@ -232,51 +232,189 @@ def test_everything_the_stack_creates_lands_in_that_one_vpc(template: dict) -> N
     assert instance["SubnetId"] == {"Ref": "AppSubnetId"}
 
 
-# ================================================ 3. IAM is consumed, not made
+# ============================== 3. IAM is created here again, least privilege
+#
+# THIS SECTION REVERSES ITSELF, and the reversal is the point rather than an
+# embarrassment. The previous revision asserted that the template creates NO IAM
+# resource, because the operator had none to create it with and a refused
+# `iam:CreateRole` rolls the whole stack back. Temporary administrative access
+# has since been granted. The constraint is gone, so the assertion built on it
+# is gone, and what replaces it is stricter: not "no IAM" but "exactly this IAM,
+# and nothing it must never have".
 
 
-def test_the_template_creates_no_iam_resource(types: dict) -> None:
-    """The operator has no IAM permission.
+def _role(template: dict) -> dict:
+    roles = [
+        (n, b) for n, b in template["Resources"].items()
+        if b["Type"] == "AWS::IAM::Role"
+    ]
+    assert len(roles) == 1, f"expected exactly one IAM role, found {roles}"
+    return roles[0][1]["Properties"]
 
-    An `AWS::IAM::Role` here reaches `iam:CreateRole`, is refused, and
-    CloudFormation rolls back the WHOLE stack -- including an RDS instance that
-    took fifteen minutes to build, and leaving any `Retain`-policy resource
-    behind to collide with the retry.
+
+def _as_list(value) -> list:
+    return value if isinstance(value, list) else [value]
+
+
+def _role_actions(role: dict) -> set:
+    out = set()
+    for policy in role.get("Policies", []):
+        for statement in policy["PolicyDocument"]["Statement"]:
+            assert "Action" in statement, (
+                f"a statement in {policy['PolicyName']} uses NotAction, which "
+                f"means the opposite of what these checks assume: {statement}"
+            )
+            out.update(_as_list(statement["Action"]))
+    return out
+
+
+def test_the_template_creates_exactly_the_intended_iam_resources(types: dict) -> None:
+    """One role and one instance profile. Not two, and nothing else.
+
+    "Exactly" rather than "at least": an extra role, a user, a group or a second
+    profile appearing in this stack is the shape an accidental privilege grant
+    takes, and it would pass every other assertion in this section because those
+    all reason about the ONE role they find.
     """
-    offenders = [n for n, t in types.items() if t.startswith("AWS::IAM::")]
-    assert not offenders, f"{offenders} would be refused and roll the stack back"
+    iam = {n: t for n, t in types.items() if t.startswith("AWS::IAM::")}
+    assert iam == {
+        "InstanceRole": "AWS::IAM::Role",
+        "InstanceProfile": "AWS::IAM::InstanceProfile",
+    }, f"the stack's IAM resources are not the two intended ones: {iam}"
 
 
-def test_the_instance_profile_is_an_existing_one_that_must_be_named(
+def test_the_role_and_profile_are_named_so_an_inventory_can_name_them(
     template: dict,
 ) -> None:
-    """And it fails at validation, before anything exists, if it is not.
+    """The administrator asked for documentation of what was created.
 
-    `MinLength: 1` with no default is the whole of the fail-early mechanism.
-    Without it an empty string reaches `RunInstances` and fails there, on a
-    stack that already carries a database.
+    `ramos-instance` is an answer; `ramos-production-InstanceRole-1QK2J9XYZABC`
+    is a thing you have to go and look up. Explicit names are also what makes
+    `CAPABILITY_NAMED_IAM` necessary rather than the narrower `CAPABILITY_IAM`,
+    and that trade is taken deliberately -- see the deploy-command test below.
     """
-    param = template["Parameters"]["ExistingInstanceProfileName"]
-    assert "Default" not in param, (
-        "a default here is a silent fallback, and the one thing a silent "
-        "fallback could fall back to is creating the IAM resource"
-    )
-    assert param.get("MinLength", 0) >= 1, (
-        "an empty ExistingInstanceProfileName must be refused during template "
-        "validation, not discovered at RunInstances"
+    role = _role(template)
+    assert "RoleName" in role, "the role has a generated name, which no inventory can cite"
+    profile = template["Resources"]["InstanceProfile"]["Properties"]
+    assert "InstanceProfileName" in profile
+    assert profile["Roles"] == [{"Ref": "InstanceRole"}], (
+        f"the instance profile carries {profile['Roles']} rather than this "
+        f"stack's own role"
     )
 
+
+def test_the_instance_uses_the_profile_this_stack_creates(template: dict) -> None:
     instance = template["Resources"]["AppInstance"]["Properties"]
-    assert instance["IamInstanceProfile"] == {"Ref": "ExistingInstanceProfileName"}
+    assert instance["IamInstanceProfile"] == {"Ref": "InstanceProfile"}
+    assert "ExistingInstanceProfileName" not in template["Parameters"], (
+        "the parameter for consuming an administrator-made profile is still "
+        "here alongside a stack that makes its own -- two sources for one thing"
+    )
 
 
-def test_the_deploy_command_does_not_ask_for_iam_capability(readme: str) -> None:
-    """Its absence is a control, not a tidy-up.
+def test_the_role_grants_only_what_the_application_actually_needs(
+    template: dict,
+) -> None:
+    """Least privilege as an allow-list, not as a vibe.
 
-    With no `CAPABILITY_NAMED_IAM`, a future edit that reintroduces an IAM
-    resource fails the deploy asking for the capability -- loudly, before
-    creating anything -- rather than quietly performing an IAM mutation in an
-    account whose operator was told not to make one.
+    Every action the role carries must be one of these. A new action added to
+    the template fails here until somebody writes it down, which is the point:
+    the failure asks "does the application actually need this?" at the moment
+    the answer is still known.
+    """
+    permitted = {
+        # Singular only. The plural was granted and never called -- see the
+        # template. Batching the three reads into one GetParameters call is a
+        # reasonable change and it belongs in this set when it happens, not
+        # before.
+        "ssm:GetParameter",                           # its own secrets
+        "kms:Decrypt",                                # to read them, via ssm only
+        "logs:CreateLogStream", "logs:PutLogEvents", "logs:DescribeLogStreams",
+        "cloudwatch:PutMetricData",
+    }
+    granted = _role_actions(_role(template))
+    assert granted <= permitted, (
+        f"the instance role grants actions nothing has justified: "
+        f"{sorted(granted - permitted)}"
+    )
+    assert "ssm:GetParameter" in granted, "the role cannot read its own secrets"
+
+
+def test_the_role_has_no_iam_administration_capability(template: dict) -> None:
+    """It cannot create a role, attach a policy, pass a role, or touch its own.
+
+    Absence rather than an explicit Deny -- a Deny on a role that grants nothing
+    of the kind reads as a control and defends nothing the absence does not.
+    This test is what makes the absence a control instead of an oversight.
+    """
+    role = _role(template)
+    granted = _role_actions(role)
+    for forbidden in (
+        "iam:CreateRole", "iam:CreatePolicy", "iam:PassRole",
+        "iam:AttachRolePolicy", "iam:PutRolePolicy", "iam:UpdateAssumeRolePolicy",
+        "iam:*", "sts:AssumeRole", "*",
+    ):
+        assert forbidden not in granted, f"the instance role grants {forbidden}"
+    assert not any(a.startswith(("iam:", "sts:", "organizations:")) for a in granted)
+
+    managed = json.dumps(_as_list(role.get("ManagedPolicyArns", [])))
+    for forbidden in ("AdministratorAccess", "IAMFullAccess", "PowerUserAccess"):
+        assert forbidden not in managed, f"the role attaches {forbidden}"
+
+
+def test_session_manager_access_survives_the_rewrite(template: dict) -> None:
+    """AmazonSSMManagedInstanceCore is what makes Session Manager work with no
+    SSH key, no open port and no bastion -- and with the app security group at
+    zero inbound and no key pair on the instance, it is the ONLY way in.
+
+    Named explicitly because the administrator asked for the managed policies to
+    be documented, and because losing it would strand the instance completely.
+    """
+    managed = json.dumps(_as_list(_role(template).get("ManagedPolicyArns", [])))
+    assert "AmazonSSMManagedInstanceCore" in managed, (
+        "without this the instance cannot be reached at all: no inbound rule, "
+        "no key pair, no Session Manager"
+    )
+    assert managed.count("policy/") == 1, (
+        f"more than one AWS-managed policy is attached: {managed}"
+    )
+
+
+def test_no_permanent_access_key_is_created_or_required(template: dict) -> None:
+    """Short-lived credentials from the instance profile over IMDSv2.
+
+    Asserted on resource TYPES and on assignments rather than on file text: a
+    substring search for "AWS::IAM::AccessKey" matches the template's own
+    comment saying there must never be one, which is the same defect as
+    asserting against a comment that says not to do the thing.
+    """
+    kinds = {b["Type"] for b in template["Resources"].values()}
+    for forbidden in ("AWS::IAM::AccessKey", "AWS::IAM::User", "AWS::IAM::Group"):
+        assert forbidden not in kinds, f"the template creates an {forbidden}"
+
+    env = read("production.env.example")
+    for forbidden in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"):
+        assert not re.search(rf"^\s*{forbidden}\s*=", env, re.M), (
+            f"{forbidden} is assigned in the committed environment file"
+        )
+
+    # And IMDSv2 is what makes the profile's credentials unreachable to an SSRF.
+    options = template["Resources"]["AppInstance"]["Properties"]["MetadataOptions"]
+    assert options["HttpTokens"] == "required"
+    assert options["HttpPutResponseHopLimit"] == 1
+
+
+def test_the_deploy_command_acknowledges_named_iam_deliberately(readme: str) -> None:
+    """The flag is back, and it is back for a stated reason.
+
+    Neither capability GRANTS anything -- both are acknowledgements that the
+    stack contains IAM resources, and CloudFormation refuses without the right
+    one purely so nobody creates them by accident. `CAPABILITY_NAMED_IAM` is the
+    wider of the two and is required because this template names its role, which
+    is what lets an inventory cite it.
+
+    The `ExistingInstanceProfileName=` override must be gone from the command:
+    left behind, the deploy fails on an unknown parameter.
     """
     deploys = [
         block
@@ -285,12 +423,31 @@ def test_the_deploy_command_does_not_ask_for_iam_capability(readme: str) -> None
     ]
     assert deploys, "README.md contains no deploy command"
     for block in deploys:
-        assert "CAPABILITY_NAMED_IAM" not in block
-        assert "CAPABILITY_IAM" not in block
-        assert "ExistingInstanceProfileName=" in block, (
-            "the deploy command does not pass the instance profile, so following "
-            "the runbook fails template validation"
+        assert "--capabilities CAPABILITY_NAMED_IAM" in block, (
+            "the template names its IAM resources, so the deploy fails without "
+            "this flag -- and the runbook would be leading the operator into "
+            "that failure"
         )
+        assert "ExistingInstanceProfileName=" not in block, (
+            "the deploy command still passes a parameter the template no longer "
+            "has, which fails validation"
+        )
+    # A third assertion stood here and could not fail: `"CAPABILITY_IAM`" not in
+    # readme or "NAMED_IAM" in readme` -- and "NAMED_IAM" appears throughout the
+    # file, so the right-hand side was always true whatever the left said.
+    # Deleted rather than repaired. The two assertions around it already cover
+    # the requirement, and a third that cannot fail is worse than no third,
+    # because it reads like coverage.
+
+    # The reason is written down, because a capability flag that appears
+    # with no explanation is one somebody widens further to get past an error.
+    # One string, not an `or`. "acknowledgements, not grants" CONTAINS
+    # "not grants", so the left disjunct could never be the deciding one and the
+    # `or` only obscured which of the two was load-bearing.
+    assert "not grants" in readme, (
+        "README.md does not say what the capability flag is and is not, and a "
+        "flag with no explanation is one somebody widens to get past an error"
+    )
 
 
 # =========================================== 4, 5, 13. what may connect inward
@@ -613,27 +770,70 @@ def test_the_runbook_says_what_turning_backups_on_would_take(readme: str) -> Non
     )
 
 
-# ============================== 11, 12. Cloudflare pending, SSM in the meantime
+# ================= 11, 12. Cloudflare approved, SSM before and after the tunnel
 
 
-def test_the_runbook_does_not_treat_cloudflare_as_approved(readme: str) -> None:
-    """Approval is outstanding. A runbook that reads as though it were not is
-    one somebody follows into creating a tunnel that makes the application
-    reachable behind nothing but Ramos's own login, which has no MFA."""
-    assert "CLOUDFLARE APPROVAL IS STILL PENDING" in readme
+def test_the_runbook_records_cloudflare_as_approved(readme: str) -> None:
+    """This REVERSES its own previous assertion, on an administrator decision.
 
+    It used to require the words "CLOUDFLARE APPROVAL IS STILL PENDING", because
+    a runbook that read as actionable was one somebody would follow into
+    creating a tunnel. Approval has arrived. A runbook that still says pending
+    is now the defect: it sends an operator looking for a permission they
+    already have, and it makes every other statement in the file suspect.
+    """
+    assert "STILL PENDING" not in readme.upper(), (
+        "the runbook still says Cloudflare approval is pending. It is approved."
+    )
+    assert "CLOUDFLARE ACCESS AND CLOUDFLARE TUNNEL ARE APPROVED" in readme
+
+    # The ingress chain, so the approval is recorded as a design and not just as
+    # a permission somebody remembers being granted.
+    for hop in ("Entra ID", "Cloudflare Access", "Cloudflare Tunnel", "127.0.0.1:8000"):
+        assert hop in readme, f"the documented ingress path omits {hop}"
+
+
+def test_approval_did_not_move_the_tunnel_earlier_in_the_order(readme: str) -> None:
+    """The ordering trap approval makes MORE likely, not less.
+
+    With the wait gone, the temptation is to do the interesting step first. Both
+    orderings that matter are load-bearing: Access before the tunnel, or the
+    application is reachable by anyone who resolves the name behind nothing but
+    Ramos's own login, which has no MFA -- and the application verified before
+    either, or the tunnel points at something nobody has checked.
+    """
+    start = _heading_index(readme, "### 11. Start")
+    access = _heading_index(readme, "### 8. Cloudflare Access")
     tunnel = _heading_index(readme, "### 9. The tunnel")
-    assert "Pending the same approval" in readme[tunnel : tunnel + 600], (
-        "the tunnel section carries no pending marker, so it reads as actionable"
+    assert access < tunnel, "the tunnel section precedes the Access section"
+
+    # Sections 8 and 9 sit before 11 in the file, so the runbook has to say in
+    # words that they are done after it. Asserted because the numbering alone
+    # says the opposite.
+    tail = readme[tunnel : tunnel + 700]
+    assert "11a" in tail, (
+        "§9 does not point at §11a, so nothing tells the operator the "
+        "application is verified before the tunnel is created -- and §9's own "
+        "number says it comes first"
+    )
+    assert start > tunnel, (
+        "§11 no longer follows §9 in the file, so the ordering note in §9 is "
+        "describing a layout that has changed"
     )
 
 
-def test_ssm_port_forwarding_is_the_documented_interim_access(readme: str) -> None:
+def test_ssm_port_forwarding_survives_the_approval(readme: str) -> None:
     """Asserted on the invocation, not on a sentence about it.
 
     The document is the deliverable for this requirement, but a heading saying
     "use port forwarding" without the command is a step nobody can follow, and
     the thing they do instead is open an inbound rule.
+
+    It was written as the INTERIM access while Cloudflare was pending. It is not
+    interim: uvicorn binds loopback and the security group has no inbound rule,
+    permanently, so this stays the only way to reach the application from a
+    workstation without going through Cloudflare -- which is exactly what you
+    want when you are diagnosing Cloudflare.
     """
     assert "### 11a." in readme, "there is no interim-access section"
 
@@ -802,3 +1002,84 @@ def test_the_unconfirmed_subscription_is_called_out(template: dict) -> None:
     except `list-subscriptions-by-topic`."""
     output = template["Outputs"]["AlarmTopicArn"]["Description"]
     assert "list-subscriptions-by-topic" in output
+
+
+# ============ 18, 19. what this deployment work is not allowed to have touched
+
+
+APPLICATION_FREEZE = "ramos-scenario-reasons-rc1"
+
+
+def _git(*args: str) -> str:
+    """Run git, or skip. These two tests are the only ones here needing it."""
+    import subprocess
+
+    try:
+        done = subprocess.run(
+            ["git", *args], cwd=ROOT, capture_output=True, text=True, timeout=60
+        )
+    except (OSError, subprocess.SubprocessError) as exc:  # pragma: no cover
+        pytest.skip(f"git is not usable here: {exc}")
+    if done.returncode != 0:
+        pytest.skip(f"git {' '.join(args)} failed: {done.stderr.strip()}")
+    return done.stdout
+
+
+def _frozen_tag_exists() -> bool:
+    import subprocess
+
+    try:
+        done = subprocess.run(
+            ["git", "rev-parse", "--verify", f"{APPLICATION_FREEZE}^{{commit}}"],
+            cwd=ROOT, capture_output=True, text=True, timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError):  # pragma: no cover
+        return False
+    return done.returncode == 0
+
+
+def test_the_application_source_is_identical_to_the_approved_freeze() -> None:
+    """Every AWS pass since has been deployment configuration only.
+
+    This is the assertion the whole sequence of deployment work rests on: the
+    application that was reviewed, tested and frozen is the application that
+    gets deployed. A test is the right place for it because the claim is made in
+    a report every time, and a claim nobody checks is one that eventually stops
+    being true -- one convenient edit to a config default, one "while I am in
+    here" fix to a log line.
+
+    Skips rather than fails where git cannot answer: a false pass would be
+    worse, but so would a red suite on a machine with no git and no way to tell.
+    """
+    if not _frozen_tag_exists():
+        pytest.skip(f"{APPLICATION_FREEZE} is not present in this checkout")
+
+    changed = _git(
+        "diff", "--name-only", APPLICATION_FREEZE, "HEAD", "--",
+        "services/analytics/src/",
+    ).split()
+    assert not changed, (
+        f"application source has moved since {APPLICATION_FREEZE}, which every "
+        f"deployment report since has said it did not:\n  " + "\n  ".join(changed)
+    )
+
+
+def test_the_frozen_fargate_candidate_is_byte_for_byte_unchanged() -> None:
+    """A separate, frozen candidate that this EC2/RDS work must not touch.
+
+    It carries two `us-west-2` references of its own. They are REPORTED and left
+    alone -- correcting them would be editing a frozen artifact to tidy it,
+    which is how a freeze stops meaning anything. `deploy/aws/fargate/` is also
+    the one directory the region sweep in this module deliberately skips, so
+    without this test nothing would notice it changing at all.
+    """
+    if not _frozen_tag_exists():
+        pytest.skip(f"{APPLICATION_FREEZE} is not present in this checkout")
+
+    changed = _git(
+        "diff", "--name-only", APPLICATION_FREEZE, "HEAD", "--", "deploy/aws/fargate/",
+    ).split()
+    assert not changed, (
+        "the frozen Docker/ECS/Fargate candidate has been modified:\n  "
+        + "\n  ".join(changed)
+    )

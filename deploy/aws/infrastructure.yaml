@@ -20,12 +20,17 @@ Description: >-
 #     own gateway, subnets and route tables, and had no parameter for an
 #     existing one. Deployed as it stood it would have produced a second,
 #     disconnected network beside the firm's own, referencing none of it.
-#   - IT CREATES NO IAM ROLE AND NO INSTANCE PROFILE. The operator has no IAM
-#     permission. An AWS::IAM::Role here reaches iam:CreateRole, is refused, and
-#     CloudFormation rolls back the WHOLE stack -- a fifteen-minute RDS instance
-#     included. The profile is created out of band and named in
-#     ExistingInstanceProfileName. Deploying therefore needs no
-#     CAPABILITY_NAMED_IAM.
+#   - IT CREATES ITS OWN IAM ROLE AND INSTANCE PROFILE -- and this REVERSES the
+#     previous revision, on an administrator decision rather than a change of
+#     mind. That revision consumed an existing profile by name because the
+#     operator had no IAM permission and a refused iam:CreateRole rolls back the
+#     whole stack. Temporary administrative access has since been granted, so
+#     the reason is gone, and defining the role here is strictly better: the
+#     stack is reproducible, and the role's exact permissions survive in version
+#     control after that temporary access is withdrawn. A role created by hand
+#     in a console leaves nothing behind but itself.
+#     DEPLOYING THEREFORE REQUIRES --capabilities CAPABILITY_NAMED_IAM. See the
+#     IAM section for why the names are fixed and why that is the right trade.
 #   - IT CREATES NO S3 BUCKET. Logical backups are deferred to a later phase;
 #     RDS automated backups and PITR are the primary and are configured below.
 #     `backup-logical.sh` is kept, not deleted -- see the S3 section.
@@ -116,27 +121,6 @@ Parameters:
     Default: 172.31.253.0/24
     AllowedPattern: '(\d{1,3}\.){3}\d{1,3}/\d{1,2}'
     Description: Second database subnet. Adjacent to the first, same reasoning.
-
-  ExistingInstanceProfileName:
-    Type: String
-    MinLength: 1
-    MaxLength: 128
-    AllowedPattern: '[\w+=,.@-]+'
-    Description: >-
-      NAME (not ARN) of an EC2 instance profile an ADMINISTRATOR created. This
-      template creates no IAM resource of any kind, because the operator running
-      it holds no IAM permission and a refused iam:CreateRole rolls back
-      everything else with it.
-
-      MinLength: 1 with no default is the fail-early half. An empty value is
-      refused during template validation -- before a single resource exists --
-      rather than reaching RunInstances and failing on a stack that already
-      carries a database. There is deliberately NO fallback that creates the
-      role instead: a silent fallback is precisely how an IAM mutation happens
-      in an account whose operator was told not to make one.
-
-      What it must grant is README.md, "What the administrator must create".
-      Nothing in this template can verify it.
 
   InstanceType:
     Type: String
@@ -578,36 +562,178 @@ Resources:
       TargetKeyId: !Ref EncryptionKey
 
   # ===========================================================================
-  # IAM -- NOT CREATED HERE, and that is the correction
+  # IAM -- created here again, on an administrator decision
   #
-  # There is no AWS::IAM::Role and no AWS::IAM::InstanceProfile in this
-  # template. There were both, and adding them back would break the deployment
-  # rather than improve it: the operator running this holds no IAM permission,
-  # so CloudFormation reaches iam:CreateRole, is refused, and rolls the WHOLE
-  # stack back -- an RDS instance that took fifteen minutes to build included.
+  # The previous revision removed both of these and consumed an existing profile
+  # by name, because the operator had no IAM permission and a refused
+  # iam:CreateRole rolls back the entire stack. Temporary administrative access
+  # has since been granted. The constraint is gone; the reasoning that followed
+  # from it goes with it.
   #
-  # The instance profile is created by an administrator, out of band, and named
-  # in ExistingInstanceProfileName. Exactly what it must grant is written out in
-  # README.md under "What the administrator must create": it is the same
-  # least-privilege set this template used to define -- AmazonSSMManagedInstanceCore,
-  # ssm:GetParameter scoped to /${ProjectName}/production/*, kms:Decrypt scoped
-  # to this stack's key via ssm, and CloudWatch logs and metrics scoped to
-  # /${ProjectName}/* -- minus the three S3 statements, which are deferred along
-  # with S3 itself.
+  # WHY DEFINING IT HERE IS BETTER THAN A CONSOLE ROLE, now that both are
+  # possible. The operator's administrative access is TEMPORARY. A role clicked
+  # together in the console leaves nothing behind but itself -- no record of
+  # what was intended, no way to rebuild it, and nothing to review a year later
+  # when somebody asks why the instance can read a parameter. Defined here it is
+  # in version control, it is reproducible, it is diffable, and the
+  # administrator's own request -- documentation of the roles and policies
+  # created -- is answered by the file rather than by a screenshot.
   #
-  # THERE IS NO FALLBACK THAT CREATES IT INSTEAD. That was a deliberate refusal
-  # and not an oversight: a template that quietly creates the role when the
-  # parameter is empty is a template that performs an IAM mutation in an account
-  # whose operator was explicitly told not to. ExistingInstanceProfileName has
-  # no default and MinLength: 1, so an empty value is refused during validation
-  # rather than at RunInstances.
+  # WHY THE NAMES ARE FIXED, AND WHAT IT COSTS.
+  #   RoleName and InstanceProfileName are set explicitly, which is what makes
+  #   `--capabilities CAPABILITY_NAMED_IAM` necessary rather than the narrower
+  #   CAPABILITY_IAM. That is a real widening of what the operator acknowledges
+  #   and it is taken deliberately: the administrator asked for an inventory of
+  #   what was created, and "ramos-instance" is an answer while
+  #   "ramos-production-InstanceRole-1QK2J9XYZABC" is a thing you have to go and
+  #   look up. Neither capability grants any permission -- both are an
+  #   acknowledgement that the stack contains IAM resources -- so the difference
+  #   is in what a reviewer of the deploy command is told, and the wider one
+  #   tells them more.
   #
-  # AND NOTHING HERE CAN VERIFY WHAT IT GRANTS. An instance profile that exists
-  # and carries an empty policy produces an instance that launches, passes both
-  # status checks, and cannot read a single secret or open a Session Manager
-  # session. Step 3 of the runbook is where that is caught, which is why step 3
-  # is before anything is provisioned.
+  #   THE COST, STATED BECAUSE IT IS REAL AND IT ARRIVES AT A BAD MOMENT. A
+  #   fixed name means that any future stack update requiring CloudFormation to
+  #   REPLACE this role -- rather than modify it in place -- fails with "already
+  #   exists", because the replacement cannot be created under a name the
+  #   original still holds. With a generated name it would resolve itself. The
+  #   moment that bites is incident response, when the instinct is to push a
+  #   stack update and rotate the role. The manual path is: delete the role and
+  #   profile, then re-run the deploy. Worth knowing before it is 2am rather
+  #   than during.
+  #
+  # WHAT IS DELIBERATELY ABSENT, all of it by absence rather than by an explicit
+  # Deny: AdministratorAccess, any iam:* or sts:* action, iam:PassRole, any
+  # permission over this role itself, any S3 action, any secretsmanager:* action,
+  # and any long-lived access key. An explicit Deny on a role that grants nothing
+  # of the kind is theatre -- it reads as a control and defends nothing that the
+  # absence does not already defend. What makes the absence a control rather than
+  # an oversight is that tests assert it: see test_aws_ec2_rds_candidate.py,
+  # "3. IAM is created here, least privilege".
+  #
+  # NO ACCESS KEY, ANYWHERE. There is no AWS::IAM::User and no
+  # AWS::IAM::AccessKey in this template and there must never be one. The
+  # instance obtains short-lived credentials from the instance profile through
+  # IMDSv2; a long-lived key would be a credential that exists on disk, outlives
+  # the instance, and appears in no rotation anybody runs.
+  #
+  # SECRETS MANAGER IS APPROVED AND IS STILL NOT HERE. The one secret it holds
+  # is the RDS master password, and the instance never reads it: the operator
+  # does, once, from their own workstation, in step 5 of the runbook. Granting
+  # the runtime role secretsmanager:GetSecretValue would hand the internet-facing
+  # process the credential that can rewrite every table it is forbidden to.
   # ===========================================================================
+
+  InstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-instance"
+      Description: >-
+        Ramos application instance. Session Manager, its own SSM parameters, its
+        own CloudWatch log group and metric namespace. Nothing else.
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ec2.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        # THE ONLY AWS-MANAGED POLICY USED, and named explicitly because the
+        # administrator asked for the roles and policies to be documented.
+        #
+        # It is what makes Session Manager work with no SSH key, no open port
+        # and no bastion, and writing an equivalent by hand is how a console
+        # session stops working after an AWS-side API change.
+        #
+        # BE PRECISE ABOUT WHAT THIS TEMPLATE CAN AND CANNOT CLAIM. This
+        # policy's contents are AWS's, they change without this template
+        # changing, and nothing here can read them -- it is an ARN. So every
+        # "the role can only..." statement in this file is a statement about the
+        # INLINE policies below, and the role's effective permissions are their
+        # UNION with whatever this grants.
+        #
+        # Two places that matters, both stated rather than glossed:
+        #   - S3. AWS documents this policy as including scoped s3:GetObject on
+        #     the AWS-OWNED buckets the SSM agent distributes itself and its
+        #     patch baselines from. "No S3" here means: no inline grant, and no
+        #     bucket of this firm's.
+        #   - SSM parameters. The inline grant below is scoped to
+        #     /${ProjectName}/production/*. Whether this managed policy also
+        #     grants ssm:GetParameter on some AWS-reserved path is AWS's to
+        #     decide and is not visible from here, so "scoped to this
+        #     deployment's prefix" is a claim about the inline policy and not
+        #     about the union.
+        #
+        # Settle both against the account rather than against this comment:
+        #   aws iam get-policy-version --version-id "$(aws iam get-policy \
+        #     --policy-arn arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore \
+        #     --query Policy.DefaultVersionId --output text)" \
+        #     --policy-arn arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore"
+      Policies:
+        - PolicyName: read-own-secrets
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ReadOwnParameters
+                Effect: Allow
+                # SINGULAR ONLY, and that is a deliberate narrowing.
+                # `ssm:GetParameters` (plural) was granted here and never
+                # called: `fetch-secrets.sh` loops and calls
+                # `aws ssm get-parameter` once per name. Same resource scope, so
+                # removing it changes no exposure -- but an unused grant is
+                # still a grant, and the allow-list test means re-adding it is a
+                # deliberate line rather than something that drifts back.
+                # Batching the three reads into one GetParameters call is a
+                # reasonable future change; it needs this action back, and the
+                # test will say so.
+                Action: ssm:GetParameter
+                # Scoped to this deployment's prefix. NOT ssm:* on "*", which is
+                # read access to every parameter in the account -- including
+                # every other application's.
+                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${ProjectName}/production/*"
+              - Sid: DecryptThoseParametersAndOnlyThroughSsm
+                Effect: Allow
+                Action: kms:Decrypt
+                # One key -- this stack's -- and not kms:* on it.
+                Resource: !GetAtt EncryptionKey.Arn
+                # The condition is the half that matters. Without it the role
+                # could decrypt anything else this key protects, directly:
+                # the EBS volume's data key, an RDS snapshot's, a future
+                # bucket's. With it, the key is usable only as SSM's agent
+                # decrypting a SecureString this role is already allowed to read.
+                Condition:
+                  StringEquals:
+                    "kms:ViaService": !Sub "ssm.${AWS::Region}.amazonaws.com"
+        - PolicyName: write-own-logs
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: WriteOwnLogStreams
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents, logs:DescribeLogStreams]
+                # This deployment's log groups only. Deliberately NOT
+                # logs:CreateLogGroup: the group is AppLogGroup below, created
+                # by this stack with a retention policy and a CMK. A role that
+                # can create groups can create one without either.
+                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/${ProjectName}/*"
+              - Sid: PublishOwnMetrics
+                Effect: Allow
+                Action: cloudwatch:PutMetricData
+                # "*" because cloudwatch:PutMetricData supports NO resource-level
+                # permission -- there is no metric ARN to name. The namespace
+                # condition is the only scoping the API offers and it is applied.
+                # Stated rather than left looking like an oversight.
+                Resource: "*"
+                Condition:
+                  StringEquals:
+                    "cloudwatch:namespace": !Sub "${ProjectName}"
+      Tags: [{Key: Name, Value: !Sub "${ProjectName}-instance"}]
+
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: !Sub "${ProjectName}-instance"
+      Roles: [!Ref InstanceRole]
 
   # ===========================================================================
   # S3 -- DEFERRED from phase 1, deliberately, and not merely unfinished
@@ -737,11 +863,26 @@ Resources:
       # The single most important line in this template.
       PubliclyAccessible: false
 
-      # Single-AZ. Multi-AZ doubles the database cost for automatic failover;
-      # this is an internal tool for one firm whose stated recovery need is a
-      # verified restore, not seconds of downtime. Point-in-time recovery gives
-      # the durability; Multi-AZ would give availability. Say which you are
-      # buying. Flip to true when someone can state the outage cost.
+      # SINGLE-AZ IS A PROPOSED INITIAL CONFIGURATION. IT IS NOT AN EXPLICIT
+      # ADMINISTRATOR DECISION, AND NOBODY SHOULD READ IT AS ONE.
+      #
+      # The administrator approved RDS. Nothing in that approval said anything
+      # about availability, and this line was not put to them. It is recorded
+      # here as unresolved rather than quietly counted as settled, because the
+      # difference between "approved" and "not objected to" is exactly the
+      # difference somebody relies on after an outage.
+      #
+      # The reasoning behind the proposal is unchanged: Multi-AZ roughly doubles
+      # the database cost and buys automatic failover, and this is an internal
+      # tool for one firm whose stated recovery need is a verified restore
+      # rather than seconds of downtime. Point-in-time recovery gives the
+      # durability; Multi-AZ would give availability. Say which you are buying.
+      #
+      # Flip to true if company policy requires Multi-AZ, or when somebody can
+      # price an hour of downtime. It is an in-place modification on a running
+      # instance -- not a rebuild -- and the two DB subnets in two zones already
+      # exist for it, which is why the second subnet is there today holding
+      # nothing.
       MultiAZ: false
 
       BackupRetentionPeriod: !Ref DBBackupRetentionDays
@@ -766,9 +907,7 @@ Resources:
     Properties:
       ImageId: !If [IsArm, !Ref LatestAmiIdArm, !Ref LatestAmiIdX86]
       InstanceType: !Ref InstanceType
-      # An EXISTING profile, by name, created by an administrator. See the IAM
-      # section above for why this template creates neither it nor its role.
-      IamInstanceProfile: !Ref ExistingInstanceProfileName
+      IamInstanceProfile: !Ref InstanceProfile
       SubnetId: !Ref AppSubnetId
       SecurityGroupIds: [!GetAtt AppSecurityGroup.GroupId]
       # NOTE: `ProjectName` is used for resource names and the CloudWatch

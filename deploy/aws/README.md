@@ -3,11 +3,12 @@
 The architecture, the reasoning and the cost are in
 [docs/deployment-aws.md](../../docs/deployment-aws.md). This file is the runbook.
 
-**Status: authored, reviewed and remediated against the real account's network,
-still not executed.** Nothing here has been run against AWS. The shell scripts
-parse, the CloudFormation template parses and its 20 resources all carry a type,
-every reference resolves, and every file is pure ASCII — but that is a long way
-from "it works". Read the change set before you execute it.
+**Status: authored, reviewed, remediated against the real account's network, and
+revised after administrator approval. Still not executed.** Nothing here has
+been run against AWS. The shell scripts parse, the CloudFormation template
+parses and its 22 resources all carry a type, every reference resolves, and
+every file is pure ASCII — but that is a long way from "it works". Read the
+change set before you execute it.
 
 **What the remediation changed, because it changes what you have to do:**
 
@@ -15,17 +16,43 @@ from "it works". Read the change set before you execute it.
 |---|---|
 | Created its own `10.42.0.0/16` VPC | Deploys into the **existing** VPC — `VpcId` and `AppSubnetId` are required parameters |
 | Put RDS in subnets it created inside that VPC | Creates **two new database subnets** in the existing VPC, on a route table with **no routes at all** |
-| Created an IAM role and instance profile | Consumes an **existing** one: `ExistingInstanceProfileName`. See §1b — an administrator has to make it first |
+| Created an IAM role and instance profile | **Creates them again** — see the note below the table. `ExistingInstanceProfileName` is gone |
 | Created an S3 backup bucket | **Deferred.** RDS automated backups and PITR are the phase-1 mechanism; the logical-backup scripts are kept for a later phase |
 | `us-west-2` throughout | **`us-east-2`** |
 | `InstanceType` and `UseArm` had to be changed together, with nothing enforcing it | `UseArm` is **gone**; the architecture is derived from `InstanceType` |
 | `AlarmEmail` optional; empty silently produced a stack with no alarms | **Required** |
 
-**Cloudflare Access and Tunnel are NOT yet approved.** Everything in §8 and §9
-is written and waiting. Until approval arrives, the only sanctioned way to reach
-the application is **SSM Session Manager port forwarding** — §11a. Do not open
-an inbound rule, for a demo or for anything else; §11a says why that is worse
-here than it looks.
+**Two of those were then revised again, on administrator approval, and both
+reversals are deliberate.**
+
+**IAM is created by this stack once more.** The remediation removed the role and
+consumed an existing profile by name, because the operator had no IAM permission
+and a refused `iam:CreateRole` rolls the whole stack back. Temporary
+administrative access has since been granted, so that constraint is gone — and
+with it gone, defining the role here is strictly better than clicking one
+together: **the operator's administrative access is temporary, and the role's
+permissions need to outlive it.** In version control they are reproducible,
+diffable, and reviewable a year from now. In a console they are a screenshot.
+This is also what answers the administrator's request for documentation of the
+roles and policies created. See §1b. **The deploy command now requires
+`--capabilities CAPABILITY_NAMED_IAM`; §2 says exactly why.**
+
+**Cloudflare Access and Tunnel are APPROVED.** §8 and §9 are live steps, not
+waiting ones. Production ingress is:
+
+```
+User -> Microsoft Entra ID -> Cloudflare Access -> Cloudflare edge
+     -> Cloudflare Tunnel -> cloudflared on EC2 -> 127.0.0.1:8000 -> Ramos
+```
+
+**§11a survives that approval and is not a fallback.** SSM Session Manager port
+forwarding is how you verify the application *before* the tunnel carries
+traffic — §8 and §9 come after §11, deliberately, because a tunnel created first
+makes the application reachable by anyone who resolves the name, behind nothing
+but Ramos's own login, which has no MFA. It stays the administrative mechanism
+afterwards. **The application security group has zero inbound rules before
+Cloudflare and zero after it**; approval changes nothing about that, and §11a
+still says why an inbound rule here is worse than it looks.
 
 ---
 
@@ -33,7 +60,7 @@ here than it looks.
 
 | File | What it is |
 |---|---|
-| `infrastructure.yaml` | CloudFormation: two database subnets, their route table, security groups, KMS key, RDS instance, EC2 instance, log group, alarms. **No VPC, no IAM, no S3** — see the table above. |
+| `infrastructure.yaml` | CloudFormation: two database subnets, their route table, security groups, KMS key, **IAM role and instance profile**, RDS instance, EC2 instance, log group, alarms. **No VPC and no S3** — see the table above. |
 | `bootstrap.sh` | First-boot provisioning of the instance. Idempotent; run it over SSM. |
 | `ramos-secrets.service` | Oneshot unit that fetches secrets into tmpfs before the app starts. |
 | `fetch-secrets.sh` | What that unit runs. SSM Parameter Store → `/run/ramos/env`. |
@@ -55,12 +82,21 @@ no state file and no extra tool.
 
 ## The order
 
-**Steps 1a and 1b come before anything is created**, and both answer questions
-this repository cannot: which network the stack lands in, and who made the
-instance profile it consumes. Steps 2–4 build infrastructure. Steps 5–7 need
-credentials. **Steps 8 and 9 are blocked on Cloudflare approval and are the only
-two that are** — skip them for now and use §11a. Step 11 is the first time
-anything serves; step 12 is phase 2 and is not part of this deployment.
+**Nothing here is blocked on an approval any more.** EC2, RDS, S3, SSM, Secrets
+Manager, CloudWatch, networking, Cloudflare Access, Cloudflare Tunnel,
+`us-east-2` and the existing VPC are all approved, and the operator holds
+temporary administrative access for the IAM role in §1b.
+
+**§1a is still first, and it is a technical check rather than an approval.**
+Administrative access does not tell you whether `172.31.252.0/23` is free, and
+this repository cannot ask. Steps 2–4 build infrastructure; 5–7 need credentials;
+**§11 is the first time anything serves and §11a is where you verify it — both
+BEFORE §8 and §9**, so that the tunnel is never pointed at an application nobody
+has checked. Step 12 is phase 2 and is not part of this deployment.
+
+The one ordering trap worth stating twice: **Access before the tunnel.** A
+tunnel created first is a public hostname in front of an application defended by
+nothing but its own login, which has no MFA.
 
 ### 1. Account posture — before any of this
 
@@ -108,18 +144,58 @@ stack rolls back. But it fails *after* other resources exist, which is why this
 is step 1a. Both CIDRs are parameters, so a conflict is a `--parameter-overrides`
 value and not a template edit.
 
-### 1b. What the administrator must create — the IAM prerequisite
+#### The five read-only checks, in one place
 
-**The operator deploying this has no IAM permission, and the template no longer
-asks for any.** It creates no role and no instance profile, and it has no
-fallback that would create one: an empty `ExistingInstanceProfileName` is
-refused during template validation, before a single resource exists.
+Every approval is in hand. **These are not approvals — they are facts about the
+account that no approval settles and this repository cannot read.** All five are
+read-only, none of them creates anything, and every one of them fails a deploy
+*late* if it is wrong: after the KMS key exists, or after RDS has spent fifteen
+minutes building.
 
-So an administrator creates the role and the instance profile out of band, once,
-and gives you the **instance profile name**. Nothing in the template or the
-tests can check what it grants; a profile that exists and grants nothing
-produces an instance that launches, passes both status checks, and cannot read
-a single secret.
+| # | Check | Command | Wrong answer costs |
+|---|---|---|---|
+| 1 | `172.31.252.0/23` is unused | `describe-subnets` above | `InvalidSubnet.Conflict`, mid-stack rollback |
+| 2 | PostgreSQL 17 is available here | `describe-db-engine-versions` — §2 | the slowest resource in the stack fails last |
+| 3 | The temporary admin can create and use a KMS key | `aws kms create-alias --help` is not a check; see below | `EncryptionKey` fails and everything encrypted with it goes too |
+| 4 | `AppSubnetId` really is inside `vpc-0d832ea4ad3b12a65` | `describe-subnets --subnet-ids <id> --query 'Subnets[].VpcId'` | `RunInstances` refuses, at the very end |
+| 5 | Each `DbSubnetAAz`/`DbSubnetBAz` exists and the two differ | `aws ec2 describe-availability-zones --query 'AvailabilityZones[].ZoneName'` | RDS refuses the DB subnet group |
+
+**On check 3.** CloudFormation calls `kms:CreateKey`, `kms:CreateAlias`,
+`kms:PutKeyPolicy` and `kms:TagResource` as the deploying identity. Temporary
+administrative access almost certainly covers them — but "almost certainly" is
+what the previous IAM assumption was, and it cost a whole revision. The honest
+check is the change set: `--no-execute-changeset` lists `EncryptionKey` and
+executing it is where a missing permission would surface, so read the change set
+and, if in doubt, confirm with
+`aws sts get-caller-identity` that you are the identity the administrator
+granted rather than a leftover profile.
+
+**On check 4.** CloudFormation does **not** validate that a subnet belongs to
+the VPC you named. Both are typed parameters, so both must exist — but nothing
+checks they belong together, and the mismatch surfaces at `RunInstances` on a
+stack that already contains a database.
+
+**None of these blocks anything.** They are five commands that take under a
+minute together, and they move every failure they can catch from the middle of a
+stack to before it starts.
+
+### 1b. The IAM role this stack creates — and what it may do
+
+**Nothing to do in this step.** It is here so that what the stack creates is
+written down before it is created, and so the inventory the administrator asked
+for exists in advance rather than being reconstructed from a console afterwards.
+
+`infrastructure.yaml` is the source of truth and the tests assert against it,
+not against this section. Two IAM resources, both explicitly named so that an
+inventory can name them too:
+
+| Logical id | Type | Name |
+|---|---|---|
+| `InstanceRole` | `AWS::IAM::Role` | `ramos-instance` |
+| `InstanceProfile` | `AWS::IAM::InstanceProfile` | `ramos-instance` |
+
+The trust policy is the ordinary EC2 one — `ec2.amazonaws.com` may
+`sts:AssumeRole`, and nothing else may.
 
 **One AWS-managed policy:**
 
@@ -129,25 +205,44 @@ This is what makes Session Manager work with no SSH key, no open port and no
 bastion, and it is the only managed policy used. Writing an equivalent by hand
 is how a console session stops working after an AWS-side API change.
 
-**One inline policy.** Substitute the account id, the region (`us-east-2`) and
-the KMS key ARN — the last is a stack output, so either create the role with a
-placeholder and narrow it after step 2, or scope that one statement to
-`alias/ramos` up front.
+**Be precise about what "no S3" means below.** This policy's contents are AWS's,
+they change without this template changing, and nothing here can read them — it
+is an ARN. AWS documents it as including scoped `s3:GetObject` on the
+**AWS-owned** buckets the SSM agent distributes itself and its patch baselines
+from. So the claim this repository can make, and the one the tests actually
+assert, is the narrower true one: **no inline policy grants any S3 action, and
+no bucket of this firm's is reachable by this role.**
+
+**Two inline policies**, reproduced here as the administrator's record. The
+`${...}` values are resolved by CloudFormation at deploy time; the KMS ARN is
+this stack's own key, referenced with `!GetAtt` rather than pasted.
+
+`read-own-secrets`:
 
 ```json
 {
   "Version": "2012-10-17",
   "Statement": [
-    { "Sid": "ReadOwnSecrets",
+    { "Sid": "ReadOwnParameters",
       "Effect": "Allow",
-      "Action": ["ssm:GetParameter", "ssm:GetParameters"],
+      "Action": "ssm:GetParameter",
       "Resource": "arn:aws:ssm:us-east-2:<ACCOUNT_ID>:parameter/ramos/production/*" },
-    { "Sid": "DecryptThoseSecrets",
+    { "Sid": "DecryptThoseParametersAndOnlyThroughSsm",
       "Effect": "Allow",
       "Action": "kms:Decrypt",
-      "Resource": "<KmsKeyArn from the stack outputs>",
-      "Condition": { "StringEquals": { "kms:ViaService": "ssm.us-east-2.amazonaws.com" } } },
-    { "Sid": "WriteOwnLogs",
+      "Resource": "<the stack's KmsKeyArn output>",
+      "Condition": { "StringEquals": { "kms:ViaService": "ssm.us-east-2.amazonaws.com" } } }
+  ]
+}
+```
+
+`write-own-logs`:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    { "Sid": "WriteOwnLogStreams",
       "Effect": "Allow",
       "Action": ["logs:CreateLogStream", "logs:PutLogEvents", "logs:DescribeLogStreams"],
       "Resource": "arn:aws:logs:us-east-2:<ACCOUNT_ID>:log-group:/ramos/*" },
@@ -160,40 +255,67 @@ placeholder and narrow it after step 2, or scope that one statement to
 }
 ```
 
-Every `Resource` is scoped. `ssm:GetParameter` reaches this deployment's own
-prefix and not every parameter in the account; `kms:Decrypt` is further
-conditioned on being reached *through SSM*, so the role cannot use the key
-directly; logs and metrics are confined to `/ramos/*` and the `ramos` namespace.
-`cloudwatch:PutMetricData` has `Resource: "*"` because the API supports no
-resource-level permission — the namespace condition is the control there, and it
-is the only one available.
+**These two blocks are a record, not the source.** `infrastructure.yaml` is the
+source, and `test_aws_ec2_rds_candidate.py` compares the actions and the
+statement ids here against the actions and statement ids there — so a permission
+added to the template and not to this section fails a test rather than quietly
+making the administrator's inventory wrong.
 
-**What must NOT be on it:**
+Every `Resource` that *can* be scoped is scoped:
 
-- **No `AdministratorAccess`, and no IAM permissions of any kind.** The instance
-  never calls IAM.
-- **No S3 permissions.** S3 is deferred (§12). When the backup phase arrives it
+- `ssm:GetParameter` reaches this deployment's own prefix and not every
+  parameter in the account — including not any other application's. **Singular
+  only**: `ssm:GetParameters` was granted and never called, since
+  `fetch-secrets.sh` reads one name at a time. Batching them later needs it
+  back, and the allow-list test will say so.
+- **This is a claim about the inline policies.** The role's effective
+  permissions are their union with `AmazonSSMManagedInstanceCore`, whose
+  contents are AWS's and are not visible from this repository — so the same
+  caveat stated above for S3 applies to `ssm:GetParameter` too. Confirm against
+  the account with `aws iam get-policy-version` if the distinction ever
+  matters.
+- `kms:Decrypt` names one key, this stack's, and **is further conditioned on
+  being reached through SSM**. That condition is the half that matters: without
+  it the role could use the key directly against everything else it protects —
+  the EBS volume's data key, an RDS snapshot's, a future bucket's.
+- `logs:*` is confined to `/ramos/*`, and **`logs:CreateLogGroup` is
+  deliberately absent**: the group is created by the stack with a retention
+  policy and a CMK, and a role that can create groups can create one with
+  neither.
+- `cloudwatch:PutMetricData` is the one `Resource: "*"`, because the API
+  supports **no** resource-level permission — there is no metric ARN to name.
+  The namespace condition is the only scoping AWS offers and it is applied.
+  Said plainly rather than left looking like an oversight.
+
+**What is deliberately absent — and it is absent rather than explicitly
+denied:**
+
+- **`AdministratorAccess`, IAM FullAccess, and any `iam:` or `sts:` action at
+  all**, `iam:CreateRole`, `iam:CreatePolicy` and `iam:PassRole` included. The
+  instance never calls IAM, and it cannot modify the role it runs under.
+- **Any S3 action.** S3 is deferred (§12). When the backup phase arrives it
   needs `s3:PutObject` on `<bucket>/postgres/*`, `s3:ListBucket` and
   `kms:GenerateDataKey` — added *then*, with the bucket, not now.
-- **Never `s3:GetObject`, even in that later phase.** An instance that can read
-  its own backups is an instance an attacker reads every tenant's rows from
+- **`s3:GetObject`, ever, including in that later phase.** An instance that can
+  read its own backups is an instance an attacker reads every tenant's rows from
   without touching the database. That is why `backup-logical.sh` verifies its
   upload with `list-objects-v2` rather than `head-object`, which has no separate
   IAM action and is authorised by `s3:GetObject`.
-- **No `secretsmanager:*`.** The RDS master secret is read *by you*, from your
-  own workstation, in step 5. The instance never sees it.
+- **`secretsmanager:*`.** Secrets Manager is approved and is still not here. The
+  one secret it holds is the RDS master password, and the instance never reads
+  it — you do, once, from your own workstation, in step 5. Granting the runtime
+  role `GetSecretValue` would hand the internet-facing process the credential
+  that can rewrite every table it is forbidden to touch.
+- **Any long-lived access key.** There is no `AWS::IAM::User` and no
+  `AWS::IAM::AccessKey` in the template and there must never be one. The
+  instance gets short-lived credentials from the instance profile over IMDSv2;
+  a permanent key is a credential that sits on disk, outlives the instance, and
+  appears in no rotation anybody runs.
 
-**The trust policy** is the ordinary EC2 one:
-
-```json
-{ "Version": "2012-10-17",
-  "Statement": [{ "Effect": "Allow",
-                  "Principal": { "Service": "ec2.amazonaws.com" },
-                  "Action": "sts:AssumeRole" }] }
-```
-
-Then the instance profile, with that role in it. Its **name** is what you pass
-as `ExistingInstanceProfileName`.
+An explicit `Deny` for those was considered and rejected. A `Deny` on a role
+that grants nothing of the kind reads as a control and defends nothing the
+absence does not already defend. What makes the absence a control rather than an
+oversight is that four tests assert it.
 
 ### 2. Deploy the infrastructure
 
@@ -214,12 +336,12 @@ aws cloudformation deploy \
   --template-file deploy/aws/infrastructure.yaml \
   --stack-name ramos-production \
   --region us-east-2 \
+  --capabilities CAPABILITY_NAMED_IAM \
   --parameter-overrides \
       VpcId=vpc-0d832ea4ad3b12a65 \
       AppSubnetId=<one existing public subnet id> \
       DbSubnetAAz=<that subnet's AZ> \
       DbSubnetBAz=<a different AZ> \
-      ExistingInstanceProfileName=<from step 1b> \
       InstanceType=t3.medium \
       AlarmEmail=you@yourfirm.com \
   --no-execute-changeset          # READ IT FIRST
@@ -251,11 +373,31 @@ who can change the database's major version from the command line is one
 the one property in the template where the wrong value is unrecoverable rather
 than merely wrong.
 
-**There is no `--capabilities CAPABILITY_NAMED_IAM`, and its absence is the
-point.** The template creates no IAM resource, so the flag is not needed — and
-if a future edit reintroduces one, the deploy will fail asking for the
-capability rather than quietly performing an IAM mutation in an account whose
-operator cannot make one. Do not add the flag back to get past that error.
+**`--capabilities CAPABILITY_NAMED_IAM` is back, intentionally, and it is worth
+knowing exactly what it is and is not.**
+
+The previous revision had no capability flag at all, because the template
+created no IAM resource. It creates two again — `InstanceRole` and
+`InstanceProfile`, §1b — now that the operator holds temporary administrative
+access, so a flag is required.
+
+**Why the wider `NAMED_IAM` rather than plain `CAPABILITY_IAM`.** Both are
+acknowledgements, not grants: neither gives the deploying identity a single
+permission it did not already have, and CloudFormation refuses the stack without
+the right one purely so that nobody creates IAM resources by accident.
+`CAPABILITY_IAM` covers IAM resources whose names CloudFormation generates;
+`CAPABILITY_NAMED_IAM` is required the moment you name one yourself. This
+template names both, and that is the deliberate half: the administrator asked
+for an inventory of what was created, and **`ramos-instance` is an answer while
+`ramos-production-InstanceRole-1QK2J9XYZABC` is a thing you have to go and look
+up**. The trade is a wider acknowledgement in the deploy command against a role
+that can be named, found, audited and reasoned about a year from now, and it is
+taken knowingly.
+
+**What it does not license.** If a change set ever shows an IAM resource you did
+not expect — a second role, a user, an access key, a policy naming an action
+outside §1b — the flag is not the reason it is there and adding a flag is never
+the fix. Read the change set. That is what `--no-execute-changeset` is for.
 
 `DbSubnetBAz` **must differ** from `DbSubnetAAz`: an RDS DB subnet group needs
 two availability zones even for a Single-AZ instance and RDS refuses the group
@@ -382,17 +524,26 @@ tunnel fault.
 
 ### 8. Cloudflare Access with Microsoft Entra ID — BEFORE the tunnel carries traffic
 
-> **CLOUDFLARE APPROVAL IS STILL PENDING. Sections 8 and 9 are written and are
-> not yet actionable.** Nothing in them has been requested from Cloudflare and
-> no tunnel exists. Until approval arrives, the application is reachable only
-> from inside the instance, and the one sanctioned way to reach it from a
-> workstation is **SSM Session Manager port forwarding — §11a**. Do not add a
-> temporary inbound rule to bridge the gap; §11a says why doing that here is
-> worse than it looks.
+> **CLOUDFLARE ACCESS AND CLOUDFLARE TUNNEL ARE APPROVED.** This section and §9
+> are live steps. Production ingress is:
 >
-> Nothing else in this runbook depends on Cloudflare. Steps 1–7 and 10–12 can
-> be completed, and the application can be brought up and verified, with the
-> approval outstanding.
+> ```
+> User -> Microsoft Entra ID -> Cloudflare Access -> Cloudflare edge
+>      -> Cloudflare Tunnel -> cloudflared on EC2 -> 127.0.0.1:8000 -> Ramos
+> ```
+>
+> **Approval changed the schedule, not the design.** The application security
+> group still has ZERO inbound rules — before Cloudflare and after it — and
+> uvicorn still binds `127.0.0.1`. The tunnel is an OUTBOUND connection
+> cloudflared opens; nothing listens, and nothing about having a tunnel makes an
+> inbound rule appropriate. §11a still says why one would be worse than it looks.
+>
+> **Do this section before §9, and do §11 before either.** The obvious order is
+> wrong twice over: a tunnel created before Access exists makes the application
+> reachable by anyone who resolves the name, behind nothing but Ramos's own
+> login, which has no MFA — and a tunnel pointed at an application nobody has
+> verified is two problems arriving as one. Bring it up and check it over SSM
+> port forwarding first (§11, §11a), then Access, then the tunnel.
 
 Decision N4 is settled: **Microsoft Entra ID**, because every intended user
 already has a company Microsoft account. Not Google Workspace, and **not
@@ -706,10 +857,11 @@ which it stops being optional.
 
 ### 9. The tunnel
 
-> **Pending the same approval as §8.** Do not run these commands until
-> Cloudflare Access exists with the Entra policy above: creating the tunnel
-> first makes the application reachable by anyone who resolves the name, behind
-> nothing but Ramos's own login, which has no MFA.
+> **Approved, and still last.** Do not run these commands until Cloudflare
+> Access exists with the Entra policy above and the application has been
+> verified over SSM port forwarding (§11a). Creating the tunnel first makes the
+> application reachable by anyone who resolves the name, behind nothing but
+> Ramos's own login, which has no MFA. Approval removed the wait, not the order.
 
 ```bash
 cloudflared tunnel login
@@ -759,13 +911,23 @@ curl -sSI https://ramos.yourfirm.com/login
 curl -sS -H 'Host: not-your-domain.com' https://ramos.yourfirm.com/login   # expect 421
 ```
 
-### 11a. Reaching the application before Cloudflare — the only sanctioned way
+### 11a. Reaching the application before the tunnel — and afterwards
 
-**SSM Session Manager port forwarding.** While Cloudflare approval is
-outstanding there is no tunnel, uvicorn binds `127.0.0.1`, and the security
-group has no inbound rule — so the application is reachable only from inside the
-instance. Port forwarding is how you reach it from a workstation without
-changing any of that:
+**SSM Session Manager port forwarding.** This is NOT a workaround for the wait
+that no longer exists. Cloudflare is approved, and this step keeps its place for
+two reasons that outlive the approval:
+
+- **The tunnel is §9 and this is §11a, deliberately.** At this point in the
+  runbook the application has just started and no tunnel exists yet. Verifying
+  it here is what stops §9 pointing a public hostname at something nobody has
+  checked.
+- **It stays the administrative path afterwards.** uvicorn binds `127.0.0.1` and
+  the security group has no inbound rule, both permanently, so this remains the
+  only way to reach the application from a workstation without going through
+  Cloudflare — which is exactly what you want when you are diagnosing
+  Cloudflare.
+
+Port forwarding reaches it without changing any of that:
 
 ```bash
 aws ssm start-session \
@@ -831,7 +993,7 @@ backed-up deployment.
 > 1. the bucket, its TLS-only policy, its lifecycle rule and its KMS grant, put
 >    back in `infrastructure.yaml`;
 > 2. `s3:PutObject` on `<bucket>/postgres/*`, `s3:ListBucket` and
->    `kms:GenerateDataKey` added to the administrator's role from §1b — and
+>    `kms:GenerateDataKey` added to the instance role the stack creates, §1b — and
 >    **never `s3:GetObject`**;
 > 3. **`BYPASSRLS` confirmed grantable on RDS**, which is still unverified —
 >    see the note in step 5. `pg_dump` as `ramos_owner` fails outright, because

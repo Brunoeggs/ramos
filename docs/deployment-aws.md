@@ -6,8 +6,19 @@ development and Bloomberg workstation, which is still a Windows PC and still
 needs most of what it says. What changed is where production lives.
 
 The runbook is [deploy/aws/README.md](../deploy/aws/README.md). This document is
-the reasoning: what moved, what it was replaced with, what it costs, and the
-four decisions still outstanding.
+the reasoning: what moved, what it was replaced with, what it costs, and which
+decisions are still outstanding.
+
+**Approval status.** The AWS administrator has approved EC2, RDS, S3, Systems
+Manager, Secrets Manager, CloudWatch, networking, **Cloudflare Access and
+Cloudflare Tunnel**, `us-east-2`, and the existing VPC — which the
+administrator refers to as the NY-Platform VPC and which appears in every
+command here as `vpc-0d832ea4ad3b12a65` — and has
+granted the operator **temporary** administrative access to create the EC2
+instance role. **N5 (Multi-AZ) was not part of that and remains open** —
+`MultiAZ: false` is a proposal, not a decision. S3 is approved and stays
+deferred anyway: the application does not use it, and permission being available
+is not a reason to create a bucket.
 
 **Nothing here has been executed.** The templates and scripts are authored,
 syntax-checked and reviewed; no AWS account has seen them.
@@ -69,7 +80,7 @@ Two facts measured on the running system, because they size everything below:
         |  EXISTING public subnet (route table, not reachability)       |
         |  +---------------------------------------------------+       |
         |  |  EC2  t3.medium x86-64, Ubuntu 24.04, encrypted gp3|       |
-        |  |  instance profile: created by an administrator     |       |
+        |  |  instance profile: ramos-instance, made by the stack|      |
         |  |                                                    |       |
         |  |   cloudflared  ---- loopback ---->  uvicorn        |       |
         |  |   (systemd)                         127.0.0.1:8000 |       |
@@ -434,7 +445,7 @@ bucket key, versioning, a TLS-only policy, `BucketOwnerEnforced`, no website
 hosting and lifecycle rules is a thing to **create**, not to find. Choosing A or
 A′ therefore means restoring the bucket to the template first, together with the
 `s3:PutObject` / `s3:ListBucket` / `kms:GenerateDataKey` grants on the
-administrator-created instance role — and still never `s3:GetObject`.
+instance role the stack creates — and still never `s3:GetObject`.
 
 The upload sequence itself is unchanged: upload → validate → atomic activate →
 export pinned to the exact version, so a half-uploaded file is never consumed.
@@ -795,8 +806,14 @@ needs no new work.
    read/run pairs is a separate decision — and note that the `WORKBOOK_EXPORT`
    split is the worked example of how to do it.
 
-**N5 — Multi-AZ.** £11/month for automatic failover. Answerable only by
-someone who can price an hour of downtime.
+**N5 — Multi-AZ. STILL OPEN, and explicitly not covered by the administrator
+approval.** £11/month for automatic failover. The approval covered RDS; it said
+nothing about availability, and this question was not put to them — so
+`MultiAZ: false` in the template is a **proposed initial configuration**, not a
+decision anyone has signed. Answerable only by someone who can price an hour of
+downtime, or by a company policy that requires Multi-AZ regardless. Flipping it
+later is an in-place modification, not a rebuild: the two database subnets in
+two availability zones already exist for it.
 
 **N6 — Bloomberg licensing.** Whether Bloomberg-derived values may be stored in
 AWS at all. They already are stored in Postgres today and Postgres is what is

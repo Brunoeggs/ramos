@@ -326,48 +326,48 @@ def test_the_master_password_is_never_in_the_template(template: dict) -> None:
 
 # --------------------------------------------------------------------- IAM
 #
-# THE SUBJECT OF THESE TWO MOVED, AND THEY MOVED WITH IT.
+# THE SUBJECT OF THESE MOVED TWICE, AND THEY MOVED WITH IT BOTH TIMES.
 #
-# They used to read `InstanceRole` out of `infrastructure.yaml`. The template
-# creates no IAM resource any more -- the operator holds no IAM permission, and
-# a refused `iam:CreateRole` rolls back the entire stack, RDS included -- so the
-# role is created by an administrator out of band and its required contents are
-# written out in README.md under "What the administrator must create".
+# Originally they read `InstanceRole` out of `infrastructure.yaml`. When the
+# operator turned out to have no IAM permission, the template stopped creating
+# the role and these were re-pointed at the README section telling an
+# administrator what to build instead. The operator now holds temporary
+# administrative access, the template creates the role again, and the template
+# is the source of truth again.
 #
-# That is the only artifact left that states the permissions, so it is what
-# these assert over. Deleting them along with the resource would have been the
-# easy move and the wrong one: the permissions did not stop mattering when they
-# stopped being CloudFormation's to create, and an over-broad grant pasted into
-# a console is exactly as dangerous as an over-broad grant in a template. What
-# is genuinely lost is enforcement -- nothing here can check what the
-# administrator actually built -- and README.md says so in those words.
+# The README still documents it -- the administrator asked for an inventory of
+# the roles and policies created -- so there are now two statements of the same
+# permissions, which is how two statements come to disagree.
+# `test_the_documented_policy_matches_the_one_the_stack_creates` is what stops
+# that: the record is compared against the thing it records, and a permission
+# added to one and not the other fails rather than quietly making the
+# administrator's inventory wrong.
 
 
-def _admin_role_policy() -> dict:
-    """The inline policy README.md tells the administrator to attach.
-
-    Parsed as JSON rather than grepped, so a malformed block fails here instead
-    of being pasted into a console. Identified by carrying `Statement`, so the
-    trust policy in the same section -- also a ```json block -- is not mistaken
-    for it.
-    """
-    readme = read("README.md")
-    blocks = re.findall(r"```json\n(.*?)```", readme, re.S)
-    assert blocks, "README.md documents no IAM policy for the administrator to create"
-    candidates = []
-    for block in blocks:
-        try:
-            parsed = json.loads(block)
-        except json.JSONDecodeError as exc:  # pragma: no cover - a real failure
-            pytest.fail(f"README.md contains an unparseable json block: {exc}")
-        if isinstance(parsed, dict) and "Statement" in parsed:
-            candidates.append(parsed)
-    inline = [p for p in candidates if any("Action" in st for st in p["Statement"])
-              and not any(st.get("Action") == "sts:AssumeRole" for st in p["Statement"])]
-    assert len(inline) == 1, (
-        f"expected exactly one inline instance-role policy in README.md, found {len(inline)}"
+def _role() -> dict:
+    """The instance role, from the template. The source of truth."""
+    yaml = pytest.importorskip(
+        "yaml", reason="pyyaml is a dev-only tool and is not in the production lock"
     )
-    return inline[0]
+
+    class Loader(yaml.SafeLoader):
+        pass
+
+    def keep(loader, suffix, node):
+        name = "Ref" if suffix == "Ref" else f"Fn::{suffix}"
+        if isinstance(node, yaml.ScalarNode):
+            return {name: loader.construct_scalar(node)}
+        if isinstance(node, yaml.SequenceNode):
+            return {name: loader.construct_sequence(node, deep=True)}
+        return {name: loader.construct_mapping(node, deep=True)}
+
+    Loader.add_multi_constructor("!", keep)
+    doc = yaml.load(read("infrastructure.yaml"), Loader)
+    roles = [
+        b for b in doc["Resources"].values() if b["Type"] == "AWS::IAM::Role"
+    ]
+    assert len(roles) == 1, f"expected exactly one IAM role, found {len(roles)}"
+    return roles[0]["Properties"]
 
 
 def _as_list(value) -> list:
@@ -380,17 +380,25 @@ def _as_list(value) -> list:
     return [value]
 
 
-def _actions(policy: dict) -> set:
+def _statements(role: dict) -> list:
+    out = []
+    for policy in role.get("Policies", []):
+        for statement in policy["PolicyDocument"]["Statement"]:
+            if "Action" not in statement:
+                # NotAction is legal and means the OPPOSITE of what everything
+                # below assumes. Refuse it with a message rather than raising
+                # KeyError from inside a helper.
+                pytest.fail(
+                    f"a statement in {policy['PolicyName']} has no Action "
+                    f"(NotAction is not supported by these checks): {statement}"
+                )
+            out.append((policy["PolicyName"], statement))
+    return out
+
+
+def _actions(role: dict) -> set:
     out = set()
-    for statement in policy["Statement"]:
-        if "Action" not in statement:
-            # NotAction is a legal and ordinary least-privilege idiom, and it
-            # means the opposite of what everything below assumes. Refuse it
-            # with a message rather than raising KeyError from inside a helper.
-            pytest.fail(
-                f"a statement in README.md's instance-role policy has no "
-                f"Action (NotAction is not supported by these checks): {statement}"
-            )
+    for _, statement in _statements(role):
         out.update(_as_list(statement["Action"]))
     return out
 
@@ -398,15 +406,21 @@ def _actions(policy: dict) -> set:
 def test_the_instance_role_carries_no_s3_permission_at_all() -> None:
     """S3 is deferred from phase 1, and the deferral has to reach the role too.
 
-    Half a deferral -- a bucket removed and a grant left behind -- is a role
-    carrying permissions on a resource nobody reviews, which is what an added
-    back bucket would silently inherit rather than be deliberately given.
+    Approval is not a reason: S3 IS approved now, and the application still does
+    not use it. Half a deferral -- a bucket removed and a grant left behind --
+    is a role holding permissions on a resource nobody reviews, which is what an
+    added-back bucket would silently inherit rather than be deliberately given.
 
-    The prohibition on `s3:GetObject` outlives the deferral and is asserted
-    separately below, because it is the one that stays true in phase 2.
+    THIS IS A CLAIM ABOUT THE INLINE POLICIES AND NOTHING ELSE.
+    `AmazonSSMManagedInstanceCore` is an ARN; its contents are AWS's, they
+    change without this template changing, and AWS documents it as including
+    scoped `s3:GetObject` on the AWS-owned buckets the SSM agent distributes
+    itself from. Asserting "this role touches no S3 anywhere" would therefore be
+    an overclaim. The true, narrower claim -- no inline grant, and no bucket of
+    this firm's -- is what is asserted, and README.md says the same thing in the
+    same words.
     """
-    actions = _actions(_admin_role_policy())
-    s3 = {a for a in actions if a.startswith("s3:")}
+    s3 = {a for a in _actions(_role()) if a.startswith("s3:")}
     assert not s3, f"S3 is deferred from phase 1 but the role still grants {sorted(s3)}"
 
 
@@ -421,70 +435,184 @@ def test_the_instance_may_never_read_or_delete_a_backup() -> None:
     `list-objects-v2` rather than `head-object`, HeadObject having no separate
     IAM action and being authorised by `s3:GetObject`.
     """
-    actions = _actions(_admin_role_policy())
+    actions = _actions(_role())
     for forbidden in ("s3:GetObject", "s3:DeleteObject", "s3:*"):
         assert forbidden not in actions, f"the instance role grants {forbidden}"
     assert "*" not in actions, "the instance role grants every action in AWS"
 
-    # Deliberately NOT "list-objects-v2 appears somewhere in the README". That
-    # is satisfied by the sentence explaining the rule, which is the prose
-    # anti-pattern this module's docstring refuses -- and the real invocation is
-    # already asserted by
-    # `test_the_backup_confirms_the_upload_without_needing_read_access`. What is
-    # checked here is the one thing only the README can carry: the PROHIBITION,
-    # in the list an administrator reads before creating the role.
     readme = read("README.md")
-    assert "Never `s3:GetObject`" in readme, (
-        "README.md no longer forbids s3:GetObject in the administrator's "
-        "instructions, so the next person to hit a head-object failure adds it"
+    assert "`s3:GetObject`, ever" in readme, (
+        "README.md no longer forbids s3:GetObject in the role's record, so the "
+        "next person to hit a head-object failure adds it"
     )
 
 
 def test_the_instance_role_asks_for_no_iam_permission() -> None:
-    """The operator has none to delegate, and the instance calls IAM never."""
-    actions = _actions(_admin_role_policy())
-    granted = {a for a in actions if a.startswith(("iam:", "sts:"))}
+    """It cannot create a role, pass one, or modify the one it runs under.
+
+    Asserted by absence, because that is how the template expresses it: an
+    explicit Deny on a role that grants nothing of the kind reads as a control
+    and defends nothing the absence does not already defend. What makes the
+    absence a control rather than an oversight is this test.
+    """
+    role = _role()
+    granted = {a for a in _actions(role) if a.startswith(("iam:", "sts:"))}
     assert not granted, f"the instance role reaches IAM: {sorted(granted)}"
-    readme = read("README.md")
-    assert "No `AdministratorAccess`" in readme
+
+    managed = _as_list(role.get("ManagedPolicyArns", []))
+    blob = json.dumps(managed)
+    for forbidden in ("AdministratorAccess", "IAMFullAccess", "PowerUserAccess"):
+        assert forbidden not in blob, f"the role attaches {forbidden}"
+
+    # The trust policy is the other half: only EC2 may assume it.
+    trust = role["AssumeRolePolicyDocument"]["Statement"]
+    assert len(trust) == 1
+    assert trust[0]["Principal"] == {"Service": "ec2.amazonaws.com"}
+    assert trust[0]["Action"] == "sts:AssumeRole"
 
 
 def test_secret_access_is_scoped_to_this_deployments_prefix() -> None:
     """Scoped to this deployment's own prefix, not to every parameter in the
     account -- and the KMS grant conditioned on being reached THROUGH ssm, so
-    the role cannot use the key directly."""
-    policy = _admin_role_policy()
-    actions = _actions(policy)
+    the role cannot use the key directly against everything else it protects."""
+    role = _role()
+    actions = _actions(role)
     assert "ssm:GetParameter" in actions
     assert "ssm:*" not in actions
 
-    for statement in policy["Statement"]:
+    saw_ssm = saw_kms = False
+    for name, statement in _statements(role):
         acts = _as_list(statement["Action"])
         if any(a.startswith("ssm:") for a in acts):
+            saw_ssm = True
             assert "Resource" in statement, (
-                f"the ssm statement uses NotResource, which these checks cannot "
-                f"reason about: {statement}"
+                f"{name} uses NotResource, which these checks cannot reason "
+                f"about: {statement}"
             )
-            resources = _as_list(statement["Resource"])
-            for resource in resources:
-                assert resource != "*", "ssm reads every parameter in the account"
-                assert "parameter/ramos/production/" in resource, (
-                    f"ssm:GetParameter is not scoped to this deployment: {resource}"
+            for resource in _as_list(statement["Resource"]):
+                blob = json.dumps(resource)
+                assert blob != '"*"', "ssm reads every parameter in the account"
+                assert "/production/" in blob and "parameter/" in blob, (
+                    f"ssm:GetParameter is not scoped to this deployment: {blob}"
                 )
         if "kms:Decrypt" in acts:
+            saw_kms = True
             via = statement.get("Condition", {}).get("StringEquals", {})
             assert "kms:ViaService" in via, (
-                "kms:Decrypt is not conditioned on being reached through SSM, so "
-                "the role can use the key directly"
+                "kms:Decrypt is not conditioned on being reached through SSM, "
+                "so the role can use the key directly -- against the EBS "
+                "volume's data key, an RDS snapshot's, a future bucket's"
+            )
+            assert "ssm." in json.dumps(via["kms:ViaService"])
+            assert "kms:*" not in acts
+
+    assert saw_ssm, "the role reads no SSM parameter, so it cannot get its secrets"
+    assert saw_kms, "the role cannot decrypt a SecureString, so the reads fail"
+
+    # And the template must still not widen it, whatever a later edit adds.
+    assert not re.search(r"""Action:\s*["']?ssm:\*""", read("infrastructure.yaml"))
+
+
+def test_cloudwatch_access_is_scoped_as_far_as_the_apis_allow() -> None:
+    """One of these can be resource-scoped and one genuinely cannot.
+
+    `logs:*` is confined to this deployment's log groups. `cloudwatch:PutMetricData`
+    supports NO resource-level permission -- there is no metric ARN to name --
+    so it is `Resource: "*"` with the namespace condition, which is the only
+    scoping AWS offers. Asserted separately so that the `"*"` is visibly the
+    documented exception rather than something that crept in.
+    """
+    role = _role()
+    for name, statement in _statements(role):
+        acts = _as_list(statement["Action"])
+        if any(a.startswith("logs:") for a in acts):
+            assert "logs:CreateLogGroup" not in acts, (
+                "a role that can create log groups can create one with no "
+                "retention policy and no CMK; the stack creates the group"
+            )
+            for resource in _as_list(statement["Resource"]):
+                assert json.dumps(resource) != '"*"', "logs are account-wide"
+        if "cloudwatch:PutMetricData" in acts:
+            condition = statement.get("Condition", {}).get("StringEquals", {})
+            assert "cloudwatch:namespace" in condition, (
+                "PutMetricData has no resource-level permission, so without the "
+                "namespace condition this is unscoped metric write"
             )
 
-    # And the template must still not define one, whatever a later edit adds.
-    # Quoted OR bare. `infrastructure.yaml` already writes `Action: "kms:*"`,
-    # so a re-introduced `ssm:*` would most naturally be written the same way --
-    # and the interposed quote defeated the original bare-only pattern, which
-    # made this line pass on exactly the input it exists to refuse.
-    template_text = read("infrastructure.yaml")
-    assert not re.search(r"""Action:\s*["']?ssm:\*""", template_text)
+
+def test_no_long_lived_access_key_exists_anywhere(template: dict) -> None:
+    """The instance takes short-lived credentials from the instance profile over
+    IMDSv2. A permanent key is a credential that sits on disk, outlives the
+    instance, and appears in no rotation anybody runs.
+
+    ASSERTED ON RESOURCE TYPES AND ON ASSIGNMENTS, NOT ON FILE TEXT, and the
+    first draft got that wrong in the way this module keeps warning about: it
+    searched the template for the string "AWS::IAM::AccessKey" and failed on the
+    template's own comment saying there must never be one. A substring check
+    cannot tell a resource from a sentence refusing to create it -- which is the
+    same defect as asserting `"head-object" not in script` against a comment
+    telling you not to use head-object.
+    """
+    kinds = {b["Type"] for b in template["Resources"].values()}
+    for forbidden in ("AWS::IAM::AccessKey", "AWS::IAM::User", "AWS::IAM::Group"):
+        assert forbidden not in kinds, f"the template creates an {forbidden}"
+
+    # An assignment, not a mention: a line telling the operator NOT to set these
+    # is correct and must not fail.
+    env = read("production.env.example")
+    for forbidden in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"):
+        assert not re.search(rf"^\s*{forbidden}\s*=", env, re.M), (
+            f"{forbidden} is assigned in the committed environment file; the "
+            f"instance profile is what supplies credentials"
+        )
+
+
+def test_the_documented_policy_matches_the_one_the_stack_creates() -> None:
+    """Two statements of one set of permissions is how they come to disagree.
+
+    README.md 1b reproduces the role's inline policies as the administrator's
+    record. The template is the source. This compares the record against the
+    thing it records -- by statement id and by action -- so a permission added
+    to the template and not to the README fails here rather than silently making
+    the inventory the administrator was promised untrue.
+
+    Compared on Sids and actions rather than on whole documents: the ARNs in the
+    template are `Fn::Sub` expressions and the ones in the README are resolved
+    examples with `<ACCOUNT_ID>` in them, and demanding those match textually
+    would force the record to become unreadable to be correct.
+    """
+    role = _role()
+    template_sids = {st.get("Sid") for _, st in _statements(role)}
+    assert None not in template_sids, (
+        "every statement needs a Sid for the documentation to be checkable"
+    )
+
+    readme = read("README.md")
+    documented: list[dict] = []
+    for block in re.findall(r"```json\n(.*?)```", readme, re.S):
+        try:
+            parsed = json.loads(block)
+        except json.JSONDecodeError as exc:  # pragma: no cover - a real failure
+            pytest.fail(f"README.md contains an unparseable json block: {exc}")
+        if isinstance(parsed, dict) and "Statement" in parsed:
+            documented.extend(
+                st for st in parsed["Statement"] if st.get("Action") != "sts:AssumeRole"
+            )
+    assert documented, "README.md documents no inline policy for the role"
+
+    documented_sids = {st.get("Sid") for st in documented}
+    assert documented_sids == template_sids, (
+        f"README.md 1b and infrastructure.yaml disagree about which statements "
+        f"the role has.\n  only in the template: {sorted(template_sids - documented_sids)}"
+        f"\n  only in the README:   {sorted(documented_sids - template_sids)}"
+    )
+
+    for statement in documented:
+        match = next(st for _, st in _statements(role) if st["Sid"] == statement["Sid"])
+        assert set(_as_list(statement["Action"])) == set(_as_list(match["Action"])), (
+            f"statement {statement['Sid']} grants different actions in README.md "
+            f"than in infrastructure.yaml"
+        )
 
 
 # ---------------------------------------------------------------- the units
