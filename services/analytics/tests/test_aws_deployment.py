@@ -325,36 +325,166 @@ def test_the_master_password_is_never_in_the_template(template: dict) -> None:
 
 
 # --------------------------------------------------------------------- IAM
+#
+# THE SUBJECT OF THESE TWO MOVED, AND THEY MOVED WITH IT.
+#
+# They used to read `InstanceRole` out of `infrastructure.yaml`. The template
+# creates no IAM resource any more -- the operator holds no IAM permission, and
+# a refused `iam:CreateRole` rolls back the entire stack, RDS included -- so the
+# role is created by an administrator out of band and its required contents are
+# written out in README.md under "What the administrator must create".
+#
+# That is the only artifact left that states the permissions, so it is what
+# these assert over. Deleting them along with the resource would have been the
+# easy move and the wrong one: the permissions did not stop mattering when they
+# stopped being CloudFormation's to create, and an over-broad grant pasted into
+# a console is exactly as dangerous as an over-broad grant in a template. What
+# is genuinely lost is enforcement -- nothing here can check what the
+# administrator actually built -- and README.md says so in those words.
 
 
-def test_the_instance_cannot_read_or_delete_its_own_backups(template: dict) -> None:
-    """An instance that can read its backups is one an attacker reads every
-    tenant's rows from without touching the database; one that can delete them
-    is a step from ransomware."""
-    policies = template["Resources"]["InstanceRole"]["Properties"]["Policies"]
-    bucket = next(p for p in policies if p["PolicyName"] == "backup-bucket")
-    actions = {
-        action
-        for statement in bucket["PolicyDocument"]["Statement"]
-        for action in (
-            statement["Action"]
-            if isinstance(statement["Action"], list)
-            else [statement["Action"]]
-        )
-    }
-    assert "s3:PutObject" in actions
-    assert "s3:GetObject" not in actions
-    assert "s3:DeleteObject" not in actions
-    assert not any(a.startswith("s3:*") or a == "*" for a in actions)
+def _admin_role_policy() -> dict:
+    """The inline policy README.md tells the administrator to attach.
+
+    Parsed as JSON rather than grepped, so a malformed block fails here instead
+    of being pasted into a console. Identified by carrying `Statement`, so the
+    trust policy in the same section -- also a ```json block -- is not mistaken
+    for it.
+    """
+    readme = read("README.md")
+    blocks = re.findall(r"```json\n(.*?)```", readme, re.S)
+    assert blocks, "README.md documents no IAM policy for the administrator to create"
+    candidates = []
+    for block in blocks:
+        try:
+            parsed = json.loads(block)
+        except json.JSONDecodeError as exc:  # pragma: no cover - a real failure
+            pytest.fail(f"README.md contains an unparseable json block: {exc}")
+        if isinstance(parsed, dict) and "Statement" in parsed:
+            candidates.append(parsed)
+    inline = [p for p in candidates if any("Action" in st for st in p["Statement"])
+              and not any(st.get("Action") == "sts:AssumeRole" for st in p["Statement"])]
+    assert len(inline) == 1, (
+        f"expected exactly one inline instance-role policy in README.md, found {len(inline)}"
+    )
+    return inline[0]
+
+
+def _as_list(value) -> list:
+    """IAM takes a bare string or a list almost everywhere, and the two are not
+    interchangeable to Python. `Resource: "*"` and `Resource: ["*"]` mean the
+    same thing to AWS; `!= "*"` catches only the first, and `"x" in value`
+    silently changes from substring to membership between them."""
+    if isinstance(value, list):
+        return value
+    return [value]
+
+
+def _actions(policy: dict) -> set:
+    out = set()
+    for statement in policy["Statement"]:
+        if "Action" not in statement:
+            # NotAction is a legal and ordinary least-privilege idiom, and it
+            # means the opposite of what everything below assumes. Refuse it
+            # with a message rather than raising KeyError from inside a helper.
+            pytest.fail(
+                f"a statement in README.md's instance-role policy has no "
+                f"Action (NotAction is not supported by these checks): {statement}"
+            )
+        out.update(_as_list(statement["Action"]))
+    return out
+
+
+def test_the_instance_role_carries_no_s3_permission_at_all() -> None:
+    """S3 is deferred from phase 1, and the deferral has to reach the role too.
+
+    Half a deferral -- a bucket removed and a grant left behind -- is a role
+    carrying permissions on a resource nobody reviews, which is what an added
+    back bucket would silently inherit rather than be deliberately given.
+
+    The prohibition on `s3:GetObject` outlives the deferral and is asserted
+    separately below, because it is the one that stays true in phase 2.
+    """
+    actions = _actions(_admin_role_policy())
+    s3 = {a for a in actions if a.startswith("s3:")}
+    assert not s3, f"S3 is deferred from phase 1 but the role still grants {sorted(s3)}"
+
+
+def test_the_instance_may_never_read_or_delete_a_backup() -> None:
+    """Stated as a prohibition rather than as a shape, so it survives phase 2.
+
+    An instance that can read its own backups is an instance an attacker reads
+    every tenant's rows from without touching the database; one that can delete
+    them is a step from ransomware. When the bucket comes back, `s3:PutObject`,
+    `s3:ListBucket` and `kms:GenerateDataKey` come with it and these three do
+    not -- which is also why `backup-logical.sh` verifies an upload with
+    `list-objects-v2` rather than `head-object`, HeadObject having no separate
+    IAM action and being authorised by `s3:GetObject`.
+    """
+    actions = _actions(_admin_role_policy())
+    for forbidden in ("s3:GetObject", "s3:DeleteObject", "s3:*"):
+        assert forbidden not in actions, f"the instance role grants {forbidden}"
+    assert "*" not in actions, "the instance role grants every action in AWS"
+
+    # Deliberately NOT "list-objects-v2 appears somewhere in the README". That
+    # is satisfied by the sentence explaining the rule, which is the prose
+    # anti-pattern this module's docstring refuses -- and the real invocation is
+    # already asserted by
+    # `test_the_backup_confirms_the_upload_without_needing_read_access`. What is
+    # checked here is the one thing only the README can carry: the PROHIBITION,
+    # in the list an administrator reads before creating the role.
+    readme = read("README.md")
+    assert "Never `s3:GetObject`" in readme, (
+        "README.md no longer forbids s3:GetObject in the administrator's "
+        "instructions, so the next person to hit a head-object failure adds it"
+    )
+
+
+def test_the_instance_role_asks_for_no_iam_permission() -> None:
+    """The operator has none to delegate, and the instance calls IAM never."""
+    actions = _actions(_admin_role_policy())
+    granted = {a for a in actions if a.startswith(("iam:", "sts:"))}
+    assert not granted, f"the instance role reaches IAM: {sorted(granted)}"
+    readme = read("README.md")
+    assert "No `AdministratorAccess`" in readme
 
 
 def test_secret_access_is_scoped_to_this_deployments_prefix() -> None:
-    text = read("infrastructure.yaml")
-    assert "parameter/${ProjectName}/production/*" in text, (
-        "ssm:GetParameter must be scoped to this deployment's own prefix, not "
-        "to every parameter in the account"
-    )
-    assert not re.search(r"Action:\s*ssm:\*", text)
+    """Scoped to this deployment's own prefix, not to every parameter in the
+    account -- and the KMS grant conditioned on being reached THROUGH ssm, so
+    the role cannot use the key directly."""
+    policy = _admin_role_policy()
+    actions = _actions(policy)
+    assert "ssm:GetParameter" in actions
+    assert "ssm:*" not in actions
+
+    for statement in policy["Statement"]:
+        acts = _as_list(statement["Action"])
+        if any(a.startswith("ssm:") for a in acts):
+            assert "Resource" in statement, (
+                f"the ssm statement uses NotResource, which these checks cannot "
+                f"reason about: {statement}"
+            )
+            resources = _as_list(statement["Resource"])
+            for resource in resources:
+                assert resource != "*", "ssm reads every parameter in the account"
+                assert "parameter/ramos/production/" in resource, (
+                    f"ssm:GetParameter is not scoped to this deployment: {resource}"
+                )
+        if "kms:Decrypt" in acts:
+            via = statement.get("Condition", {}).get("StringEquals", {})
+            assert "kms:ViaService" in via, (
+                "kms:Decrypt is not conditioned on being reached through SSM, so "
+                "the role can use the key directly"
+            )
+
+    # And the template must still not define one, whatever a later edit adds.
+    # Quoted OR bare. `infrastructure.yaml` already writes `Action: "kms:*"`,
+    # so a re-introduced `ssm:*` would most naturally be written the same way --
+    # and the interposed quote defeated the original bare-only pattern, which
+    # made this line pass on exactly the input it exists to refuse.
+    template_text = read("infrastructure.yaml")
+    assert not re.search(r"""Action:\s*["']?ssm:\*""", template_text)
 
 
 # ---------------------------------------------------------------- the units
@@ -444,8 +574,30 @@ def test_the_backup_never_passes_enable_row_security() -> None:
     shape with no client data, discovered at restore time.
     """
     script = read("backup-logical.sh")
-    invocation = script[script.index("pg_dump \"$URL\"") :]
-    invocation = invocation[: invocation.index("fi")]
+    start = script.index('pg_dump "$URL"')
+    # THE END OF THE INVOCATION, NOT THE FIRST "fi" IN IT.
+    #
+    # This read `invocation.index("fi")`, which is a substring search: it
+    # matched the `fi` inside `--file="$dump"`, 128 characters in, and cut the
+    # window off there -- one line short of the end of the option list.
+    #
+    # Measured rather than reasoned about, because the gap is narrower than it
+    # first looks and the difference matters. A flag inserted mid-list, after
+    # `--no-privileges`, lands inside the surviving 128 characters and the old
+    # assertion DID catch it. What it missed was a flag appended at or after
+    # `--file=` -- the end of the option list, which is the ordinary place to
+    # add one, and the position `2>"$errfile"` makes look like the end of the
+    # line. So the guard on the worst failure in this deployment held for one
+    # half of its subject and not the other, with nothing to say which.
+    #
+    # `; then` terminates the shell command itself and appears nowhere inside a
+    # flag, so the window is now the whole invocation and only the invocation.
+    end = script.index("; then", start)
+    invocation = script[start:end]
+    assert "--file=" in invocation, (
+        "the invocation window no longer reaches the end of the option list, "
+        "which is how this assertion was vacuous before"
+    )
     assert "--enable-row-security" not in invocation
 
 

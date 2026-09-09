@@ -1,35 +1,54 @@
 AWSTemplateFormatVersion: "2010-09-09"
 
 Description: >-
-  Ramos production infrastructure: one EC2 instance behind a Cloudflare Tunnel,
-  a private RDS PostgreSQL instance, and the IAM, KMS and S3 resources they
-  need. No security group permits any inbound connection; the only ways in are
-  the Cloudflare tunnel (to the application) and SSM Session Manager (to a
-  shell), both of which the instance opens outward and neither of which is a
-  listening port.
+  Ramos production infrastructure, deployed INTO AN EXISTING VPC: one EC2
+  instance behind a Cloudflare Tunnel, a private RDS PostgreSQL instance in two
+  new no-default-route subnets, a KMS key and four alarms. No security group
+  permits any inbound connection; the only ways in are the Cloudflare tunnel (to
+  the application) and SSM Session Manager (to a shell), both of which the
+  instance opens outward and neither of which is a listening port.
 
 # =============================================================================
 # READ THIS BEFORE DEPLOYING
 #
 # This template is AUTHORED AND REVIEWED BUT NOT EXECUTED. Nobody has run it.
-# Deploy it into a scratch account or with `aws cloudformation deploy
-# --no-execute-changeset` first and read the change set.
+# Deploy it with `aws cloudformation deploy --no-execute-changeset` first and
+# read the change set.
 #
-# WHAT IT DELIBERATELY DOES NOT DO
-#   - It creates no Cloudflare resources. The tunnel, its credential and the
-#     DNS record are made with the `cloudflared` CLI against your Cloudflare
-#     account; there is no AWS API for them.
+# WHAT IT DELIBERATELY DOES NOT DO -- AND EACH OF THESE IS A CORRECTION
+#   - IT CREATES NO VPC. An earlier version built its own 10.42.0.0/16 with its
+#     own gateway, subnets and route tables, and had no parameter for an
+#     existing one. Deployed as it stood it would have produced a second,
+#     disconnected network beside the firm's own, referencing none of it.
+#   - IT CREATES NO IAM ROLE AND NO INSTANCE PROFILE. The operator has no IAM
+#     permission. An AWS::IAM::Role here reaches iam:CreateRole, is refused, and
+#     CloudFormation rolls back the WHOLE stack -- a fifteen-minute RDS instance
+#     included. The profile is created out of band and named in
+#     ExistingInstanceProfileName. Deploying therefore needs no
+#     CAPABILITY_NAMED_IAM.
+#   - IT CREATES NO S3 BUCKET. Logical backups are deferred to a later phase;
+#     RDS automated backups and PITR are the primary and are configured below.
+#     `backup-logical.sh` is kept, not deleted -- see the S3 section.
+#   - It creates no Cloudflare resources. The tunnel, its credential and the DNS
+#     record are made with the `cloudflared` CLI against your Cloudflare
+#     account; there is no AWS API for them, and approval is still pending.
 #   - It does not put the database password in the template or its outputs.
 #     RDS generates it into a Secrets Manager secret it manages
 #     (ManageMasterUserPassword), and the application's own DATABASE_URL is a
 #     separate SSM parameter you write by hand -- see README.md step 6.
-#   - It creates no NAT Gateway. See the SubnetPublic comment for why the
-#     instance sits in a public subnet with no inbound rules instead.
+#   - It creates no NAT Gateway. See the Network section for why the instance
+#     sits in an existing public subnet with no inbound rules instead.
 #
-# THE ONE THING TO CHECK BEFORE YOU TRUST IT
-#   `AllowedValues` and instance types are region-dependent. db.t4g.micro and
-#   t4g.small exist in every commercial region at time of writing; a Local Zone
-#   or an opt-in region may not have them.
+# THE THINGS TO CHECK BEFORE YOU TRUST IT
+#   - The two database subnet CIDRs. They are an ASSUMPTION about free space in
+#     the existing VPC, not a finding. The Network section says how they were
+#     derived and gives the one command that settles it.
+#   - `AllowedValues` and instance types are region-dependent. db.t4g.micro and
+#     t3.medium exist in every commercial region at time of writing; a Local
+#     Zone or an opt-in region may not have them.
+#   - That the administrator-created instance profile actually grants what
+#     README.md says it must. Nothing here can check it, and a profile that
+#     grants nothing produces an instance that boots and reads no secrets.
 # =============================================================================
 
 Parameters:
@@ -40,21 +59,113 @@ Parameters:
     Description: Prefix for every resource name and tag.
     AllowedPattern: "^[a-z][a-z0-9-]{1,20}$"
 
-  VpcCidr:
+  # ---------------------------------------------------------------------------
+  # The existing network. Every one of these is REQUIRED and none has a default:
+  # a default here is either a region hardcoded into the template or a silent
+  # guess about somebody else's VPC, and both are worse than being asked.
+  # ---------------------------------------------------------------------------
+
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: >-
+      The account's EXISTING VPC. Typed as AWS::EC2::VPC::Id rather than String
+      so the console offers a list and a value naming no real VPC is refused
+      during validation, before anything is created.
+
+  AppSubnetId:
+    Type: AWS::EC2::Subnet::Id
+    Description: >-
+      One EXISTING public subnet, for the application instance. "Public"
+      describes the route table, not reachability: the instance needs outbound
+      HTTPS (Cloudflare, the vendor API, SSM, CloudWatch) and a private subnet
+      would need a NAT gateway at roughly ten times the cost of the public IPv4
+      this uses instead. Nothing can reach in -- AppSecurityGroup has no inbound
+      rule at all, and uvicorn binds 127.0.0.1.
+
+      Give the subnet whose availability zone you also give as DbSubnetAAz.
+      CloudFormation does NOT check that this subnet is inside VpcId; a subnet
+      from another VPC fails at RunInstances, late and on a built stack.
+
+  DbSubnetAAz:
+    Type: AWS::EC2::AvailabilityZone::Name
+    Description: >-
+      Availability zone for the first database subnet. Match it to AppSubnetId's
+      zone: same-zone EC2-to-RDS is one less hop and no inter-AZ data charge.
+
+  DbSubnetBAz:
+    Type: AWS::EC2::AvailabilityZone::Name
+    Description: >-
+      Availability zone for the second database subnet. MUST DIFFER FROM
+      DbSubnetAAz -- an RDS DB subnet group requires two zones even for a
+      Single-AZ instance, and RDS refuses the group outright if both subnets
+      share one. No database runs in this subnet today; it is what makes a later
+      flip to Multi-AZ a parameter change rather than a rebuild.
+
+  DbSubnetACidr:
     Type: String
-    Default: 10.42.0.0/16
+    Default: 172.31.252.0/24
+    AllowedPattern: '(\d{1,3}\.){3}\d{1,3}/\d{1,2}'
+    Description: >-
+      First database subnet. See the Network section for how this was derived
+      and exactly what it assumes. A /24 is 251 usable addresses after AWS's
+      five reserved -- far more than RDS needs, and small enough to leave the
+      rest of the range free for whatever else the firm puts in this VPC.
+
+  DbSubnetBCidr:
+    Type: String
+    Default: 172.31.253.0/24
+    AllowedPattern: '(\d{1,3}\.){3}\d{1,3}/\d{1,2}'
+    Description: Second database subnet. Adjacent to the first, same reasoning.
+
+  ExistingInstanceProfileName:
+    Type: String
+    MinLength: 1
+    MaxLength: 128
+    AllowedPattern: '[\w+=,.@-]+'
+    Description: >-
+      NAME (not ARN) of an EC2 instance profile an ADMINISTRATOR created. This
+      template creates no IAM resource of any kind, because the operator running
+      it holds no IAM permission and a refused iam:CreateRole rolls back
+      everything else with it.
+
+      MinLength: 1 with no default is the fail-early half. An empty value is
+      refused during template validation -- before a single resource exists --
+      rather than reaching RunInstances and failing on a stack that already
+      carries a database. There is deliberately NO fallback that creates the
+      role instead: a silent fallback is precisely how an IAM mutation happens
+      in an account whose operator was told not to make one.
+
+      What it must grant is README.md, "What the administrator must create".
+      Nothing in this template can verify it.
 
   InstanceType:
     Type: String
-    Default: t4g.medium
+    Default: t3.medium
     Description: >-
-      ARM (Graviton) by default: ~20% cheaper than the x86 equivalent and every
-      wheel in requirements-production.txt publishes an aarch64 manylinux build.
-      VERIFY THAT by running the suite on the instance before cutover; if
-      anything fails to build, t3.medium is the x86 fallback at about $6/month
-      more. 4 GB rather than 2: two uvicorn workers at ~108 MB resident each,
-      several hundred more under a cockpit build, plus the page cache.
-    AllowedValues: [t4g.small, t4g.medium, t4g.large, t3.small, t3.medium, t3.large]
+      x86-64 by default, and THE ARCHITECTURE IS DERIVED FROM THIS VALUE rather
+      than stated a second time beside it -- see the IsArm condition below.
+
+      The earlier version had a separate `UseArm` parameter defaulting to "true"
+      next to an InstanceType defaulting to t4g.medium, with a description
+      saying the two "must agree" and nothing at all enforcing it. Change one
+      without the other and CloudFormation launches an arm64 AMI on an x86
+      instance type: RunInstances refuses it, and it refuses it at the END of
+      the stack, after the database has been built. That parameter is gone. The
+      pair cannot be mismatched because there is no longer a pair.
+
+      t3.medium rather than the cheaper t4g.medium because x86-64 is what this
+      application has actually run on. Every wheel in
+      requirements-production.txt publishes an aarch64 manylinux build, so
+      t4g.medium is a ~20% saving available by changing THIS ONE VALUE -- run
+      the suite on the instance before cutting over. 4 GB rather than 2: two
+      uvicorn workers at ~108 MB resident each, several hundred more under a
+      cockpit build, plus the page cache.
+
+      ADDING A VALUE HERE IS NOT ENOUGH. IsArm lists the ARM families
+      explicitly, so a new ARM type added to this list and not to that condition
+      would quietly be given the x86 AMI -- the same defect one level down.
+      `test_aws_ec2_rds_candidate.py` asserts every allowed value is classified.
+    AllowedValues: [t3.small, t3.medium, t3.large, t4g.small, t4g.medium, t4g.large]
 
   DBInstanceClass:
     Type: String
@@ -110,31 +221,59 @@ Parameters:
     Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
     Default: /aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id
 
-  UseArm:
-    Type: String
-    Default: "true"
-    AllowedValues: ["true", "false"]
-    Description: Must agree with InstanceType. t4g.* is ARM; t3.* is x86.
-
   AlarmEmail:
     Type: String
-    Default: ""
+    MinLength: 6
+    MaxLength: 254
+    AllowedPattern: '[^@\s]+@[^@\s]+\.[^@\s]{2,}'
     Description: >-
-      Address for CloudWatch alarms. Leave empty to skip the SNS topic. If set,
-      AWS sends a subscription confirmation that MUST be clicked -- an
-      unconfirmed subscription looks configured and delivers nothing.
+      Address for CloudWatch alarms. REQUIRED, and it did not used to be.
+
+      It defaulted to the empty string, and empty skipped the SNS topic AND all
+      four alarms through a `HasAlarmEmail` condition. So a stack deployed
+      without it reported CREATE_COMPLETE carrying no monitoring whatsoever --
+      indistinguishable, in the console and in the stack events, from a fully
+      alarmed one. A deployment that cannot tell you its disk is full is not
+      finished, and "we will add the alarms later" is a sentence nobody returns
+      to. There is no condition now; the alarms exist or the stack does not.
+
+      AWS sends a subscription confirmation that MUST BE CLICKED. Until it is,
+      the topic exists, all four alarms are wired to it, and nothing is
+      delivered -- which is why the confirmation is called out in the
+      AlarmTopicArn output rather than left in a comment here.
 
 Conditions:
-  IsArm: !Equals [!Ref UseArm, "true"]
-  HasAlarmEmail: !Not [!Equals [!Ref AlarmEmail, ""]]
+
+  # The instance architecture, DERIVED from InstanceType. There is no second
+  # parameter for this one to disagree with, which is the whole point.
+  #
+  # Written as an explicit Fn::Or over Fn::Equals rather than a mapping lookup
+  # or a Rules section, and both alternatives were considered:
+  #   - Fn::FindInMap inside Conditions is accepted by some CloudFormation
+  #     endpoints and not others, and a template that fails to validate at all
+  #     is a worse outcome than a slightly longer condition.
+  #   - The Rules section is documented for parameter validation but is only
+  #     reliably ENFORCED for Service Catalog products. A rule that may or may
+  #     not fire is exactly the "reports success over a check that did not run"
+  #     shape this deployment has already been bitten by twice.
+  # Fn::Or and Fn::Equals over a parameter are supported everywhere, always.
+  IsArm: !Or
+    - !Equals [!Ref InstanceType, t4g.small]
+    - !Equals [!Ref InstanceType, t4g.medium]
+    - !Equals [!Ref InstanceType, t4g.large]
 
 Resources:
 
   # ===========================================================================
-  # Network
+  # Network -- CONSUMED, not created
   #
-  # Two private subnets for RDS (a DB subnet group requires two AZs even for a
-  # single-AZ instance) and one public subnet for the application instance.
+  # This template creates NO VPC, NO internet gateway, NO public subnet and NO
+  # route to 0.0.0.0/0. It is deployed into the account's existing VPC, given as
+  # VpcId, and the application instance goes into an existing public subnet
+  # given as AppSubnetId.
+  #
+  # WHAT IT DOES CREATE is two subnets for the database, in two availability
+  # zones, and one route table for them that has no routes in it at all.
   #
   # WHY THE APPLICATION IS IN A *PUBLIC* SUBNET.
   #   It needs outbound HTTPS -- to Cloudflare for the tunnel, to
@@ -152,90 +291,90 @@ Resources:
   #   it -- whereas in a private subnet it could not be exposed by a
   #   security-group edit alone. That is the trade, and it is why uvicorn also
   #   binds 127.0.0.1: two independent controls, not one.
+  #
+  # WHY THE DATABASE DOES NOT REUSE THOSE SUBNETS.
+  #   Every existing subnet in this VPC is associated with the main route table,
+  #   which carries 0.0.0.0/0 -> the internet gateway. `PubliclyAccessible:
+  #   false` alone genuinely is sufficient to keep RDS off the internet -- it
+  #   decides whether RDS assigns a public address at all, independently of any
+  #   route table -- but it would then be the ONLY control, and the posture
+  #   stated one paragraph above is two independent ones. A subnet with no
+  #   default route cannot carry a packet to the internet whatever a later
+  #   console edit does to the database's own settings.
+  #
+  # THE EXPLICIT ROUTE TABLE ASSOCIATIONS BELOW ARE LOAD-BEARING, AND THEIR
+  # ABSENCE WOULD BE SILENT. A new subnet that is not explicitly associated with
+  # a route table is IMPLICITLY associated with the VPC's MAIN route table --
+  # which here is the one carrying the internet-gateway default route. Create
+  # the subnets, forget the associations, and the result is two subnets that are
+  # private in their name, private in their tags, and public in their routing,
+  # with nothing in the console flagging the difference.
+  #
+  # THE CIDRs, AND THE ASSUMPTION INSIDE THEM.
+  #   The VPC is 172.31.0.0/16 and three subnets were reported in it:
+  #     172.31.0.0/20    (172.31.0.0  - 172.31.15.255)   us-east-2a
+  #     172.31.16.0/20   (172.31.16.0 - 172.31.31.255)   us-east-2b
+  #     172.31.32.0/20   (172.31.32.0 - 172.31.47.255)   us-east-2c
+  #   A default VPC's subnets are consecutive /20s allocated from the BASE of
+  #   the range, one per availability zone, so the next block AWS itself would
+  #   use is 172.31.48.0/20 and its growth runs upward from there. The defaults
+  #   are therefore taken from the TOP of the range -- 172.31.252.0/24 and
+  #   172.31.253.0/24 -- which is as far from that growth as the /16 allows and
+  #   leaves 172.31.48.0 - 172.31.251.255 entirely free.
+  #
+  #   WHAT IS ASSUMED, EXPLICITLY: that nothing occupies 172.31.252.0/23. Three
+  #   subnets were reported and nothing was inspected, so this is an assumption
+  #   and not a finding. Settle it before deploying:
+  #
+  #     aws ec2 describe-subnets --region us-east-2 \
+  #       --filters Name=vpc-id,Values=<VpcId> \
+  #       --query 'Subnets[].[CidrBlock,AvailabilityZone,SubnetId]' --output table
+  #
+  #   If the assumption is wrong the failure is LOUD, not silent: CreateSubnet
+  #   returns InvalidSubnet.Conflict and the stack rolls back. But it fails
+  #   after other resources exist, which is why it is checked first rather than
+  #   discovered. Both CIDRs are parameters, so a conflict is a parameter
+  #   override and not a template edit.
   # ===========================================================================
 
-  Vpc:
-    Type: AWS::EC2::VPC
-    Properties:
-      CidrBlock: !Ref VpcCidr
-      EnableDnsSupport: true
-      EnableDnsHostnames: true
-      Tags: [{Key: Name, Value: !Sub "${ProjectName}-vpc"}]
-
-  InternetGateway:
-    Type: AWS::EC2::InternetGateway
-    Properties:
-      Tags: [{Key: Name, Value: !Sub "${ProjectName}-igw"}]
-
-  AttachGateway:
-    Type: AWS::EC2::VPCGatewayAttachment
-    Properties:
-      VpcId: !Ref Vpc
-      InternetGatewayId: !Ref InternetGateway
-
-  SubnetPublic:
+  DbSubnetA:
     Type: AWS::EC2::Subnet
     Properties:
-      VpcId: !Ref Vpc
-      CidrBlock: !Select [0, !Cidr [!Ref VpcCidr, 4, 8]]
-      AvailabilityZone: !Select [0, !GetAZs ""]
-      MapPublicIpOnLaunch: true
-      Tags: [{Key: Name, Value: !Sub "${ProjectName}-public-a"}]
-
-  SubnetPrivateA:
-    Type: AWS::EC2::Subnet
-    Properties:
-      VpcId: !Ref Vpc
-      CidrBlock: !Select [1, !Cidr [!Ref VpcCidr, 4, 8]]
-      AvailabilityZone: !Select [0, !GetAZs ""]
+      VpcId: !Ref VpcId
+      CidrBlock: !Ref DbSubnetACidr
+      AvailabilityZone: !Ref DbSubnetAAz
+      # Explicit, although false is also the default. This is the one property
+      # whose wrong value would put a routable address on a database subnet, and
+      # an inherited default is not a decision anyone can point at in a review.
       MapPublicIpOnLaunch: false
-      Tags: [{Key: Name, Value: !Sub "${ProjectName}-private-a"}]
+      Tags: [{Key: Name, Value: !Sub "${ProjectName}-db-a"}]
 
-  SubnetPrivateB:
+  DbSubnetB:
     Type: AWS::EC2::Subnet
     Properties:
-      VpcId: !Ref Vpc
-      CidrBlock: !Select [2, !Cidr [!Ref VpcCidr, 4, 8]]
-      AvailabilityZone: !Select [1, !GetAZs ""]
+      VpcId: !Ref VpcId
+      CidrBlock: !Ref DbSubnetBCidr
+      AvailabilityZone: !Ref DbSubnetBAz
       MapPublicIpOnLaunch: false
-      Tags: [{Key: Name, Value: !Sub "${ProjectName}-private-b"}]
+      Tags: [{Key: Name, Value: !Sub "${ProjectName}-db-b"}]
 
-  RouteTablePublic:
+  # There is no AWS::EC2::Route anywhere in this template, and the absence is
+  # the control rather than an omission. A route table holding only its implicit
+  # local route can reach the VPC and nothing else; there is no NAT gateway, no
+  # gateway attachment and no peering here for it to reach out through.
+  DbRouteTable:
     Type: AWS::EC2::RouteTable
     Properties:
-      VpcId: !Ref Vpc
-      Tags: [{Key: Name, Value: !Sub "${ProjectName}-rt-public"}]
+      VpcId: !Ref VpcId
+      Tags: [{Key: Name, Value: !Sub "${ProjectName}-rt-db"}]
 
-  RouteDefault:
-    Type: AWS::EC2::Route
-    DependsOn: AttachGateway
-    Properties:
-      RouteTableId: !Ref RouteTablePublic
-      DestinationCidrBlock: 0.0.0.0/0
-      GatewayId: !Ref InternetGateway
-
-  RouteAssocPublic:
+  DbRouteAssocA:
     Type: AWS::EC2::SubnetRouteTableAssociation
-    Properties:
-      SubnetId: !Ref SubnetPublic
-      RouteTableId: !Ref RouteTablePublic
+    Properties: {SubnetId: !Ref DbSubnetA, RouteTableId: !Ref DbRouteTable}
 
-  # The private subnets get NO default route. That is what makes them private,
-  # and it is why the database cannot reach the Internet even if something
-  # inside it tried.
-  RouteTablePrivate:
-    Type: AWS::EC2::RouteTable
-    Properties:
-      VpcId: !Ref Vpc
-      Tags: [{Key: Name, Value: !Sub "${ProjectName}-rt-private"}]
-
-  RouteAssocPrivateA:
+  DbRouteAssocB:
     Type: AWS::EC2::SubnetRouteTableAssociation
-    Properties: {SubnetId: !Ref SubnetPrivateA, RouteTableId: !Ref RouteTablePrivate}
-
-  RouteAssocPrivateB:
-    Type: AWS::EC2::SubnetRouteTableAssociation
-    Properties: {SubnetId: !Ref SubnetPrivateB, RouteTableId: !Ref RouteTablePrivate}
+    Properties: {SubnetId: !Ref DbSubnetB, RouteTableId: !Ref DbRouteTable}
 
   # ===========================================================================
   # Security groups
@@ -244,12 +383,16 @@ Resources:
   AppSecurityGroup:
     Type: AWS::EC2::SecurityGroup
     Properties:
+      # 255 characters is a HARD EC2 LIMIT on this property, not a style rule,
+      # and this description was 257. CreateSecurityGroup refuses a longer one,
+      # so the group failed and took the stack down with it -- on a template
+      # that parses, validates and reviews clean. The reasoning lives in the
+      # comment block above, where nothing is capped.
       GroupDescription: >-
-        Ramos application. NO INBOUND RULES -- this is deliberate and is the
-        whole design. cloudflared dials out to Cloudflare; the SSM agent dials
-        out to Systems Manager. Nothing connects in. Adding an inbound rule
-        here, for any reason, undoes the primary control.
-      VpcId: !Ref Vpc
+        Ramos application. NO INBOUND RULES -- deliberate, and the whole design.
+        cloudflared and the SSM agent both dial out; nothing connects in. An
+        inbound rule here, for any reason, undoes the primary control.
+      VpcId: !Ref VpcId
       # SecurityGroupIngress is absent, not empty: an empty list and a missing
       # key behave the same, but the absence reads as intent to a reviewer.
       SecurityGroupEgress:
@@ -351,7 +494,7 @@ Resources:
         PostgreSQL, reachable only from the application security group. Not from
         a CIDR -- from the security group itself, so it keeps being correct when
         the instance is replaced and its address changes.
-      VpcId: !Ref Vpc
+      VpcId: !Ref VpcId
       SecurityGroupIngress:
         - IpProtocol: tcp
           FromPort: 5432
@@ -400,10 +543,14 @@ Resources:
             # asks for it.
             Condition:
               StringEquals: {"aws:SourceAccount": !Ref "AWS::AccountId"}
-          - Sid: AllowS3AndSns
+          # s3.amazonaws.com was here and has been removed with the bucket. A
+          # key policy naming a service nothing in the stack uses is a grant
+          # nobody reviews, and it is exactly the grant an added-back bucket
+          # would silently inherit without anyone deciding to give it.
+          - Sid: AllowSnsAndCloudWatch
             Effect: Allow
             Principal:
-              Service: [s3.amazonaws.com, sns.amazonaws.com, cloudwatch.amazonaws.com, events.amazonaws.com]
+              Service: [sns.amazonaws.com, cloudwatch.amazonaws.com, events.amazonaws.com]
             Action: [kms:Encrypt, kms:Decrypt, kms:ReEncrypt*, kms:GenerateDataKey*, kms:DescribeKey]
             Resource: "*"
             Condition:
@@ -431,142 +578,72 @@ Resources:
       TargetKeyId: !Ref EncryptionKey
 
   # ===========================================================================
-  # IAM -- least privilege, resource-scoped
+  # IAM -- NOT CREATED HERE, and that is the correction
+  #
+  # There is no AWS::IAM::Role and no AWS::IAM::InstanceProfile in this
+  # template. There were both, and adding them back would break the deployment
+  # rather than improve it: the operator running this holds no IAM permission,
+  # so CloudFormation reaches iam:CreateRole, is refused, and rolls the WHOLE
+  # stack back -- an RDS instance that took fifteen minutes to build included.
+  #
+  # The instance profile is created by an administrator, out of band, and named
+  # in ExistingInstanceProfileName. Exactly what it must grant is written out in
+  # README.md under "What the administrator must create": it is the same
+  # least-privilege set this template used to define -- AmazonSSMManagedInstanceCore,
+  # ssm:GetParameter scoped to /${ProjectName}/production/*, kms:Decrypt scoped
+  # to this stack's key via ssm, and CloudWatch logs and metrics scoped to
+  # /${ProjectName}/* -- minus the three S3 statements, which are deferred along
+  # with S3 itself.
+  #
+  # THERE IS NO FALLBACK THAT CREATES IT INSTEAD. That was a deliberate refusal
+  # and not an oversight: a template that quietly creates the role when the
+  # parameter is empty is a template that performs an IAM mutation in an account
+  # whose operator was explicitly told not to. ExistingInstanceProfileName has
+  # no default and MinLength: 1, so an empty value is refused during validation
+  # rather than at RunInstances.
+  #
+  # AND NOTHING HERE CAN VERIFY WHAT IT GRANTS. An instance profile that exists
+  # and carries an empty policy produces an instance that launches, passes both
+  # status checks, and cannot read a single secret or open a Session Manager
+  # session. Step 3 of the runbook is where that is caught, which is why step 3
+  # is before anything is provisioned.
   # ===========================================================================
 
-  InstanceRole:
-    Type: AWS::IAM::Role
-    Properties:
-      RoleName: !Sub "${ProjectName}-instance"
-      AssumeRolePolicyDocument:
-        Version: "2012-10-17"
-        Statement:
-          - Effect: Allow
-            Principal: {Service: ec2.amazonaws.com}
-            Action: sts:AssumeRole
-      ManagedPolicyArns:
-        # The ONLY AWS-managed policy used. It is what makes Session Manager
-        # work without an open SSH port, and writing an equivalent by hand is
-        # how a console session stops working after an AWS-side API change.
-        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore"
-      Policies:
-        - PolicyName: read-own-secrets
-          PolicyDocument:
-            Version: "2012-10-17"
-            Statement:
-              - Effect: Allow
-                Action: [ssm:GetParameter, ssm:GetParameters]
-                # Scoped to this deployment's prefix. NOT ssm:* on "*", which is
-                # read access to every parameter in the account.
-                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${ProjectName}/production/*"
-              - Effect: Allow
-                Action: kms:Decrypt
-                Resource: !GetAtt EncryptionKey.Arn
-                Condition:
-                  StringEquals:
-                    "kms:ViaService": !Sub "ssm.${AWS::Region}.amazonaws.com"
-        - PolicyName: write-own-logs
-          PolicyDocument:
-            Version: "2012-10-17"
-            Statement:
-              - Effect: Allow
-                Action: [logs:CreateLogStream, logs:PutLogEvents, logs:DescribeLogStreams]
-                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/${ProjectName}/*"
-              - Effect: Allow
-                Action: cloudwatch:PutMetricData
-                Resource: "*"
-                Condition:
-                  StringEquals:
-                    "cloudwatch:namespace": !Sub "${ProjectName}"
-        - PolicyName: backup-bucket
-          PolicyDocument:
-            Version: "2012-10-17"
-            Statement:
-              # Put and list only. No GetObject and no DeleteObject: an instance
-              # that can read its own backups is an instance an attacker reads
-              # every tenant's data from without touching the database, and one
-              # that can delete them is one step from ransomware. Restores are
-              # performed by an operator, not by the application host.
-              #
-              # NOTE for anyone tempted to add GetObject: `s3api head-object`
-              # needs it -- HeadObject has no separate IAM action and is
-              # authorised by s3:GetObject. That is why backup-logical.sh
-              # verifies its upload with `list-objects-v2`, which returns the
-              # object's Size and needs only ListBucket. Keeping the control
-              # cost one different CLI call, not a compromise.
-              - Effect: Allow
-                Action: s3:PutObject
-                # Prefix-scoped. If the Bloomberg master workbook ever lands in
-                # this bucket under decision N1, an unrelated grant here must
-                # not silently become write access to that data path too.
-                Resource: !Sub "${BackupBucket.Arn}/postgres/*"
-              - Effect: Allow
-                Action: s3:ListBucket
-                Resource: !GetAtt BackupBucket.Arn
-                Condition:
-                  StringLike: {"s3:prefix": "postgres/*"}
-              - Effect: Allow
-                Action: [kms:GenerateDataKey, kms:Encrypt]
-                Resource: !GetAtt EncryptionKey.Arn
-      Tags: [{Key: Name, Value: !Sub "${ProjectName}-instance"}]
-
-  InstanceProfile:
-    Type: AWS::IAM::InstanceProfile
-    Properties:
-      Roles: [!Ref InstanceRole]
-
   # ===========================================================================
-  # S3 -- logical backups and, if Option A is chosen, the Bloomberg master
+  # S3 -- DEFERRED from phase 1, deliberately, and not merely unfinished
+  #
+  # There was a backup bucket here with a TLS-only bucket policy, a lifecycle
+  # rule, versioning and a KMS grant. It is gone from phase 1, and
+  # `backup-logical.sh` and `verify-rls-backup.sh` are KEPT rather than deleted:
+  # they are the secondary, portable backup, they are wanted, and they are a
+  # later phase.
+  #
+  # THE PRIMARY BACKUP IS NOT S3 AND NEVER WAS. RDS automated backups and
+  # point-in-time recovery operate BELOW the SQL layer, so FORCE ROW LEVEL
+  # SECURITY cannot affect them and no BYPASSRLS role is needed for them at all.
+  # `BackupRetentionPeriod` on the Database resource below is the whole of the
+  # primary mechanism, and it is on from the moment this stack completes.
+  # `pg_dump` to S3 buys portability -- the one thing a snapshot cannot give,
+  # since a snapshot can only ever become another RDS instance in the same
+  # account -- and portability is not a phase-1 requirement.
+  #
+  # AND THE BUCKET WAS AN ACTIVE HAZARD IN A FIRST DEPLOYMENT. Its name was
+  # deterministic (${ProjectName}-backups-${AWS::AccountId}-${AWS::Region}) and
+  # its DeletionPolicy was Retain, so a stack that rolled back for any unrelated
+  # reason -- the IAM refusal above, most likely -- left the bucket behind. The
+  # retry then failed on "bucket already exists", against a stack sitting in
+  # ROLLBACK_COMPLETE, which cannot be updated and can only be deleted and
+  # recreated. Two failures deep for a resource nothing in phase 1 reads.
+  #
+  # WHEN THE BACKUP PHASE ARRIVES it needs BOTH halves put back: the bucket and
+  # its policy here, and s3:PutObject / s3:ListBucket / kms:GenerateDataKey on
+  # the administrator's role. Either alone gives a nightly job that fails on its
+  # first upload. Note also that s3:GetObject is deliberately NOT among them --
+  # an instance that can read its own backups is an instance an attacker reads
+  # every tenant's rows from without touching the database, which is why
+  # backup-logical.sh verifies uploads with list-objects-v2 rather than
+  # head-object.
   # ===========================================================================
-
-  BackupBucket:
-    Type: AWS::S3::Bucket
-    DeletionPolicy: Retain
-    UpdateReplacePolicy: Retain
-    Properties:
-      BucketName: !Sub "${ProjectName}-backups-${AWS::AccountId}-${AWS::Region}"
-      PublicAccessBlockConfiguration:
-        BlockPublicAcls: true
-        BlockPublicPolicy: true
-        IgnorePublicAcls: true
-        RestrictPublicBuckets: true
-      BucketEncryption:
-        ServerSideEncryptionConfiguration:
-          - ServerSideEncryptionByDefault:
-              SSEAlgorithm: aws:kms
-              KMSMasterKeyID: !GetAtt EncryptionKey.Arn
-            BucketKeyEnabled: true
-      VersioningConfiguration: {Status: Enabled}
-      OwnershipControls:
-        Rules: [{ObjectOwnership: BucketOwnerEnforced}]
-      LifecycleConfiguration:
-        Rules:
-          - Id: expire-old-logical-dumps
-            Status: Enabled
-            Prefix: postgres/
-            ExpirationInDays: 90
-            NoncurrentVersionExpirationInDays: 30
-          - Id: abort-incomplete-uploads
-            Status: Enabled
-            AbortIncompleteMultipartUpload: {DaysAfterInitiation: 7}
-      Tags: [{Key: Name, Value: !Sub "${ProjectName}-backups"}]
-
-  BackupBucketTlsOnly:
-    Type: AWS::S3::BucketPolicy
-    Properties:
-      Bucket: !Ref BackupBucket
-      PolicyDocument:
-        Version: "2012-10-17"
-        Statement:
-          - Sid: DenyPlaintextTransport
-            Effect: Deny
-            Principal: "*"
-            Action: "s3:*"
-            Resource:
-              - !GetAtt BackupBucket.Arn
-              - !Sub "${BackupBucket.Arn}/*"
-            Condition:
-              Bool: {"aws:SecureTransport": false}
 
   # ===========================================================================
   # RDS PostgreSQL
@@ -575,8 +652,11 @@ Resources:
   DBSubnetGroup:
     Type: AWS::RDS::DBSubnetGroup
     Properties:
-      DBSubnetGroupDescription: !Sub "${ProjectName} private subnets"
-      SubnetIds: [!Ref SubnetPrivateA, !Ref SubnetPrivateB]
+      DBSubnetGroupDescription: !Sub "${ProjectName} private database subnets"
+      # The two subnets created above -- no default route, no public IP on
+      # launch. NOT the existing subnets, every one of which is associated with
+      # a route table carrying 0.0.0.0/0 to the internet gateway.
+      SubnetIds: [!Ref DbSubnetA, !Ref DbSubnetB]
 
   DBParameterGroup:
     Type: AWS::RDS::DBParameterGroup
@@ -615,6 +695,25 @@ Resources:
       # nothing in the template explains. Given "17", RDS selects its current
       # default minor and AutoMinorVersionUpgrade keeps it there. A MAJOR
       # upgrade remains a deliberate act, which is the property worth having.
+      #
+      # UNVERIFIED, AND WORTH ONE COMMAND BEFORE YOU EXECUTE THE CHANGE SET.
+      # `cfn-lint` reports W3691 here -- "Engine version '17' for engine
+      # 'postgres' is deprecated and cannot be used to create new RDS DB
+      # instances". Read its bundled data before believing it: EVERY bare
+      # postgres major is on that deprecated list, 9 through 17, including 16.
+      # So it is a blanket rule about major-only strings and not a statement
+      # about 17, and the reasoning above is unaffected by it.
+      #
+      # It is still the most expensive resource in the stack to get wrong, and
+      # this repository cannot reach an AWS account to settle it. One command
+      # does, and README.md step 2 asks for it:
+      #
+      #   aws rds describe-db-engine-versions --engine postgres \
+      #     --engine-version 17 --region us-east-2 \
+      #     --query 'DBEngineVersions[].[EngineVersion,Status]' --output table
+      #
+      # If it comes back empty or non-"available", pin the exact minor that IS
+      # available in this region -- 17.11 is what the development machine runs.
       EngineVersion: "17"
       DBInstanceClass: !Ref DBInstanceClass
       AllocatedStorage: !Ref DBAllocatedStorage
@@ -667,8 +766,10 @@ Resources:
     Properties:
       ImageId: !If [IsArm, !Ref LatestAmiIdArm, !Ref LatestAmiIdX86]
       InstanceType: !Ref InstanceType
-      IamInstanceProfile: !Ref InstanceProfile
-      SubnetId: !Ref SubnetPublic
+      # An EXISTING profile, by name, created by an administrator. See the IAM
+      # section above for why this template creates neither it nor its role.
+      IamInstanceProfile: !Ref ExistingInstanceProfileName
+      SubnetId: !Ref AppSubnetId
       SecurityGroupIds: [!GetAtt AppSecurityGroup.GroupId]
       # NOTE: `ProjectName` is used for resource names and the CloudWatch
       # namespace, but two files outside this template hardcode "ramos" --
@@ -720,9 +821,13 @@ Resources:
   # Monitoring
   # ===========================================================================
 
+  # No `Condition:` on any of these five resources, and their absence is the
+  # fix. They all carried `Condition: HasAlarmEmail`, which meant an empty
+  # AlarmEmail produced a CREATE_COMPLETE stack with no topic and no alarms --
+  # a fully monitored deployment and a completely unmonitored one, identical in
+  # the console. AlarmEmail is now required, so there is nothing to condition on.
   AlarmTopic:
     Type: AWS::SNS::Topic
-    Condition: HasAlarmEmail
     Properties:
       TopicName: !Sub "${ProjectName}-alarms"
       KmsMasterKeyId: !Ref EncryptionKey
@@ -730,7 +835,6 @@ Resources:
 
   AlarmInstanceStatus:
     Type: AWS::CloudWatch::Alarm
-    Condition: HasAlarmEmail
     Properties:
       AlarmName: !Sub "${ProjectName}-instance-unhealthy"
       AlarmDescription: EC2 or system status check failing for 2 minutes.
@@ -747,7 +851,6 @@ Resources:
 
   AlarmDiskSpace:
     Type: AWS::CloudWatch::Alarm
-    Condition: HasAlarmEmail
     Properties:
       AlarmName: !Sub "${ProjectName}-disk-nearly-full"
       AlarmDescription: >-
@@ -783,7 +886,6 @@ Resources:
 
   AlarmDbStorage:
     Type: AWS::CloudWatch::Alarm
-    Condition: HasAlarmEmail
     Properties:
       AlarmName: !Sub "${ProjectName}-db-storage-low"
       Namespace: AWS/RDS
@@ -799,7 +901,6 @@ Resources:
 
   AlarmDbCpu:
     Type: AWS::CloudWatch::Alarm
-    Condition: HasAlarmEmail
     Properties:
       AlarmName: !Sub "${ProjectName}-db-cpu-high"
       Namespace: AWS/RDS
@@ -839,8 +940,23 @@ Outputs:
       application uses.
     Value: !GetAtt Database.MasterUserSecret.SecretArn
 
-  BackupBucketName:
-    Value: !Ref BackupBucket
+  AlarmTopicArn:
+    Description: >-
+      The SNS topic all four alarms publish to. AWS emailed a subscription
+      confirmation to AlarmEmail when this stack was created and IT MUST BE
+      CLICKED -- until it is, this output exists, the alarms are wired to it,
+      and not one notification is delivered. Check it rather than assume it:
+      `aws sns list-subscriptions-by-topic --topic-arn <this>` shows
+      "PendingConfirmation" instead of an ARN for an unconfirmed subscriber.
+    Value: !Ref AlarmTopic
+
+  DatabaseSubnetIds:
+    Description: >-
+      The two subnets this stack created for the database. They are associated
+      with a route table that has no routes, so nothing in them can reach the
+      internet -- which is the second of the two controls keeping RDS private,
+      the first being PubliclyAccessible: false.
+    Value: !Join [",", [!Ref DbSubnetA, !Ref DbSubnetB]]
 
   KmsKeyArn:
     Value: !GetAtt EncryptionKey.Arn

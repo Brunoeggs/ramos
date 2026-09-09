@@ -63,7 +63,7 @@
 # USAGE
 #     # as ramosbackup, from /etc/ramos/backup.env
 #     export RAMOS_BACKUP_URL='postgresql://ramos_backup:...@<rds>:5432/ramos?sslmode=verify-full&sslrootcert=/etc/ramos/rds-ca.pem'
-#     export RAMOS_BACKUP_BUCKET='ramos-backups-123456789012-us-west-2'
+#     export RAMOS_BACKUP_BUCKET='ramos-backups-123456789012-us-east-2'
 #     deploy/aws/backup-logical.sh
 #
 # SCHEDULING: a systemd timer, not cron -- see README.md step 11.
@@ -255,8 +255,10 @@ remote=$(aws s3api list-objects-v2 --bucket "$BUCKET" --prefix "$key" \
 log "confirmed ${remote} bytes in S3"
 
 # --------------------------------------------------------------- prune local
-# S3 lifecycle expires the remote copies at 90 days (infrastructure.yaml). The
-# local copies are only a convenience for a same-day restore, so keep a week.
+# The S3 lifecycle rule that expired remote copies at 90 days went with the
+# bucket when S3 was deferred out of phase 1 -- so it is a rule to RESTORE
+# alongside the bucket, not one to rely on finding. The local copies are only a
+# convenience for a same-day restore, so keep a week.
 # `|| log` deliberately. The backup is already dumped, verified and confirmed
 # in S3 by this point. A permission error on one week-old local file must not
 # make systemd report the run as failed and send an operator to investigate a

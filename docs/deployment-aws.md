@@ -63,11 +63,13 @@ Two facts measured on the running system, because they size everything below:
                             |  an OUTBOUND tunnel the instance opened
                             v
    AWS  +--------------------------------------------------------------+
-        |  VPC 10.42.0.0/16                                             |
+        |  EXISTING VPC 172.31.0.0/16, us-east-2                        |
+        |  (consumed, not created -- see N3 and deploy/aws/README.md 1a)|
         |                                                               |
-        |  public subnet (route table, not reachability)                |
+        |  EXISTING public subnet (route table, not reachability)       |
         |  +---------------------------------------------------+       |
-        |  |  EC2  t4g.medium, Ubuntu 24.04, encrypted gp3      |       |
+        |  |  EC2  t3.medium x86-64, Ubuntu 24.04, encrypted gp3|       |
+        |  |  instance profile: created by an administrator     |       |
         |  |                                                    |       |
         |  |   cloudflared  ---- loopback ---->  uvicorn        |       |
         |  |   (systemd)                         127.0.0.1:8000 |       |
@@ -79,10 +81,13 @@ Two facts measured on the running system, because they size everything below:
         |            |                        |                         |
         |            | TLS, verify-full       | SSM Session Manager     |
         |            v                        v  (outbound; no SSH)     |
-        |  private subnets (no default route)                           |
+        |  NEW private subnets x2 (no route table entries at all)       |
+        |  172.31.252.0/24 + 172.31.253.0/24, two AZs                   |
         |  +---------------------------------------------------+       |
         |  |  RDS PostgreSQL 17, PubliclyAccessible=false       |       |
         |  |  encrypted, automated backups, PITR                |       |
+        |  |  no RDS Proxy -- see 8, tenant scope is session-   |       |
+        |  |  scoped and transaction pooling would leak it      |       |
         |  +---------------------------------------------------+       |
         +--------------------------------------------------------------+
 
@@ -244,13 +249,20 @@ failure.
 
 ## 6. Compute sizing
 
-**`t4g.medium` — 2 vCPU Graviton, 4 GB, ~£20/mo.**
+**`t3.medium` — 2 vCPU x86-64, 4 GB, ~£24/mo.** Revised from `t4g.medium`.
 
-- **ARM**, because every wheel in `requirements-production.txt` publishes an
-  aarch64 manylinux build and it is ~20% cheaper. `bootstrap.sh` imports all
-  eight extension-bearing packages and fails loudly if any does not — verify by
-  running, not by trusting this paragraph. `t3.medium` is the x86 fallback at
-  about £5/mo more.
+- **x86-64**, because it is the architecture this application has actually run
+  on. Every wheel in `requirements-production.txt` does publish an aarch64
+  manylinux build and ARM is ~20% cheaper, so `t4g.medium` remains the saving
+  to take — after the fact rather than before it. `bootstrap.sh` imports all
+  eight extension-bearing packages and fails loudly if any does not; verify by
+  running it on an ARM instance, not by trusting this paragraph.
+- **The architecture is now derived from `InstanceType` alone.** There was a
+  separate `UseArm` parameter whose description said the two "must agree", with
+  nothing enforcing it — change one and CloudFormation hands an arm64 AMI to an
+  x86 instance type, which `RunInstances` refuses at the *end* of a stack that
+  already contains a database. The parameter is gone; the pair cannot disagree
+  because there is no pair. Moving to ARM is one `--parameter-overrides` value.
 - **4 GB, not 2.** Measured 108 MB resident per worker at import, several
   hundred more under a cockpit build, times two workers, plus the page cache.
   `MemoryMax=1500M` on the unit turns a runaway into a killed worker systemd
@@ -414,12 +426,18 @@ second tunnel — both worse than the problem.
 
 **Not chosen, per §17 of the brief. Nothing has been implemented.**
 
-If A′ or A is chosen, the S3 rules in §19 of the brief apply and the template
-already provides a suitable bucket: Block Public Access on all four settings,
-SSE-KMS with a bucket key, versioning on, TLS-only bucket policy,
-`BucketOwnerEnforced`, no website hosting, lifecycle rules. Upload → validate →
-atomic activate → export pinned to the exact version, so a half-uploaded file is
-never consumed.
+If A′ or A is chosen, the S3 rules in §19 of the brief apply — and **the
+template no longer provides a bucket**. It did, and that sentence outlived the
+resource: S3 was deferred out of phase 1 (see §11, and `deploy/aws/README.md`
+§12), so a bucket with Block Public Access on all four settings, SSE-KMS with a
+bucket key, versioning, a TLS-only policy, `BucketOwnerEnforced`, no website
+hosting and lifecycle rules is a thing to **create**, not to find. Choosing A or
+A′ therefore means restoring the bucket to the template first, together with the
+`s3:PutObject` / `s3:ListBucket` / `kms:GenerateDataKey` grants on the
+administrator-created instance role — and still never `s3:GetObject`.
+
+The upload sequence itself is unchanged: upload → validate → atomic activate →
+export pinned to the exact version, so a half-uploaded file is never consumed.
 
 **One thing that gets simpler on Linux, worth knowing:** `WorkbookLocked`
 becomes unreachable. It exists because Excel holds the file open on Windows and
@@ -505,30 +523,36 @@ drill commands print at the end of every run. `--exit-on-error` on
 
 ## 11. Cost
 
-Region **`us-west-2` (Oregon)** — decision N3, chosen because the users are in
-the United States and the firm wants the infrastructure in the western US.
-On-demand, USD, 730 hours. **Indicative: check the AWS Pricing Calculator before
-you create anything, because these move.**
+Region **`us-east-2` (Ohio)** — see N3, which was revised. On-demand, USD, 730
+hours. **Indicative: check the AWS Pricing Calculator before you create
+anything, because these move.**
+
+Two lines below have also changed with the deployment candidate, and the total
+with them: the instance is **x86-64 `t3.medium`** rather than ARM `t4g.medium`,
+and **there is no S3 bucket** in phase 1.
 
 | Resource | Spec | Rate | Monthly |
 |---|---|---|---|
-| EC2 | `t4g.medium`, on-demand, 730 h | $0.0336/h | **$24.53** |
+| EC2 | `t3.medium`, on-demand, 730 h | $0.0416/h | **$30.37** |
 | EBS root | 30 GB gp3 | $0.08/GB-mo | **$2.40** |
 | Public IPv4 | 1 address, 730 h | $0.005/h | **$3.65** |
 | RDS instance | `db.t4g.micro`, Single-AZ, 730 h | $0.016/h | **$11.68** |
 | RDS storage | 20 GB gp3 | $0.115/GB-mo | **$2.30** |
 | RDS backups | 14-day PITR; free up to the DB size (85 MB) | — | **$0.00** |
 | KMS | 1 customer-managed key | $1.00/key-mo | **$1.00** |
-| S3 | ~30 MB × 90 days, versioned, SSE-KMS | $0.023/GB-mo | **$0.10** |
+| S3 | deferred to phase 2 — no bucket exists | — | **$0.00** |
 | CloudWatch | 2 custom metrics, 4 alarms, ~1 GB logs | — | **$2.00** |
 | SSM Parameter Store | 3 SecureString, standard tier | free | **$0.00** |
 | Data transfer out | first 100 GB/mo free; this will not approach it | — | **$0.00** |
-| | | **Total** | **~$47.66/month** |
+| | | **Total** | **~$53.40/month** |
 
-`us-west-2` prices at parity with `us-east-1` for every line here, and slightly
-below `eu-west-1` — so the region choice costs nothing. **No billable resource
-has been created**; this is what the stack in `infrastructure.yaml` would cost
-once deployed.
+`us-east-2` prices at parity with `us-east-1` for every line here, so the region
+costs nothing. The **$5.84/month difference from the earlier figure is the
+x86-64 instance**, and it is bought deliberately: every wheel in
+`requirements-production.txt` publishes an aarch64 build, but none of them has
+been run on aarch64 here. `t4g.medium` is a `--parameter-overrides` away once
+the suite has passed on the instance. **No billable resource has been created**;
+this is what the stack in `infrastructure.yaml` would cost once deployed.
 
 Two levers, in the order worth pulling:
 
@@ -680,18 +704,30 @@ and PITR operate below the SQL layer.
 It never weakens `FORCE` RLS, never privileges `ramos_app`, and never passes
 `--enable-row-security`.
 
-**N3 — Region. DECIDED: `us-west-2` (Oregon).** The users are primarily in the
-United States and the firm wants the infrastructure in the western US. It prices
-at parity with `us-east-1` and slightly below `eu-west-1`, so the choice costs
-nothing. Use it consistently for every production resource unless a specific
-service is unavailable there — none of the services in `infrastructure.yaml` is.
+**N3 — Region. REVISED. DECIDED: `us-east-2` (Ohio).**
 
-The template takes the region from wherever it is deployed (`${AWS::Region}`
-throughout, no literal), so this is a property of the deploy command rather than
-an edit:
+It was `us-west-2`, on the reasoning that the users are in the United States and
+the firm wanted the infrastructure in the western US. That reasoning was never
+wrong; it was simply overtaken. **The account already has its VPC, its subnets,
+its route table and its internet gateway in `us-east-2`**, and this deployment
+now consumes that VPC rather than building its own. A `us-west-2` stack would
+look for `vpc-0d832ea4ad3b12a65` in a region where it does not exist and fail on
+the first parameter.
+
+The two regions price at parity for every line in §11, so nothing was paid for
+the change. Use `us-east-2` consistently for every production resource unless a
+specific service is unavailable there — none of the services in
+`infrastructure.yaml` is.
+
+The template still contains no literal region (`${AWS::Region}` throughout), so
+this remains a property of the deploy command rather than an edit — which is
+exactly why the runbook now sets it in the shell **before** the first `aws`
+call, rather than only on the deploy line:
 
 ```
-aws cloudformation deploy --region us-west-2 ...
+export AWS_REGION=us-east-2
+export AWS_DEFAULT_REGION=us-east-2
+aws cloudformation deploy --region us-east-2 ...
 ```
 
 **N4 — Cloudflare Access identity provider. DECIDED: Microsoft Entra ID.**

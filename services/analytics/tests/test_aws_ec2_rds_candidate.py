@@ -1,0 +1,804 @@
+"""The EC2/RDS deployment candidate, against the account it will actually meet.
+
+`test_aws_deployment.py` asserts the deployment's *security* claims. This module
+asserts the corrections made after the preflight read the real AWS environment
+and found the candidate describing a different one: it built its own VPC, it
+created IAM resources in an account whose operator has no IAM permission, it
+named `us-west-2`, it had an instance-type/architecture pair with nothing
+keeping the two in step, and an empty `AlarmEmail` produced a CREATE_COMPLETE
+stack with no monitoring at all.
+
+Every one of those was a *silent* wrongness in the sense this codebase keeps
+finding: the template parsed, the runbook read correctly, and the failure would
+have arrived at deploy time -- in two cases after RDS had already been built,
+and in one case (the alarms) not at all.
+
+**These are static checks and nothing here has been run against AWS.** They
+cannot tell you the stack deploys. What they can do is stop the edits that would
+put the candidate back where the preflight found it.
+
+The rule from `test_aws_deployment.py` holds here too: assert on what RUNS --
+the template structure, the parameter constraints, the commands in the runbook
+-- never on prose describing it. The exceptions are the two requirements that
+are *about* the documentation (the region in the runbook, and SSM port
+forwarding being the sanctioned interim access), where the document is the
+deliverable.
+
+No database, no network. ~1 s.
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+import re
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[3]
+DEPLOY = ROOT / "deploy" / "aws"
+DOCS = ROOT / "docs"
+
+REGION = "us-east-2"
+STALE_REGION = "us-west-2"
+
+#: What `describe-subnets` reported for the target VPC. The two subnets this
+#: stack creates must not overlap any of them.
+EXISTING_SUBNETS = ("172.31.0.0/20", "172.31.16.0/20", "172.31.32.0/20")
+VPC_CIDR = "172.31.0.0/16"
+
+
+def read(name: str) -> str:
+    path = DEPLOY / name
+    if not path.is_file():
+        pytest.fail(f"deploy/aws/{name} is missing")
+    return path.read_text(encoding="utf-8")
+
+
+def _load() -> dict:
+    """The template, with `!Ref`/`!GetAtt` kept as CloudFormation's own long form.
+
+    There is no flattening variant here. `test_aws_deployment.py` has one and
+    this module never wants it: nearly every assertion below is about *what a
+    value points at*, and a subnet in the wrong VPC is structurally identical to
+    one in the right VPC. A parameter nothing calls is a branch nothing tests.
+    """
+    yaml = pytest.importorskip(
+        "yaml", reason="pyyaml is a dev-only tool and is not in the production lock"
+    )
+
+    class Loader(yaml.SafeLoader):
+        pass
+
+    def keep(loader, suffix, node):
+        name = "Ref" if suffix == "Ref" else f"Fn::{suffix}"
+        if isinstance(node, yaml.ScalarNode):
+            return {name: loader.construct_scalar(node)}
+        if isinstance(node, yaml.SequenceNode):
+            return {name: loader.construct_sequence(node, deep=True)}
+        return {name: loader.construct_mapping(node, deep=True)}
+
+    Loader.add_multi_constructor("!", keep)
+    return yaml.load(read("infrastructure.yaml"), Loader)
+
+
+def _heading_index(readme: str, heading: str) -> int:
+    """`str.index` raises ValueError with no context when a heading is renamed.
+
+    Every use of this is on a heading that was already renumbered once in this
+    document, so the readable failure is not hypothetical.
+    """
+    where = readme.find(heading)
+    assert where != -1, (
+        f"README.md has no heading {heading!r}. It was renamed or renumbered, "
+        f"and the assertion that depends on it can no longer be made."
+    )
+    return where
+
+
+@pytest.fixture(scope="module")
+def template() -> dict:
+    return _load()
+
+
+@pytest.fixture(scope="module")
+def types(template: dict) -> dict:
+    return {name: body["Type"] for name, body in template["Resources"].items()}
+
+
+@pytest.fixture(scope="module")
+def readme() -> str:
+    return read("README.md")
+
+
+def _ingress_rules(template: dict) -> list[tuple[str, dict]]:
+    """Every inbound rule in the template, inline or standalone, with its owner."""
+    found: list[tuple[str, dict]] = []
+    for name, body in template["Resources"].items():
+        # `Properties` is optional in CloudFormation -- several resource types
+        # are valid without one -- so a resource added without it must not turn
+        # a shape assertion into a KeyError naming an unrelated resource.
+        props = body.get("Properties", {})
+        if body["Type"] == "AWS::EC2::SecurityGroup":
+            for rule in props.get("SecurityGroupIngress", []):
+                found.append((name, rule))
+        elif body["Type"] == "AWS::EC2::SecurityGroupIngress":
+            found.append((name, props))
+    return found
+
+
+# ============================================================ 1. the region
+
+
+def test_the_runbook_deploys_to_the_accounts_own_region(readme: str) -> None:
+    """It said `us-west-2`, and the account's VPC is in `us-east-2`.
+
+    Followed literally, the runbook created the stack in a region where
+    `vpc-0d832ea4ad3b12a65` does not exist -- and nothing would have complained
+    on the way: the template holds no literal region at all (`${AWS::Region}`
+    throughout), so the region is a property of the command and of the shell
+    that runs it.
+
+    Asserted over the *commands*, not over the prose. Two mentions of the stale
+    region survive deliberately, both explaining what was corrected, and a test
+    that banned the string outright would have forced those explanations out --
+    which is how a correction stops being legible a year later.
+    """
+    for flag in re.findall(r"--region\s+(\S+)", readme):
+        assert flag == REGION, f"README.md runs a command against {flag}"
+
+    exports = re.findall(r"(?:export\s+)?(AWS_REGION|AWS_DEFAULT_REGION)=(\S+)", readme)
+    assert exports, "README.md never pins the region in the shell"
+    for name, value in exports:
+        assert value == REGION, f"README.md exports {name}={value}"
+
+
+def test_no_deployment_command_anywhere_still_names_the_stale_region() -> None:
+    """The EC2/RDS surface, swept. The Fargate candidate is excluded by name.
+
+    `deploy/aws/fargate/` is a separate, frozen candidate and is out of scope
+    for this remediation -- it carries two `us-west-2` references of its own,
+    reported rather than edited. Excluding it here is deliberate; silently
+    passing because nothing looked would not be.
+    """
+    surface = [p for p in DEPLOY.rglob("*") if p.is_file() and "fargate" not in p.parts]
+    surface.append(DOCS / "deployment-aws.md")
+    offenders = []
+    for path in surface:
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (UnicodeDecodeError, OSError):
+            continue
+        for n, line in enumerate(text.splitlines(), 1):
+            if STALE_REGION not in line:
+                continue
+            # A command or an assignment, as opposed to a sentence about the
+            # change. The first is a defect; the second is the record of it.
+            if re.search(r"--region\s+" + STALE_REGION, line) or re.search(
+                r"REGION\s*=\s*[\"']?" + STALE_REGION, line
+            ):
+                offenders.append(f"{path.relative_to(ROOT)}:{n}: {line.strip()}")
+    assert not offenders, "stale-region commands survive:\n" + "\n".join(offenders)
+
+
+# ================================================ 2. the existing VPC is used
+
+
+def test_the_template_creates_no_vpc_and_no_way_out_of_one(types: dict) -> None:
+    """It built its own 10.42.0.0/16 and had no parameter for an existing one.
+
+    Deployed as it stood, that produced a second network beside the firm's own,
+    with the application in it, referencing none of the firm's subnets or route
+    table -- and CloudFormation would have reported CREATE_COMPLETE.
+    """
+    forbidden = {
+        "AWS::EC2::VPC": "creates a second VPC",
+        "AWS::EC2::InternetGateway": "creates its own internet gateway",
+        "AWS::EC2::VPCGatewayAttachment": "attaches its own gateway",
+        "AWS::EC2::NatGateway": "adds a NAT gateway nothing here needs",
+        "AWS::EC2::VPCPeeringConnection": "peers the VPC somewhere",
+    }
+    for kind, why in forbidden.items():
+        offenders = [n for n, t in types.items() if t == kind]
+        assert not offenders, f"{offenders} {why}"
+
+
+def test_the_existing_vpc_and_subnet_arrive_as_typed_parameters(template: dict) -> None:
+    params = template["Parameters"]
+    assert params["VpcId"]["Type"] == "AWS::EC2::VPC::Id", (
+        "VpcId must be typed so a value naming no real VPC is refused during "
+        "validation rather than at resource creation"
+    )
+    assert params["AppSubnetId"]["Type"] == "AWS::EC2::Subnet::Id"
+    for name in ("VpcId", "AppSubnetId"):
+        assert "Default" not in params[name], (
+            f"{name} has a default, which is a silent guess about somebody "
+            f"else's network"
+        )
+
+
+def test_everything_the_stack_creates_lands_in_that_one_vpc(template: dict) -> None:
+    """A resource that takes a VpcId and gets it from anywhere else is one
+    orphaned in a network nothing else in this stack can reach."""
+    wanted = {"Ref": "VpcId"}
+    for name, body in template["Resources"].items():
+        vpc = body.get("Properties", {}).get("VpcId")
+        if vpc is None:
+            continue
+        assert vpc == wanted, f"{name} is built in {vpc}, not the VpcId parameter"
+
+    instance = template["Resources"]["AppInstance"]["Properties"]
+    assert instance["SubnetId"] == {"Ref": "AppSubnetId"}
+
+
+# ================================================ 3. IAM is consumed, not made
+
+
+def test_the_template_creates_no_iam_resource(types: dict) -> None:
+    """The operator has no IAM permission.
+
+    An `AWS::IAM::Role` here reaches `iam:CreateRole`, is refused, and
+    CloudFormation rolls back the WHOLE stack -- including an RDS instance that
+    took fifteen minutes to build, and leaving any `Retain`-policy resource
+    behind to collide with the retry.
+    """
+    offenders = [n for n, t in types.items() if t.startswith("AWS::IAM::")]
+    assert not offenders, f"{offenders} would be refused and roll the stack back"
+
+
+def test_the_instance_profile_is_an_existing_one_that_must_be_named(
+    template: dict,
+) -> None:
+    """And it fails at validation, before anything exists, if it is not.
+
+    `MinLength: 1` with no default is the whole of the fail-early mechanism.
+    Without it an empty string reaches `RunInstances` and fails there, on a
+    stack that already carries a database.
+    """
+    param = template["Parameters"]["ExistingInstanceProfileName"]
+    assert "Default" not in param, (
+        "a default here is a silent fallback, and the one thing a silent "
+        "fallback could fall back to is creating the IAM resource"
+    )
+    assert param.get("MinLength", 0) >= 1, (
+        "an empty ExistingInstanceProfileName must be refused during template "
+        "validation, not discovered at RunInstances"
+    )
+
+    instance = template["Resources"]["AppInstance"]["Properties"]
+    assert instance["IamInstanceProfile"] == {"Ref": "ExistingInstanceProfileName"}
+
+
+def test_the_deploy_command_does_not_ask_for_iam_capability(readme: str) -> None:
+    """Its absence is a control, not a tidy-up.
+
+    With no `CAPABILITY_NAMED_IAM`, a future edit that reintroduces an IAM
+    resource fails the deploy asking for the capability -- loudly, before
+    creating anything -- rather than quietly performing an IAM mutation in an
+    account whose operator was told not to make one.
+    """
+    deploys = [
+        block
+        for block in re.findall(r"```bash\n(.*?)```", readme, re.S)
+        if "cloudformation deploy" in block
+    ]
+    assert deploys, "README.md contains no deploy command"
+    for block in deploys:
+        assert "CAPABILITY_NAMED_IAM" not in block
+        assert "CAPABILITY_IAM" not in block
+        assert "ExistingInstanceProfileName=" in block, (
+            "the deploy command does not pass the instance profile, so following "
+            "the runbook fails template validation"
+        )
+
+
+# =========================================== 4, 5, 13. what may connect inward
+
+
+def test_the_application_security_group_still_has_no_inbound_rule(
+    template: dict,
+) -> None:
+    """Restated from `test_aws_deployment.py` deliberately, and the reason is
+    this remediation specifically: Cloudflare is not approved, there is no
+    tunnel, and the temptation to open port 8000 "just to look at it" is
+    exactly what §11a exists to answer. A rule added for a demo is a rule that
+    is still there next month."""
+    props = template["Resources"]["AppSecurityGroup"]["Properties"]
+    assert "SecurityGroupIngress" not in props, (
+        "the application security group has an inbound rule"
+    )
+
+
+def test_the_only_inbound_rule_in_the_stack_is_the_database_from_the_app(
+    template: dict,
+) -> None:
+    """Swept over the whole template rather than read off one resource.
+
+    A standalone `AWS::EC2::SecurityGroupIngress` is a rule too, and it is the
+    form a later "temporary" addition would most naturally take -- it needs no
+    edit to either group.
+    """
+    rules = _ingress_rules(template)
+    assert len(rules) == 1, f"expected exactly one inbound rule, found {rules}"
+
+    owner, rule = rules[0]
+    assert owner == "DBSecurityGroup"
+    assert rule["IpProtocol"] == "tcp"
+    assert rule["FromPort"] == rule["ToPort"] == 5432
+    assert "AppSecurityGroup" in json.dumps(rule["SourceSecurityGroupId"])
+    assert "CidrIp" not in rule and "CidrIpv6" not in rule, (
+        "the database is reachable from a CIDR"
+    )
+
+
+def test_no_interim_ssh_http_or_uvicorn_port_is_open(template: dict) -> None:
+    """The four ports a demo reaches for, none of which may be inbound here.
+
+    8000 in particular: uvicorn binds 127.0.0.1, so an inbound rule alone would
+    not even work -- somebody opening one would then rebind the process, and
+    `RAMOS_CLIENT_IP_HEADER=cf-connecting-ip` would become attacker-controlled,
+    deleting the per-source login throttle silently. SSM port forwarding, which
+    §11a documents, needs none of that.
+    """
+    for owner, rule in _ingress_rules(template):
+        # `IpProtocol: -1` means EVERY protocol and EVERY port, and it carries
+        # no FromPort/ToPort at all -- so a port comparison would read None and
+        # raise rather than fail. It is also the single widest rule expressible.
+        assert str(rule.get("IpProtocol")) != "-1", (
+            f"{owner} has an all-protocols inbound rule"
+        )
+        low, high = rule.get("FromPort"), rule.get("ToPort")
+        assert low is not None and high is not None, (
+            f"{owner} has an inbound rule with no port range: {rule}"
+        )
+        for port in (22, 80, 443, 8000):
+            assert not (low <= port <= high), (
+                f"{owner} exposes port {port} inbound"
+            )
+    assert "KeyName" not in template["Resources"]["AppInstance"]["Properties"], (
+        "an instance with a key pair can be reached by SSH the moment a rule is "
+        "added by mistake; its absence is a second control"
+    )
+
+
+def test_no_security_group_description_exceeds_the_ec2_limit(template: dict) -> None:
+    """255 characters is a HARD EC2 LIMIT, and this template was over it.
+
+    `AppSecurityGroup`'s `GroupDescription` was 257 characters -- at the freeze,
+    and through a preflight that read this template closely.
+    `CreateSecurityGroup` refuses a longer one, so the group failed and took the
+    stack with it: on a template that parses, resolves every reference and
+    reviews clean. Nothing a person reads a YAML file for catches a
+    two-character overflow in a paragraph of prose; a machine counting
+    characters catches it every time.
+
+    Checked for every security group rather than for the one that was wrong. The
+    descriptions in this file are paragraphs, and a paragraph edited to explain
+    one more thing is how the next one crosses the line.
+    """
+    groups = [
+        (n, b) for n, b in template["Resources"].items()
+        if b["Type"] == "AWS::EC2::SecurityGroup"
+    ]
+    assert groups, "no security group found, so this asserted nothing"
+    for name, body in groups:
+        description = body["Properties"]["GroupDescription"]
+        assert isinstance(description, str), (
+            f"{name}'s GroupDescription is not a plain string: {description!r}"
+        )
+        assert 0 < len(description) <= 255, (
+            f"{name}'s GroupDescription is {len(description)} characters. EC2 "
+            f"caps it at 255 and CreateSecurityGroup refuses a longer one, so "
+            f"this fails at deploy time and rolls the stack back."
+        )
+
+
+# =========================================== 6, 7, 8. the database is private
+
+
+def test_the_database_is_not_publicly_accessible(template: dict) -> None:
+    db = template["Resources"]["Database"]["Properties"]
+    assert db["PubliclyAccessible"] is False
+    assert db["StorageEncrypted"] is True
+    assert db["DeletionProtection"] is True
+    assert db["BackupRetentionPeriod"] == {"Ref": "DBBackupRetentionDays"}
+    assert template["Parameters"]["DBBackupRetentionDays"]["MinValue"] >= 1, (
+        "automated backups are the phase-1 backup mechanism now that S3 is "
+        "deferred; a retention of 0 disables them"
+    )
+
+
+def test_the_database_subnets_have_no_route_to_anywhere(template: dict) -> None:
+    """The second of the two controls, and the one a console edit cannot undo.
+
+    `PubliclyAccessible: false` alone is genuinely sufficient. It is also then
+    the ONLY control, and the stated posture is two independent ones -- which
+    was the preflight's objection to reusing the existing subnets, every one of
+    which is on a route table carrying 0.0.0.0/0 to the internet gateway.
+    """
+    routes = [n for n, b in template["Resources"].items() if b["Type"] == "AWS::EC2::Route"]
+    assert not routes, f"{routes}: the database route table must have no routes"
+
+    group = template["Resources"]["DBSubnetGroup"]["Properties"]["SubnetIds"]
+    assert group == [{"Ref": "DbSubnetA"}, {"Ref": "DbSubnetB"}], (
+        f"the DB subnet group uses {group} rather than the two subnets this "
+        f"stack created with no default route"
+    )
+
+
+def test_both_database_subnets_are_explicitly_associated_with_that_table(
+    template: dict,
+) -> None:
+    """AND THE ABSENCE OF THIS WOULD BE SILENT.
+
+    A new subnet that is not explicitly associated with a route table is
+    IMPLICITLY associated with the VPC's MAIN route table -- which here carries
+    the internet-gateway default route. Forget the associations and the result
+    is two subnets that are private in their name, private in their tags, and
+    public in their routing, with nothing in the console saying so.
+    """
+    associated = {}
+    for name, body in template["Resources"].items():
+        if body["Type"] != "AWS::EC2::SubnetRouteTableAssociation":
+            continue
+        props = body["Properties"]
+        associated[json.dumps(props["SubnetId"])] = props["RouteTableId"]
+
+    for subnet in ("DbSubnetA", "DbSubnetB"):
+        key = json.dumps({"Ref": subnet})
+        assert key in associated, (
+            f"{subnet} has no route table association, so it inherits the VPC's "
+            f"main route table and its 0.0.0.0/0 route"
+        )
+        assert associated[key] == {"Ref": "DbRouteTable"}
+
+
+def test_the_database_subnets_do_not_auto_assign_a_public_address(
+    template: dict,
+) -> None:
+    """Explicit, although false is also the default. This is the one property
+    whose wrong value puts a routable address on a database subnet, and an
+    inherited default is not a decision anyone can point at in a review."""
+    for subnet in ("DbSubnetA", "DbSubnetB"):
+        props = template["Resources"][subnet]["Properties"]
+        assert props["MapPublicIpOnLaunch"] is False, (
+            f"{subnet} does not explicitly refuse public IPv4 on launch"
+        )
+
+
+def test_the_two_new_subnets_are_in_different_zones(template: dict) -> None:
+    """An RDS DB subnet group needs two availability zones even for a Single-AZ
+    instance, and RDS refuses the group outright if both subnets share one."""
+    a = template["Resources"]["DbSubnetA"]["Properties"]["AvailabilityZone"]
+    b = template["Resources"]["DbSubnetB"]["Properties"]["AvailabilityZone"]
+    assert a == {"Ref": "DbSubnetAAz"} and b == {"Ref": "DbSubnetBAz"}
+    for name in ("DbSubnetAAz", "DbSubnetBAz"):
+        param = template["Parameters"][name]
+        assert param["Type"] == "AWS::EC2::AvailabilityZone::Name"
+        assert "Default" not in param, (
+            f"{name} has a default, which either hardcodes a region into the "
+            f"template or silently puts the database a zone away from the instance"
+        )
+
+
+def test_the_default_database_cidrs_do_not_overlap_what_was_reported(
+    template: dict,
+) -> None:
+    """Computed, not asserted -- and it is deliberately only half the check.
+
+    What this proves: the defaults are inside the VPC and clear of the three
+    subnets `describe-subnets` reported. What it CANNOT prove is that nothing
+    else occupies them, because nothing was inspected beyond those three. That
+    residual is an explicit assumption, recorded in the template and in
+    README.md 1a with the command that settles it -- and it fails loudly
+    (`InvalidSubnet.Conflict`) rather than silently if it is wrong.
+    """
+    vpc = ipaddress.ip_network(VPC_CIDR)
+    existing = [ipaddress.ip_network(c) for c in EXISTING_SUBNETS]
+    new = [
+        ipaddress.ip_network(template["Parameters"][p]["Default"])
+        for p in ("DbSubnetACidr", "DbSubnetBCidr")
+    ]
+
+    for block in new:
+        assert block.subnet_of(vpc), f"{block} is outside the VPC {vpc}"
+        for other in existing:
+            assert not block.overlaps(other), f"{block} overlaps existing {other}"
+
+    assert not new[0].overlaps(new[1]), "the two database subnets overlap each other"
+
+    # Above the highest reported subnet. A default VPC allocates consecutive
+    # /20s from the base of the range, one per AZ, so its growth runs upward
+    # from 172.31.48.0 -- and picking from the top is what keeps these clear of
+    # it. A default below the existing subnets would sit in the middle of that.
+    highest = max(int(o.broadcast_address) for o in existing)
+    for block in new:
+        assert int(block.network_address) > highest, (
+            f"{block} is not above the reported subnets, so a new default subnet "
+            f"could be allocated into it"
+        )
+
+
+# ============================================= 9. architecture cannot mismatch
+
+
+def test_there_is_no_second_parameter_to_disagree_about_architecture(
+    template: dict,
+) -> None:
+    """`UseArm` defaulted to "true" beside an `InstanceType` defaulting to
+    `t4g.medium`, with a description saying the two "must agree" and nothing
+    enforcing it. Change one and CloudFormation hands an arm64 AMI to an x86
+    instance type -- refused by RunInstances, at the END of a stack that already
+    contains a database."""
+    assert "UseArm" not in template["Parameters"], (
+        "the architecture is stated twice again; the two can now disagree"
+    )
+    assert template["Parameters"]["InstanceType"]["Default"] == "t3.medium"
+
+
+def test_every_allowed_instance_type_is_classified(template: dict) -> None:
+    """The defect one level down, and the reason this test exists at all.
+
+    `IsArm` lists the ARM families explicitly. Add `m7g.large` to
+    `AllowedValues` and forget the condition and it silently receives the x86
+    AMI -- the same failure the removed parameter used to cause, wearing a
+    different shape. Classification is checked against the family prefix, which
+    is a fact about AWS naming rather than a restatement of the condition.
+    """
+    allowed = template["Parameters"]["InstanceType"]["AllowedValues"]
+    arm = {c["Fn::Equals"][1] for c in template["Conditions"]["IsArm"]["Fn::Or"]}
+
+    assert arm <= set(allowed), (
+        f"IsArm classifies {sorted(arm - set(allowed))}, which InstanceType does "
+        f"not allow -- a condition arm nothing can reach"
+    )
+    for value in allowed:
+        family = value.split(".")[0]
+        # AWS names a Graviton family by putting `g` in the letters AFTER the
+        # generation number: t4g, m6g, m6gd, c7gn, r8g. Reading the last
+        # character instead gets m6gd and c7gn wrong, and both are ARM.
+        suffix = re.sub(r"^[a-z]+\d+", "", family)
+        family_is_arm = "g" in suffix
+        assert (value in arm) is family_is_arm, (
+            f"{value} is {'not ' if family_is_arm else ''}classified as ARM by "
+            f"IsArm, which contradicts its instance family"
+        )
+
+
+def test_the_ami_is_chosen_by_that_condition_alone(template: dict) -> None:
+    image = template["Resources"]["AppInstance"]["Properties"]["ImageId"]
+    assert image == {
+        "Fn::If": ["IsArm", {"Ref": "LatestAmiIdArm"}, {"Ref": "LatestAmiIdX86"}]
+    }, f"the AMI is selected some other way: {image}"
+
+
+# ==================================================== 10. S3 is deferred, kept
+
+
+def test_phase_one_provisioning_creates_no_s3_resource(types: dict) -> None:
+    """The bucket had a deterministic name and `DeletionPolicy: Retain`, so any
+    rollback orphaned it and the retry then failed on "bucket already exists",
+    against a stack in ROLLBACK_COMPLETE -- which cannot be updated and can only
+    be deleted and recreated. Two failures deep for a resource nothing in phase
+    1 reads."""
+    offenders = [n for n, t in types.items() if t.startswith("AWS::S3::")]
+    assert not offenders, f"{offenders}: S3 is deferred from phase 1"
+
+
+def test_no_output_promises_a_bucket_that_does_not_exist(template: dict) -> None:
+    outputs = template["Outputs"]
+    assert "BackupBucketName" not in outputs
+    assert "s3" not in json.dumps(outputs).lower()
+
+
+def test_the_backup_tooling_is_preserved_rather_than_deleted() -> None:
+    """Deferred is not abandoned. These are the secondary, portable backup --
+    the one thing a snapshot cannot give, since a snapshot can only ever become
+    another RDS instance in the same account -- and they are wanted later."""
+    for name in ("backup-logical.sh", "verify-rls-backup.sh"):
+        assert (DEPLOY / name).is_file(), f"{name} was deleted rather than deferred"
+
+
+def test_the_runbook_says_what_turning_backups_on_would_take(readme: str) -> None:
+    """All three or none. Two of the three gives a nightly job that fails on its
+    first run -- or, with `--enable-row-security`, one that appears to succeed
+    and produces an archive with no client data in it."""
+    assert "PHASE 2" in readme
+    assert "s3:PutObject" in readme
+    assert "BYPASSRLS" in readme
+    assert "pg_dump --enable-row-security" in readme, (
+        "the runbook must keep naming the trap; the deferral is exactly when "
+        "somebody re-derives this procedure from scratch"
+    )
+
+
+# ============================== 11, 12. Cloudflare pending, SSM in the meantime
+
+
+def test_the_runbook_does_not_treat_cloudflare_as_approved(readme: str) -> None:
+    """Approval is outstanding. A runbook that reads as though it were not is
+    one somebody follows into creating a tunnel that makes the application
+    reachable behind nothing but Ramos's own login, which has no MFA."""
+    assert "CLOUDFLARE APPROVAL IS STILL PENDING" in readme
+
+    tunnel = _heading_index(readme, "### 9. The tunnel")
+    assert "Pending the same approval" in readme[tunnel : tunnel + 600], (
+        "the tunnel section carries no pending marker, so it reads as actionable"
+    )
+
+
+def test_ssm_port_forwarding_is_the_documented_interim_access(readme: str) -> None:
+    """Asserted on the invocation, not on a sentence about it.
+
+    The document is the deliverable for this requirement, but a heading saying
+    "use port forwarding" without the command is a step nobody can follow, and
+    the thing they do instead is open an inbound rule.
+    """
+    assert "### 11a." in readme, "there is no interim-access section"
+
+    # And every pointer at it resolves. This shipped broken once: the banner at
+    # the top of the file said "§9a" while the section was written as 11a, so
+    # the one sentence directing an operator away from opening an inbound rule
+    # sent them to a section that did not exist. A renumbered heading with the
+    # references left behind is the ordinary way that happens.
+    # `###` AND `####`: the Cloudflare steps are subsections (8a, 8a-bis, 8b),
+    # and a heading depth this did not look at is a heading it would report as
+    # missing -- which is a test failing for a reason that is not the defect.
+    headings = set(re.findall(r"^#{3,4} (\d+[a-z]?)", readme, re.M))
+    assert "11a" in headings
+
+    # The lookahead skips "§4 of the architecture doc" and "§7 of the ...",
+    # which point at docs/deployment-aws.md rather than at this file. What it
+    # does NOT catch is `docs/deployment.md §4 specifies`, where the reference
+    # is to another document and the number happens also to be a heading here.
+    # That one passes for the wrong reason. Stated rather than papered over:
+    # the check is a guard against renumbering, not a link checker.
+    for ref in re.findall(r"§(\d+[a-z]?)\b(?!\s+of)", readme):
+        assert ref in headings, (
+            f"README.md points at §{ref}, which is not a heading in it. "
+            f"Headings are {sorted(headings)}"
+        )
+
+    blocks = re.findall(r"```bash\n(.*?)```", readme, re.S)
+    forwarding = [
+        b for b in blocks if "AWS-StartPortForwardingSession" in b
+    ]
+    assert forwarding, (
+        "README.md documents no `aws ssm start-session "
+        "--document-name AWS-StartPortForwardingSession` invocation"
+    )
+    command = forwarding[0]
+    assert "start-session" in command
+    assert "portNumber" in command and "8000" in command
+
+
+def test_the_interim_path_opens_nothing_and_says_why(readme: str) -> None:
+    """The dangerous alternative is undocumented rather than obviously wrong.
+
+    `RAMOS_CLIENT_IP_HEADER=cf-connecting-ip` is safe only because nothing but
+    the tunnel can reach uvicorn. Open an inbound rule for a demo and that
+    header becomes attacker-controlled, and the per-source login throttle stops
+    existing -- silently, with no fault logged and no page looking different.
+    """
+    start = _heading_index(readme, "### 11a.")
+    section = readme[start : _heading_index(readme, "### 12.")]
+    assert section, "§11a and §12 are out of order, so the section is empty"
+    assert "cf-connecting-ip" in section
+    assert "throttle" in section
+
+    assert "authorize-security-group-ingress" not in readme, (
+        "the runbook contains a command that opens an inbound rule"
+    )
+
+    # And the interim path must not have quietly moved the listener either.
+    unit = read("ramos.service")
+    assert "--host 127.0.0.1" in unit, "uvicorn no longer binds loopback"
+    assert "--no-proxy-headers" in unit, (
+        "uvicorn would rewrite the client address from X-Forwarded-For, which "
+        "is the same control the inbound-rule warning is about"
+    )
+
+
+# ===================================== 14, 15. the database contract is intact
+
+
+def test_postgres_17_and_forced_tls_are_unchanged(template: dict) -> None:
+    """The remediation moved the database's *network*. None of its semantics."""
+    db = template["Resources"]["Database"]["Properties"]
+    assert db["Engine"] == "postgres"
+    assert str(db["EngineVersion"]) == "17"
+    assert "MasterUserPassword" not in db
+    assert db["ManageMasterUserPassword"] is True
+
+    group = template["Resources"]["DBParameterGroup"]["Properties"]
+    assert group["Family"] == "postgres17"
+    assert group["Parameters"]["rds.force_ssl"] == "1"
+
+
+def test_no_rds_proxy_or_transaction_pooler_is_introduced(types: dict) -> None:
+    """This one is not a preference. Under transaction-mode pooling the failure
+    is not an error -- it is a silent cross-tenant read.
+
+    `db/engine.py` sets the tenant GUC SESSION-scoped and relies on it across
+    commits; the transaction-scoped version was tried and reverted, because
+    Postgres discards transaction-locals at every commit and the first
+    mid-session commit silently unscoped the connection. A proxy that hands the
+    same backend to a different logical session between transactions is that
+    same failure with one tenant's rows visible to another.
+    """
+    offenders = [n for n, t in types.items() if "DBProxy" in t]
+    assert not offenders, f"{offenders}: see docs/deployment-aws.md N-series"
+
+
+def test_the_session_scoped_tenant_guc_the_no_proxy_rule_rests_on_is_intact() -> None:
+    """Read-only, and it asserts the *reason* rather than the conclusion.
+
+    "No RDS Proxy" is only correct while the tenant scope is session-scoped. If
+    a future change made it transaction-scoped, the test above would keep
+    passing while the argument behind it had gone -- so the argument is pinned
+    here, where a change to it fails a deployment test and prompts the question.
+    """
+    engine = (
+        ROOT / "services" / "analytics" / "src" / "ramos" / "db" / "engine.py"
+    ).read_text(encoding="utf-8")
+    # The statement, not a bracket-blind regex. `set_config\([^)]*\)` stops at
+    # the FIRST `)`, so the day an argument becomes a call --
+    # `set_config('ramos.tenant_id', str(tenant), false)` -- it would return a
+    # truncated fragment and both checks below would silently stop meaning
+    # anything. Scanning to the balanced close keeps them honest.
+    calls = []
+    for match in re.finditer(r"set_config\(", engine):
+        depth, i = 0, match.end() - 1
+        while i < len(engine):
+            if engine[i] == "(":
+                depth += 1
+            elif engine[i] == ")":
+                depth -= 1
+                if depth == 0:
+                    break
+            i += 1
+        assert depth == 0, "unbalanced set_config( in db/engine.py"
+        calls.append(engine[match.start() : i + 1])
+
+    assert calls, "db/engine.py no longer sets the tenant GUC through set_config"
+    for call in calls:
+        assert "ramos.tenant_id" in call
+        assert re.search(r",\s*false\s*\)\Z", call), (
+            f"the tenant scope is no longer session-scoped: {call!r}. Postgres "
+            f"discards a transaction-local setting at every commit, and this "
+            f"code commits mid-session."
+        )
+
+
+# ================================================= monitoring cannot be absent
+
+
+def test_alarms_cannot_be_silently_skipped(template: dict) -> None:
+    """`AlarmEmail` defaulted to empty, and empty skipped the SNS topic and all
+    four alarms through a condition -- so the stack reported CREATE_COMPLETE
+    carrying no monitoring at all, indistinguishable in the console from a fully
+    alarmed one."""
+    param = template["Parameters"]["AlarmEmail"]
+    assert "Default" not in param, "AlarmEmail is optional again"
+    assert param.get("MinLength", 0) >= 1
+
+    alarms = {
+        n: b for n, b in template["Resources"].items()
+        if b["Type"] in ("AWS::CloudWatch::Alarm", "AWS::SNS::Topic")
+    }
+    assert len(alarms) >= 5, f"monitoring resources went missing: {sorted(alarms)}"
+    for name, body in alarms.items():
+        assert "Condition" not in body, (
+            f"{name} is conditional, so a stack can complete without it"
+        )
+        if body["Type"] == "AWS::CloudWatch::Alarm":
+            assert body["Properties"]["AlarmActions"] == [{"Ref": "AlarmTopic"}]
+
+
+def test_the_unconfirmed_subscription_is_called_out(template: dict) -> None:
+    """An SNS email subscription delivers nothing until somebody clicks the
+    confirmation, and an unconfirmed one looks configured from every angle
+    except `list-subscriptions-by-topic`."""
+    output = template["Outputs"]["AlarmTopicArn"]["Description"]
+    assert "list-subscriptions-by-topic" in output
