@@ -104,11 +104,12 @@ Not optional and not automatable from here. See §4 of the architecture doc.
 Root MFA on and root access keys deleted; an admin IAM identity with MFA;
 CloudTrail on in all regions; a budget alarm.
 
-### 1a. Confirm the network this deploys into
+### 1a. The network this deploys into — VERIFIED
 
-The template consumes an existing VPC and creates two subnets inside it. Both
-of those depend on facts about the account, and one of them is an assumption
-this repository cannot check. Settle it before anything is created:
+**This step is done.** It was a set of checks; they were run in AWS CloudShell
+against the account, and what follows is the result rather than an assumption.
+The commands are kept because a re-run before provisioning costs seconds and the
+account is not frozen.
 
 ```bash
 export AWS_REGION=us-east-2
@@ -120,64 +121,77 @@ aws ec2 describe-subnets --filters Name=vpc-id,Values=<VpcId> \
   --output table
 ```
 
-What was reported for this account, and what the parameter defaults assume:
+What the account actually holds:
 
 | | |
 |---|---|
-| VPC | `vpc-0d832ea4ad3b12a65`, `172.31.0.0/16` |
-| Existing subnets | `172.31.0.0/20` (us-east-2a), `172.31.16.0/20` (us-east-2b), `172.31.32.0/20` (us-east-2c) — all auto-assigning public IPv4 |
+| Principal | `arn:aws:iam::<ACCOUNT_ID>:user/<developer>` — an IAM user with temporary administrative access. Redacted here on purpose: the account id is a global identifier usable in a cross-account trust or resource policy, and the username names a person. Both are in the operator's own record; neither is needed to read this runbook. |
+| Region | `us-east-2` |
+| VPC | `vpc-0d832ea4ad3b12a65`, `172.31.0.0/16`, available, **the default VPC** |
 | Main route table | `rtb-012c41c539e781b48` — `172.31.0.0/16 → local`, `0.0.0.0/0 → igw-05c71855edc2a267a` |
-| **New DB subnets (this stack creates them)** | `172.31.252.0/24` and `172.31.253.0/24` |
+| Security groups | `sg-088547b39c8b0c083` (default) and nothing else |
+| EC2 instances | **0** |
+| RDS instances | **0** |
+| Availability zones | `us-east-2a`, `us-east-2b`, `us-east-2c` |
 
-**Why those two CIDRs, and what is assumed.** A default VPC's subnets are
-consecutive `/20`s allocated from the base of the range, one per availability
-zone, so the next block AWS itself would use is `172.31.48.0/20` and its growth
-runs upward from there. The defaults are taken from the far top of the range, as
-distant from that growth as the `/16` allows, and they leave
-`172.31.48.0 – 172.31.251.255` entirely free.
+Existing subnets — **complete inventory**, which is what makes the CIDR question
+answerable rather than merely plausible:
 
-**That nothing already occupies `172.31.252.0/23` is an assumption, not a
-finding** — three subnets were reported and nothing was inspected. The
-`describe-subnets` call above settles it. If it is wrong, the failure is loud
-rather than silent: `CreateSubnet` returns `InvalidSubnet.Conflict` and the
-stack rolls back. But it fails *after* other resources exist, which is why this
-is step 1a. Both CIDRs are parameters, so a conflict is a `--parameter-overrides`
-value and not a template edit.
-
-#### The five read-only checks, in one place
-
-Every approval is in hand. **These are not approvals — they are facts about the
-account that no approval settles and this repository cannot read.** All five are
-read-only, none of them creates anything, and every one of them fails a deploy
-*late* if it is wrong: after the KMS key exists, or after RDS has spent fifteen
-minutes building.
-
-| # | Check | Command | Wrong answer costs |
+| Subnet | CIDR | AZ | Public IPv4 on launch |
 |---|---|---|---|
-| 1 | `172.31.252.0/23` is unused | `describe-subnets` above | `InvalidSubnet.Conflict`, mid-stack rollback |
-| 2 | PostgreSQL 17 is available here | `describe-db-engine-versions` — §2 | the slowest resource in the stack fails last |
-| 3 | The temporary admin can create and use a KMS key | `aws kms create-alias --help` is not a check; see below | `EncryptionKey` fails and everything encrypted with it goes too |
-| 4 | `AppSubnetId` really is inside `vpc-0d832ea4ad3b12a65` | `describe-subnets --subnet-ids <id> --query 'Subnets[].VpcId'` | `RunInstances` refuses, at the very end |
-| 5 | Each `DbSubnetAAz`/`DbSubnetBAz` exists and the two differ | `aws ec2 describe-availability-zones --query 'AvailabilityZones[].ZoneName'` | RDS refuses the DB subnet group |
+| `subnet-0b2ce6af1b888e1e4` | `172.31.0.0/20` | us-east-2a | true |
+| `subnet-0df4eaa300ed0282a` | `172.31.16.0/20` | us-east-2b | true |
+| `subnet-07260078ae7ef3e14` | `172.31.32.0/20` | us-east-2c | true |
 
-**On check 3.** CloudFormation calls `kms:CreateKey`, `kms:CreateAlias`,
-`kms:PutKeyPolicy` and `kms:TagResource` as the deploying identity. Temporary
-administrative access almost certainly covers them — but "almost certainly" is
-what the previous IAM assumption was, and it cost a whole revision. The honest
-check is the change set: `--no-execute-changeset` lists `EncryptionKey` and
-executing it is where a missing permission would surface, so read the change set
-and, if in doubt, confirm with
-`aws sts get-caller-identity` that you are the identity the administrator
-granted rather than a leftover profile.
+**`172.31.252.0/24` and `172.31.253.0/24` are VERIFIED UNUSED.** Three subnets
+exist and they occupy `172.31.0.0` through `172.31.47.255`; everything above
+that is free. The earlier reasoning for choosing the top of the range still
+holds and is now belt to the braces rather than the argument: a default VPC
+allocates consecutive `/20`s upward from the base, so AWS's own next block would
+be `172.31.48.0/20`, and the two `/24`s sit as far from that growth as the `/16`
+allows.
 
-**On check 4.** CloudFormation does **not** validate that a subnet belongs to
-the VPC you named. Both are typed parameters, so both must exist — but nothing
-checks they belong together, and the mismatch surfaces at `RunInstances` on a
-stack that already contains a database.
+This was the one thing in the plan that was an assumption rather than a finding.
+It is a finding now. Re-run `describe-subnets` before provisioning anyway — the
+account is not frozen, and if a conflict ever did appear, both CIDRs are
+parameters, so the fix is a `--parameter-overrides` value and not a template
+edit.
 
-**None of these blocks anything.** They are five commands that take under a
-minute together, and they move every failure they can catch from the middle of a
-stack to before it starts.
+#### The five read-only checks — four answered, one open
+
+These were never approvals; they are facts about the account that no approval
+settles. Four have now been read out of AWS. **One has not, and it is the one
+that fails hardest.**
+
+| # | Check | Status |
+|---|---|---|
+| 1 | `172.31.252.0/23` is unused | **VERIFIED.** The complete subnet inventory is three `/20`s ending at `172.31.47.255` |
+| 2 | PostgreSQL 17 available in `us-east-2` | **VERIFIED.** 17.5–17.11 offered; the template now pins `17.11` |
+| 3 | The deploying identity can create and use a KMS key | **OPEN.** See below |
+| 4 | `AppSubnetId` is inside `vpc-0d832ea4ad3b12a65` | **VERIFIED.** `subnet-0b2ce6af1b888e1e4` appears in that VPC's own inventory |
+| 5 | Both DB AZs exist and differ | **VERIFIED.** `us-east-2a/b/c` all exist; the plan uses `2b` and `2c` |
+
+**Check 3 is the one still open, and no read-only command settles it.**
+CloudFormation calls `kms:CreateKey`, `kms:CreateAlias`, `kms:PutKeyPolicy` and
+`kms:TagResource` as the deploying identity, and there is no dry-run for a
+permission — `--help` proves nothing, and `create-key` is a mutation, which this
+phase does not do. Temporary administrative access almost certainly covers all
+four; "almost certainly" is exactly what the earlier IAM assumption was, and it
+cost a whole revision.
+
+So it is settled at the change set instead, which is why the change set is
+created and not executed. Confirm two things before executing:
+
+```bash
+aws sts get-caller-identity     # the granted identity, not a leftover profile
+```
+
+and that the change set lists `EncryptionKey` as an `Add`. A missing KMS
+permission surfaces on execution, and `EncryptionKey` is created early — so it
+fails before RDS has spent fifteen minutes, which is the good version of this
+failure.
+
+**Nothing here blocks the change set being created.** Creating one is read-only.
 
 ### 1b. The IAM role this stack creates — and what it may do
 
@@ -339,39 +353,41 @@ aws cloudformation deploy \
   --capabilities CAPABILITY_NAMED_IAM \
   --parameter-overrides \
       VpcId=vpc-0d832ea4ad3b12a65 \
-      AppSubnetId=<one existing public subnet id> \
-      DbSubnetAAz=<that subnet's AZ> \
-      DbSubnetBAz=<a different AZ> \
+      AppSubnetId=subnet-0b2ce6af1b888e1e4 \
+      DbSubnetACidr=172.31.252.0/24 \
+      DbSubnetAAz=us-east-2b \
+      DbSubnetBCidr=172.31.253.0/24 \
+      DbSubnetBAz=us-east-2c \
       InstanceType=t3.medium \
-      AlarmEmail=you@yourfirm.com \
-  --no-execute-changeset          # READ IT FIRST
+      AlarmEmail=<YOUR ALARM ADDRESS> \
+  --no-execute-changeset          # CREATES THE CHANGE SET. DOES NOT RUN IT.
 ```
 
-**Before you execute the change set, settle the engine version.** It is the
-most expensive resource here to get wrong, and it is the one thing in the
-template this repository cannot check for itself:
+**The engine version is settled and pinned.** This step used to be a check;
+`describe-db-engine-versions` was run against this account in `us-east-2` and
+returned **17.5, 17.6, 17.7, 17.8, 17.9, 17.10 and 17.11**, so the template now
+says `EngineVersion: "17.11"` rather than `"17"`.
 
-```bash
-aws rds describe-db-engine-versions --engine postgres --engine-version 17 \
-  --region us-east-2 --query 'DBEngineVersions[].[EngineVersion,Status]' \
-  --output table
-```
+17.11 is the newest available **and** is exactly what the development machine
+runs — which means the 13 migrations, the 32 `FORCE ROW LEVEL SECURITY` tables,
+`ramos_tenant()` and every policy in this system are proven against this precise
+server version, rather than against whichever minor RDS would have picked as its
+own default. Pinning also clears `cfn-lint`'s W3691, which fired on the bare
+major and turned out to be a blanket rule about major-only strings (every
+postgres major, 9 through 17, is on that list).
 
-The template asks for the major version only, deliberately — RDS offers a
-different set of minors in each region and retires them over time, so an exact
-pin is a deploy that works in one region and fails in another for a reason
-nothing explains. `cfn-lint` warns (W3691) that `17` is deprecated for new
-instances; its own bundled data lists **every** bare postgres major as
-deprecated, 9 through 17, so that is a blanket rule about major-only strings
-rather than anything about 17. The command above is what settles it.
+**The one thing the pin costs.** `AutoMinorVersionUpgrade: true` is unchanged,
+so RDS may move the instance to a newer minor during its maintenance window and
+this line will then disagree with the running server. That drift is expected and
+harmless — CloudFormation reads `EngineVersion` on create and on an explicit
+update, not continuously — but a later `cloudformation deploy` with this line
+untouched would try to move the instance *back*. Update the line when you notice
+the drift.
 
-If `17` does not come back `available`, edit `EngineVersion` in
-`infrastructure.yaml` to the exact minor that is — `17.11` is what the
-development machine runs. It is deliberately **not** a parameter: an operator
-who can change the database's major version from the command line is one
-`--parameter-overrides` typo away from an in-place major upgrade, and this is
-the one property in the template where the wrong value is unrecoverable rather
-than merely wrong.
+`EngineVersion` is deliberately **not** a parameter: an operator who can change
+the database version from the command line is one `--parameter-overrides` typo
+away from an in-place major upgrade, and it is the one property here where the
+wrong value is unrecoverable rather than merely wrong.
 
 **`--capabilities CAPABILITY_NAMED_IAM` is back, intentionally, and it is worth
 knowing exactly what it is and is not.**
@@ -399,10 +415,28 @@ not expect — a second role, a user, an access key, a policy naming an action
 outside §1b — the flag is not the reason it is there and adding a flag is never
 the fix. Read the change set. That is what `--no-execute-changeset` is for.
 
-`DbSubnetBAz` **must differ** from `DbSubnetAAz`: an RDS DB subnet group needs
-two availability zones even for a Single-AZ instance and RDS refuses the group
-if both subnets share one. Match `DbSubnetAAz` to `AppSubnetId`'s zone —
-same-zone EC2-to-RDS is one less hop and no inter-AZ data charge.
+`AlarmEmail` has no default and no placeholder that would pass — substitute a
+real address or the deploy fails validation, which is the intent.
+
+**On the availability zones, because the approved plan is deliberately not what
+this section used to advise.** `DbSubnetBAz` must differ from `DbSubnetAAz` — an
+RDS DB subnet group needs two zones even for a Single-AZ instance, and RDS
+refuses the group if both subnets share one. That part is unchanged.
+
+What changed is the rest. This used to say *match `DbSubnetAAz` to
+`AppSubnetId`'s zone*, for same-zone EC2-to-RDS. The approved plan puts the
+instance in **us-east-2a** and both database subnets in **us-east-2b** and
+**us-east-2c** — so every database round trip is cross-AZ, by choice.
+
+State the cost rather than argue it, since the choice is deliberate: inter-AZ
+traffic is billed both directions and adds roughly a millisecond per round trip
+against same-zone. On a 101 MB database this is cents a month, and the latency
+matters only on the pages that issue many sequential queries. What it buys is
+that the database's two zones are both distinct from the application's, so no
+single zone failure takes out the instance *and* the subnet a Multi-AZ standby
+would move into. If the latency ever shows up on the cockpit or Stats screens,
+the fix is a new DB subnet in `us-east-2a` and a subnet-group change — not a
+rebuild.
 
 `InstanceType` is the **only** architecture control. There is no `UseArm`
 parameter any more; `t3.*` gets the x86-64 AMI and `t4g.*` gets the arm64 one,

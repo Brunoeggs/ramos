@@ -43,8 +43,11 @@ DOCS = ROOT / "docs"
 REGION = "us-east-2"
 STALE_REGION = "us-west-2"
 
-#: What `describe-subnets` reported for the target VPC. The two subnets this
-#: stack creates must not overlap any of them.
+#: The COMPLETE subnet inventory of the target VPC, read out of AWS rather than
+#: reported second-hand -- which is what turns the overlap check below from
+#: "does not collide with the three we happen to know about" into "does not
+#: collide with anything". subnet-0b2ce6af1b888e1e4 / -0df4eaa300ed0282a /
+#: -07260078ae7ef3e14, in us-east-2a/b/c, all auto-assigning public IPv4.
 EXISTING_SUBNETS = ("172.31.0.0/20", "172.31.16.0/20", "172.31.32.0/20")
 VPC_CIDR = "172.31.0.0/16"
 
@@ -903,16 +906,50 @@ def test_the_interim_path_opens_nothing_and_says_why(readme: str) -> None:
 # ===================================== 14, 15. the database contract is intact
 
 
-def test_postgres_17_and_forced_tls_are_unchanged(template: dict) -> None:
-    """The remediation moved the database's *network*. None of its semantics."""
+def test_the_engine_version_is_the_exact_verified_minor(template: dict) -> None:
+    """`17.11`, pinned, and the pin replaced an argument with a measurement.
+
+    It was `"17"` -- major only -- because RDS offers different minors in each
+    region and retires them, so an exact pin is a deploy that works in one
+    region and fails in another. That reasoning is right while you do not know
+    the region's minors. `describe-db-engine-versions` was run against this
+    account in us-east-2 and returned 17.5 through 17.11, so it no longer
+    applies.
+
+    17.11 rather than "whatever is newest" because 17.11 is what the
+    development machine runs: the 13 migrations, the 32 FORCE RLS tables,
+    `ramos_tenant()` and every policy are proven against this precise server
+    version rather than against whichever minor RDS would have defaulted to.
+
+    Asserted as a STRING equality against the exact value, not as a prefix
+    match. `startswith("17")` would pass for 17.5 and for a 17.4 nobody
+    verified, which is the whole thing this pin exists to prevent.
+    """
     db = template["Resources"]["Database"]["Properties"]
     assert db["Engine"] == "postgres"
-    assert str(db["EngineVersion"]) == "17"
+    assert str(db["EngineVersion"]) == "17.11", (
+        f"EngineVersion is {db['EngineVersion']!r}; the verified and approved "
+        f"target is exactly 17.11"
+    )
+
+
+def test_the_major_version_and_forced_tls_are_unchanged(template: dict) -> None:
+    """Pinning a minor must not have moved anything else.
+
+    The parameter group family is the one that would fail loudest and latest: a
+    `postgres17` family against a non-17 engine is refused by RDS at create
+    time, after the subnet group and the security groups exist.
+    """
+    db = template["Resources"]["Database"]["Properties"]
+    assert str(db["EngineVersion"]).split(".")[0] == "17"
     assert "MasterUserPassword" not in db
     assert db["ManageMasterUserPassword"] is True
 
     group = template["Resources"]["DBParameterGroup"]["Properties"]
-    assert group["Family"] == "postgres17"
+    assert group["Family"] == "postgres17", (
+        "the parameter group family and the engine version must agree on the "
+        "major, or RDS refuses the instance"
+    )
     assert group["Parameters"]["rds.force_ssl"] == "1"
 
 
@@ -1083,3 +1120,187 @@ def test_the_frozen_fargate_candidate_is_byte_for_byte_unchanged() -> None:
         "the frozen Docker/ECS/Fargate candidate has been modified:\n  "
         + "\n  ".join(changed)
     )
+
+
+# ===================== the change-set contract: exactly these, and nothing else
+
+
+#: What `aws cloudformation deploy --no-execute-changeset` must propose, to the
+#: logical id. Every entry was named in the approved provisioning plan.
+EXPECTED_RESOURCES = {
+    "DbSubnetA": "AWS::EC2::Subnet",
+    "DbSubnetB": "AWS::EC2::Subnet",
+    "DbRouteTable": "AWS::EC2::RouteTable",
+    "DbRouteAssocA": "AWS::EC2::SubnetRouteTableAssociation",
+    "DbRouteAssocB": "AWS::EC2::SubnetRouteTableAssociation",
+    "AppSecurityGroup": "AWS::EC2::SecurityGroup",
+    "DBSecurityGroup": "AWS::EC2::SecurityGroup",
+    "AppToDatabaseEgress": "AWS::EC2::SecurityGroupEgress",
+    "EncryptionKey": "AWS::KMS::Key",
+    "EncryptionKeyAlias": "AWS::KMS::Alias",
+    "InstanceRole": "AWS::IAM::Role",
+    "InstanceProfile": "AWS::IAM::InstanceProfile",
+    "DBSubnetGroup": "AWS::RDS::DBSubnetGroup",
+    "DBParameterGroup": "AWS::RDS::DBParameterGroup",
+    "Database": "AWS::RDS::DBInstance",
+    "AppInstance": "AWS::EC2::Instance",
+    "AlarmTopic": "AWS::SNS::Topic",
+    "AlarmInstanceStatus": "AWS::CloudWatch::Alarm",
+    "AlarmDiskSpace": "AWS::CloudWatch::Alarm",
+    "AlarmDbStorage": "AWS::CloudWatch::Alarm",
+    "AlarmDbCpu": "AWS::CloudWatch::Alarm",
+    "AppLogGroup": "AWS::Logs::LogGroup",
+}
+
+
+def test_the_change_set_would_propose_exactly_these_22_resources(
+    types: dict,
+) -> None:
+    """The list the operator checks a change set against, as an equality.
+
+    An operator reading a change set is looking for something that should not
+    be there, and the hard part of that is knowing what should. This pins the
+    answer so the review is a comparison rather than a judgement -- and it is an
+    EQUALITY, not a subset: a resource quietly added here would otherwise pass
+    every other test in this module and appear in the change set as one more
+    line among twenty-two that the operator has no baseline for.
+    """
+    assert types == EXPECTED_RESOURCES, (
+        "the stack no longer matches the approved 22-resource inventory.\n"
+        f"  unexpected: {sorted(set(types) - set(EXPECTED_RESOURCES))}\n"
+        f"  missing:    {sorted(set(EXPECTED_RESOURCES) - set(types))}\n"
+        f"  retyped:    {sorted(k for k in set(types) & set(EXPECTED_RESOURCES) if types[k] != EXPECTED_RESOURCES[k])}"
+    )
+    assert len(types) == 22
+
+
+def test_none_of_the_forbidden_resource_kinds_appears(types: dict) -> None:
+    """Stated as a prohibition as well as an inventory, deliberately.
+
+    The equality above already refuses all of these -- but it refuses them as
+    "not on the list", which is a failure message that says nothing about WHY.
+    These are the seven the approval specifically excluded, and each one gets a
+    message naming the reason, because that is what somebody re-adding one needs
+    to read.
+    """
+    reasons = {
+        "AWS::EC2::VPC": "a second VPC beside the firm's own",
+        "AWS::EC2::InternetGateway": "the existing VPC already has one",
+        "AWS::EC2::NatGateway": "~10x the cost of the public IPv4 this uses",
+        "AWS::S3::Bucket": "S3 is deferred; the application does not use it",
+        "AWS::IAM::User": "the instance profile supplies credentials",
+        "AWS::IAM::AccessKey": "a permanent key outlives the instance",
+        "AWS::RDS::DBProxy": "transaction pooling silently breaks tenant scope",
+    }
+    for kind, why in reasons.items():
+        offenders = [n for n, t in types.items() if t == kind]
+        assert not offenders, f"{offenders} is a {kind}: {why}"
+
+    # DBProxyEndpoint and DBProxyTargetGroup are separate types and would not be
+    # caught by an exact-match on DBProxy alone.
+    assert not [n for n, t in types.items() if "DBProxy" in t]
+
+
+def test_the_deploy_command_agrees_with_the_template_and_the_inventory(
+    readme: str, template: dict
+) -> None:
+    """The runbook's parameter values against the template's own defaults.
+
+    Two documents now state the same CIDRs -- `infrastructure.yaml`'s parameter
+    defaults and the deploy command in README.md -- and two statements of one
+    value is how they come to disagree. The failure would be quiet: the command
+    passes an explicit override, so a template default edited and not mirrored
+    here changes nothing about what deploys and everything about what the
+    template appears to say.
+
+    Also pins the two facts a reader of the command cannot check for themselves:
+    that `AppSubnetId` is the us-east-2a subnet from the verified inventory, and
+    that the DB availability zones are the other two.
+    """
+    commands = [
+        block
+        for block in re.findall(r"```bash\n(.*?)```", readme, re.S)
+        if "cloudformation deploy" in block
+    ]
+    assert len(commands) == 1, (
+        f"expected exactly one deploy command in README.md, found {len(commands)}"
+    )
+    command = commands[0]
+
+    # Line-at-a-time with the shell continuation stripped first, rather than one
+    # regex that has to match a trailing backslash. The regex version was
+    # written twice and wrong both times -- the escaping collapsed to an
+    # optional literal `?`, so it matched nothing and `given` came back empty.
+    # A KeyError caught that; a `.get()` would have made it pass on nothing.
+    given: dict[str, str] = {}
+    for line in command.splitlines():
+        line = line.strip().rstrip("\\").strip()
+        if "=" in line and not line.startswith("--"):
+            key, _, value = line.partition("=")
+            if key.isidentifier():
+                given[key] = value
+    assert given, "no PARAM=value pairs were parsed out of the deploy command"
+
+    for name in ("DbSubnetACidr", "DbSubnetBCidr"):
+        assert given[name] == template["Parameters"][name]["Default"], (
+            f"README.md passes {name}={given[name]} but the template defaults to "
+            f"{template['Parameters'][name]['Default']}"
+        )
+
+    assert given["VpcId"] == "vpc-0d832ea4ad3b12a65"
+    assert given["AppSubnetId"] == "subnet-0b2ce6af1b888e1e4", (
+        "the app subnet is not the verified us-east-2a subnet"
+    )
+    assert given["InstanceType"] == "t3.medium"
+
+    # EC2 in 2a, both database subnets elsewhere -- deliberate, and the reason
+    # the runbook no longer advises matching the app subnet's zone.
+    assert given["DbSubnetAAz"] == "us-east-2b"
+    assert given["DbSubnetBAz"] == "us-east-2c"
+    assert given["DbSubnetAAz"] != given["DbSubnetBAz"], (
+        "RDS refuses a DB subnet group whose subnets share one availability zone"
+    )
+
+    # The operator supplies this. An address here would be somebody's real
+    # inbox, committed, and wrong.
+    assert "@" not in given.get("AlarmEmail", ""), (
+        f"AlarmEmail carries a literal address ({given.get('AlarmEmail')!r}) "
+        f"rather than a placeholder for the operator to fill in"
+    )
+
+
+def test_the_change_set_command_creates_without_executing(readme: str) -> None:
+    """`--no-execute-changeset` is the whole safety property of this phase.
+
+    Without it, `cloudformation deploy` creates AND executes in one step -- 22
+    resources including a database, from a command that looks identical at a
+    glance. A runbook that lost this flag would read exactly the same and do
+    something entirely different.
+    """
+    command = next(
+        block
+        for block in re.findall(r"```bash\n(.*?)```", readme, re.S)
+        if "cloudformation deploy" in block
+    )
+
+    # THE ARGUMENT, NOT THE STRING. `"--no-execute-changeset" in command` was
+    # the first version and a mutation test walked straight through it: comment
+    # the flag out as `#--no-execute-changeset` and the substring is still
+    # there, so the assertion passed on a command that would have created AND
+    # executed a 22-resource stack. Same defect as asserting `"head-object" not
+    # in script` against a comment saying not to use head-object.
+    arguments = []
+    for line in command.splitlines():
+        line = line.split("#", 1)[0].strip().rstrip("\\").strip()
+        arguments.extend(line.split())
+    assert "--no-execute-changeset" in arguments, (
+        "the deploy command would CREATE AND EXECUTE the stack. The flag is "
+        f"missing or commented out. Parsed arguments: {arguments}"
+    )
+    assert "--region" in arguments
+    assert arguments[arguments.index("--region") + 1] == REGION
+    for secret in (
+        "DATABASE_URL", "UW_API_KEY", "RAMOS_SESSION_SECRET",
+        "MasterUserPassword", "CF-Access-Client-Secret",
+    ):
+        assert secret not in command, f"{secret} appears in the deploy command"

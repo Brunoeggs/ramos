@@ -94,8 +94,20 @@ Parameters:
   DbSubnetAAz:
     Type: AWS::EC2::AvailabilityZone::Name
     Description: >-
-      Availability zone for the first database subnet. Match it to AppSubnetId's
-      zone: same-zone EC2-to-RDS is one less hop and no inter-AZ data charge.
+      Availability zone for the first database subnet. THE APPROVED PLAN IS
+      us-east-2b, with the application instance in us-east-2a -- so the database
+      is deliberately NOT in the instance's zone.
+
+      This said "match it to AppSubnetId's zone", for same-zone EC2-to-RDS. That
+      advice was overtaken: the plan puts both database subnets in zones the
+      application is not in, so that no single zone failure takes out the
+      instance AND the subnet a Multi-AZ standby would move into. The cost is
+      that every database round trip is cross-AZ -- billed both directions, and
+      about a millisecond slower than same-zone. On a 101 MB database that is
+      cents a month.
+
+      Left as a parameter rather than hardcoded, so putting the database back
+      beside the instance stays a deploy-time value.
 
   DbSubnetBAz:
     Type: AWS::EC2::AvailabilityZone::Name
@@ -294,31 +306,35 @@ Resources:
   # private in their name, private in their tags, and public in their routing,
   # with nothing in the console flagging the difference.
   #
-  # THE CIDRs, AND THE ASSUMPTION INSIDE THEM.
-  #   The VPC is 172.31.0.0/16 and three subnets were reported in it:
-  #     172.31.0.0/20    (172.31.0.0  - 172.31.15.255)   us-east-2a
-  #     172.31.16.0/20   (172.31.16.0 - 172.31.31.255)   us-east-2b
-  #     172.31.32.0/20   (172.31.32.0 - 172.31.47.255)   us-east-2c
-  #   A default VPC's subnets are consecutive /20s allocated from the BASE of
-  #   the range, one per availability zone, so the next block AWS itself would
-  #   use is 172.31.48.0/20 and its growth runs upward from there. The defaults
-  #   are therefore taken from the TOP of the range -- 172.31.252.0/24 and
-  #   172.31.253.0/24 -- which is as far from that growth as the /16 allows and
-  #   leaves 172.31.48.0 - 172.31.251.255 entirely free.
+  # THE CIDRs. VERIFIED UNUSED -- this was an assumption and is now a finding.
+  #   `describe-subnets` was run against this account and returned the COMPLETE
+  #   inventory of the VPC, which is what makes the answer conclusive rather
+  #   than merely plausible. Three subnets, and nothing else:
+  #     subnet-0b2ce6af1b888e1e4  172.31.0.0/20    us-east-2a  public IP on
+  #     subnet-0df4eaa300ed0282a  172.31.16.0/20   us-east-2b  public IP on
+  #     subnet-07260078ae7ef3e14  172.31.32.0/20   us-east-2c  public IP on
+  #   They occupy 172.31.0.0 - 172.31.47.255. Everything above that is free, so
+  #   172.31.252.0/24 and 172.31.253.0/24 collide with nothing.
   #
-  #   WHAT IS ASSUMED, EXPLICITLY: that nothing occupies 172.31.252.0/23. Three
-  #   subnets were reported and nothing was inspected, so this is an assumption
-  #   and not a finding. Settle it before deploying:
+  #   The original reasoning for taking the top of the range still holds and is
+  #   now the belt rather than the argument: a default VPC allocates
+  #   consecutive /20s upward from the base, so AWS's own next block would be
+  #   172.31.48.0/20, and these two sit as far from that growth as the /16
+  #   allows -- leaving 172.31.48.0 - 172.31.251.255 free for whatever the firm
+  #   puts here later.
+  #
+  #   RE-CHECK ANYWAY. The account is not frozen and this file is not a live
+  #   view of it:
   #
   #     aws ec2 describe-subnets --region us-east-2 \
   #       --filters Name=vpc-id,Values=<VpcId> \
   #       --query 'Subnets[].[CidrBlock,AvailabilityZone,SubnetId]' --output table
   #
-  #   If the assumption is wrong the failure is LOUD, not silent: CreateSubnet
-  #   returns InvalidSubnet.Conflict and the stack rolls back. But it fails
+  #   If a conflict ever did appear the failure is LOUD, not silent:
+  #   CreateSubnet returns InvalidSubnet.Conflict and the stack rolls back --
   #   after other resources exist, which is why it is checked first rather than
-  #   discovered. Both CIDRs are parameters, so a conflict is a parameter
-  #   override and not a template edit.
+  #   discovered. Both CIDRs are parameters, so the fix is a parameter override
+  #   and not a template edit.
   # ===========================================================================
 
   DbSubnetA:
@@ -812,35 +828,52 @@ Resources:
       DBInstanceIdentifier: !Sub "${ProjectName}-production"
       DBName: ramos
       Engine: postgres
-      # MAJOR version only. The development machine runs 17.11, so 17 is the
-      # line whose migrations and FORCE RLS behaviour are already proven.
+      # PINNED TO AN EXACT MINOR, and that reverses the earlier reasoning
+      # because a measurement replaced it.
       #
-      # Deliberately not pinned to a minor: RDS offers a different set of minor
-      # versions in each region and retires them over time, so an exact pin is
-      # a deploy that fails in one region and works in another, for a reason
-      # nothing in the template explains. Given "17", RDS selects its current
-      # default minor and AutoMinorVersionUpgrade keeps it there. A MAJOR
-      # upgrade remains a deliberate act, which is the property worth having.
+      # This said "17" -- major only -- on the argument that RDS offers a
+      # different set of minors in each region and retires them over time, so an
+      # exact pin is a deploy that works in one region and fails in another for
+      # a reason nothing in the template explains. That argument is sound when
+      # you do not know which minors the region has. It stops applying the
+      # moment you do.
       #
-      # UNVERIFIED, AND WORTH ONE COMMAND BEFORE YOU EXECUTE THE CHANGE SET.
-      # `cfn-lint` reports W3691 here -- "Engine version '17' for engine
-      # 'postgres' is deprecated and cannot be used to create new RDS DB
-      # instances". Read its bundled data before believing it: EVERY bare
-      # postgres major is on that deprecated list, 9 through 17, including 16.
-      # So it is a blanket rule about major-only strings and not a statement
-      # about 17, and the reasoning above is unaffected by it.
+      # `describe-db-engine-versions` was run against this account in us-east-2
+      # and returned 17.5, 17.6, 17.7, 17.8, 17.9, 17.10 and 17.11. 17.11 is the
+      # newest available and is EXACTLY the version the development machine
+      # runs -- so the migrations, the 32 FORCE RLS tables, the `ramos_tenant()`
+      # GUC and every policy in this system are proven against this precise
+      # server version rather than against whichever minor RDS would have
+      # chosen as its default.
       #
-      # It is still the most expensive resource in the stack to get wrong, and
-      # this repository cannot reach an AWS account to settle it. One command
-      # does, and README.md step 2 asks for it:
+      # It also settles cfn-lint's W3691, which fired on "17" and claimed the
+      # version was deprecated for new instances. That was a blanket rule about
+      # major-only strings -- every bare postgres major, 9 through 17, is on
+      # that list, 16 included -- and pinning removes the warning by removing
+      # the ambiguity it was really about.
       #
-      #   aws rds describe-db-engine-versions --engine postgres \
-      #     --engine-version 17 --region us-east-2 \
-      #     --query 'DBEngineVersions[].[EngineVersion,Status]' --output table
+      # WHAT THE PIN COSTS, stated because it is a real trade and not free:
+      # AutoMinorVersionUpgrade is still true below, so RDS may move this
+      # instance to a newer minor during its maintenance window, at which point
+      # the running server and this line disagree.
       #
-      # If it comes back empty or non-"available", pin the exact minor that IS
-      # available in this region -- 17.11 is what the development machine runs.
-      EngineVersion: "17"
+      # The drift itself is harmless -- CloudFormation reads EngineVersion on
+      # create and on update, not continuously. What is NOT harmless is the
+      # next stack update that MODIFIES THIS RESOURCE for any reason at all:
+      # AWS::RDS::DBInstance resends its whole property set on a modify, so
+      # bumping DBBackupRetentionDays after RDS has auto-upgraded the instance
+      # would also try to push EngineVersion back to 17.11 -- and RDS refuses
+      # engine downgrades, so the update fails.
+      #
+      # A deploy that changes nothing about this resource provokes no modify and
+      # is unaffected. Update this line when you notice the drift, and
+      # especially before any change to the Database resource.
+      #
+      # Still not a parameter. An operator who can change the database version
+      # from the command line is one `--parameter-overrides` typo away from an
+      # in-place MAJOR upgrade, and this is the one property here where the
+      # wrong value is unrecoverable rather than merely wrong.
+      EngineVersion: "17.11"
       DBInstanceClass: !Ref DBInstanceClass
       AllocatedStorage: !Ref DBAllocatedStorage
       MaxAllocatedStorage: 100

@@ -95,7 +95,7 @@ Two facts measured on the running system, because they size everything below:
         |  NEW private subnets x2 (no route table entries at all)       |
         |  172.31.252.0/24 + 172.31.253.0/24, two AZs                   |
         |  +---------------------------------------------------+       |
-        |  |  RDS PostgreSQL 17, PubliclyAccessible=false       |       |
+        |  |  RDS PostgreSQL 17.11, PubliclyAccessible=false    |       |
         |  |  encrypted, automated backups, PITR                |       |
         |  |  no RDS Proxy -- see 8, tenant scope is session-   |       |
         |  |  scoped and transaction pooling would leak it      |       |
@@ -147,7 +147,7 @@ because it is not touched by the same security-group or unit-file edit.
 | `powercfg` sleep/hibernate off | a sleeping PC serves nothing | EC2 does not sleep | no | no | none |
 | Windows Firewall inbound rules | block direct access to 8000/5432 | Security group with **no inbound rules**; RDS SG allows 5432 only from the app SG | no | template | none |
 | `postgresql.conf` `listen_addresses`, `pg_hba.conf` | keep Postgres off the network | `PubliclyAccessible=false`, private subnet with no default route, `rds.force_ssl=1` | no | template | none |
-| Local desktop PostgreSQL 17 | it was already there | **RDS PostgreSQL 17**, Single-AZ, PITR | no | template | migrate data |
+| Local desktop PostgreSQL 17.11 | it was already there | **RDS PostgreSQL 17.11** (pinned; verified available in us-east-2), Single-AZ, PITR | no | template | migrate data |
 | `scripts/backup.ps1` + Task Scheduler | `pg_dump` to a second local disk | **RDS automated snapshots + PITR** (primary) and `backup-logical.sh` → S3 via a systemd timer (portability) | no | new script | schedule + drill |
 | `ramos_backup` with `BYPASSRLS` | `FORCE` RLS blocks `pg_dump` even for the owner | Still needed **only for the logical backup**. RDS snapshots are storage-level and RLS cannot affect them. | no | no | verify RDS grants it |
 | `.env` on disk with secrets | nowhere else to put them | **SSM Parameter Store** SecureString → tmpfs `/run/ramos/env` | **no** | new unit | write 3 params |
