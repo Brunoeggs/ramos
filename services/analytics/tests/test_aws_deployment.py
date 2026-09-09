@@ -292,6 +292,239 @@ def test_the_instance_requires_imdsv2(template: dict) -> None:
     assert options["HttpPutResponseHopLimit"] == 1
 
 
+# ------------------------------------------- security-group rule descriptions
+#
+# THIS SECTION EXISTS BECAUSE THE FIRST REAL DEPLOYMENT ROLLED BACK ON IT.
+#
+#   AppSecurityGroup  CREATE_FAILED
+#   Invalid rule description. Valid descriptions are strings less than 256
+#   characters from the following set:
+#   a-zA-Z0-9. _-:/()#,@[]+=&;{}!$*
+#
+# The offending description began "cloudflared's QUIC transport", and the
+# apostrophe is not in that set. Every other resource in the stack was
+# cancelled behind it and the whole thing reached ROLLBACK_COMPLETE.
+#
+# WHY NOTHING CAUGHT IT. The template is pure ASCII and a non-ASCII sweep runs
+# over it green -- U+0027 is ASCII. EC2's permitted set is NARROWER than ASCII,
+# so a deny-list of "weird characters" cannot express it and only an ALLOW-LIST
+# can. That is the whole lesson, and it is why the check below is written as a
+# permitted set rather than as a list of things to avoid.
+#
+# SCOPE, DELIBERATELY NARROW. This constraint belongs to EC2 security-group
+# RULE descriptions and to nothing else. `GroupDescription` on the group itself
+# has a different (255-char) constraint, already covered by
+# test_no_security_group_description_exceeds_the_ec2_limit in the sibling
+# module; an IAM role's Description, an RDS description and a CloudFormation
+# parameter Description are all different again. Applying this alphabet to any
+# of them would fail correct templates, so the collector below matches on
+# resource type and property position, never on the name "Description".
+
+#: EC2's documented permitted set for a security-group rule description:
+#: letters, digits, spaces, and . _ - : / ( ) # , @ [ ] + = & ; { } ! $ *
+#: Written out character by character rather than as a regex range, because a
+#: range is exactly where a stray metacharacter hides.
+SG_RULE_DESCRIPTION_ALPHABET = frozenset(
+    "abcdefghijklmnopqrstuvwxyz"
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    "0123456789"
+    " ._-:/()#,@[]+=&;{}!$*"
+)
+
+#: "strings less than 256 characters", per the API error.
+SG_RULE_DESCRIPTION_MAX = 255
+
+
+def _rule_descriptions(resources: dict) -> list[tuple[str, str, object]]:
+    """Every EC2 security-group RULE description in the template.
+
+    Both shapes: inline under a group's SecurityGroupIngress/Egress, and
+    standalone AWS::EC2::SecurityGroupIngress / ::SecurityGroupEgress
+    resources. The PostgreSQL egress rule is standalone -- it has to be, to
+    break a circular dependency -- so a collector that only looked inside
+    groups would have skipped a real rule.
+    """
+    found: list[tuple[str, str, object]] = []
+    for name, body in resources.items():
+        kind = body["Type"]
+        props = body.get("Properties", {})
+        if kind == "AWS::EC2::SecurityGroup":
+            for direction in ("SecurityGroupIngress", "SecurityGroupEgress"):
+                for i, rule in enumerate(props.get(direction) or []):
+                    if "Description" in rule:
+                        found.append((f"{name}.{direction}[{i}]",
+                                      str(rule.get("FromPort")), rule["Description"]))
+        elif kind in ("AWS::EC2::SecurityGroupIngress", "AWS::EC2::SecurityGroupEgress"):
+            if "Description" in props:
+                found.append((name, str(props.get("FromPort")), props["Description"]))
+    return found
+
+
+def test_every_security_group_rule_description_is_accepted_by_ec2(
+    referenced: dict,
+) -> None:
+    """REGRESSION. This is the defect that rolled back the first deployment.
+
+    Read from the `referenced` fixture rather than the flattened one on
+    purpose: a description written as `!Sub` flattens to None, and a check that
+    skips None would pass over the one description it could not read.
+    """
+    rules = _rule_descriptions(referenced["Resources"])
+    assert rules, "no security-group rule descriptions found -- the collector is broken"
+
+    problems = []
+    for where, port, description in rules:
+        if not isinstance(description, str):
+            problems.append(
+                f"{where} (port {port}): description is not a literal string "
+                f"({description!r}); this check cannot validate what EC2 will "
+                f"receive, so resolve it or drop it"
+            )
+            continue
+        if len(description) > SG_RULE_DESCRIPTION_MAX:
+            problems.append(
+                f"{where} (port {port}): {len(description)} characters, over "
+                f"EC2's limit of {SG_RULE_DESCRIPTION_MAX}"
+            )
+        illegal = sorted({c for c in description if c not in SG_RULE_DESCRIPTION_ALPHABET})
+        if illegal:
+            rendered = ", ".join(f"U+{ord(c):04X} {c!r}" for c in illegal)
+            problems.append(
+                f"{where} (port {port}): character(s) EC2 rejects: {rendered}. "
+                f"Permitted: A-Za-z0-9, space, and ._-:/()#,@[]+=&;{{}}!$*"
+            )
+
+    assert not problems, (
+        "security-group rule descriptions EC2 will refuse -- this fails the "
+        "CreateSecurityGroup call and rolls the whole stack back:\n  "
+        + "\n  ".join(problems)
+    )
+
+
+def test_that_check_actually_rejects_what_ec2_rejects() -> None:
+    """The validator, validated. A check that cannot fail is not a check.
+
+    The first deployment failed on a character an ASCII sweep called clean, so
+    the thing most worth pinning here is that the alphabet is genuinely
+    narrower than ASCII -- and that it stays that way after somebody
+    "simplifies" it into a regex range.
+    """
+    def rejected(text: str) -> bool:
+        return (
+            len(text) > SG_RULE_DESCRIPTION_MAX
+            or any(c not in SG_RULE_DESCRIPTION_ALPHABET for c in text)
+        )
+
+    # The exact string that rolled the stack back, and its ASCII siblings.
+    assert rejected("cloudflared's QUIC transport"), (
+        "the apostrophe is accepted again -- this is the original defect"
+    )
+    for bad, why in [
+        ('a "quoted" phrase', "double quote"),
+        ("what?", "question mark"),
+        ("100% done", "percent"),
+        ("back\\slash", "backslash"),
+        ("a`tick", "backtick"),
+        ("a~tilde", "tilde"),
+        ("a|pipe", "pipe"),
+        ("a<b", "less-than"),
+        ("a^b", "caret"),
+        ("x" * 256, "over the 255 limit"),
+        # Unicode, which a non-ASCII sweep WOULD have caught -- kept so the
+        # check covers both failure modes rather than only the surprising one.
+        ("cloudflared\u2019s transport", "right single quotation mark"),
+        ("HTTP/2 \u2014 faster", "em dash"),
+        ("caf\u00e9", "accented letter"),
+        ("\u201csmart\u201d", "smart double quotes"),
+    ]:
+        assert rejected(bad), f"{why} is accepted but EC2 rejects it"
+
+    # And it must not reject what EC2 allows, or it fails correct templates.
+    for good in [
+        "DNS to the VPC resolver",
+        "QUIC transport for cloudflared. Without this it silently falls back "
+        "to HTTP/2 over 443 -- which works, and is slower, and gives no signal "
+        "that it happened.",
+        "Cloudflare tunnel, Unusual Whales, SSM, CloudWatch, S3, apt",
+        "._-:/()#,@[]+=&;{}!$*",
+        "x" * 255,
+    ]:
+        assert not rejected(good), f"a valid description is refused: {good[:60]!r}"
+
+
+def test_every_group_description_is_accepted_by_ec2(referenced: dict) -> None:
+    """`GroupDescription` has the SAME restricted alphabet, and nothing checked it.
+
+    Found while verifying the rule-description fix: the constraint EC2 documents
+    for `CreateSecurityGroup`'s GroupDescription is the same set as for a rule
+    description -- A-Za-z0-9, spaces, and ._-:/()#,@[]+=&;{}!$* -- and the only
+    check that existed for it was a 255-character length test in the sibling
+    module. Both of this template's group descriptions happen to be clean, so
+    this fixes no live defect; what it fixes is that the guard written for the
+    rollback had a hole of exactly the shape that caused the rollback. These are
+    paragraphs of prose, and the next edit to one is a plausible place for an
+    apostrophe to arrive.
+
+    THIS IS A SEPARATE TEST, not an extension of the rule-description collector,
+    because it is a different property on a different API field. It is also as
+    far as the alphabet is applied: a CloudFormation parameter Description, an
+    IAM role Description and an RDS description are free text with different
+    limits, and four apostrophes live in parameter descriptions in this very
+    template, correctly. Widening this check to every key named "Description"
+    would fail a correct template.
+    """
+    groups = [
+        (name, body)
+        for name, body in referenced["Resources"].items()
+        if body["Type"] == "AWS::EC2::SecurityGroup"
+    ]
+    assert groups, "no security groups found -- the collector is broken"
+
+    problems = []
+    for name, body in groups:
+        description = body["Properties"]["GroupDescription"]
+        if not isinstance(description, str):
+            problems.append(f"{name}: GroupDescription is not a literal string")
+            continue
+        if len(description) > SG_RULE_DESCRIPTION_MAX:
+            problems.append(
+                f"{name}: {len(description)} characters, over EC2's limit of "
+                f"{SG_RULE_DESCRIPTION_MAX}"
+            )
+        illegal = sorted({c for c in description if c not in SG_RULE_DESCRIPTION_ALPHABET})
+        if illegal:
+            rendered = ", ".join(f"U+{ord(c):04X} {c!r}" for c in illegal)
+            problems.append(f"{name}: character(s) EC2 rejects: {rendered}")
+
+    assert not problems, (
+        "security-group descriptions EC2 will refuse -- same failure as the "
+        "rule-description rollback, one property over:\n  " + "\n  ".join(problems)
+    )
+
+
+def test_the_alphabet_is_not_applied_where_it_does_not_belong(referenced: dict) -> None:
+    """The other half of scoping it: this template MUST keep passing.
+
+    Four CloudFormation parameter descriptions in this template contain
+    apostrophes -- "The account's EXISTING VPC", and three more. Parameter
+    descriptions are free text up to 4000 characters and EC2's alphabet has
+    nothing to do with them. If a future edit "helpfully" applies the
+    security-group rule to every Description in the file, this test fails and
+    says why, rather than somebody deleting correct prose to make a red suite
+    green.
+    """
+    apostrophed = [
+        name
+        for name, spec in referenced["Parameters"].items()
+        if "'" in str(spec.get("Description", ""))
+    ]
+    assert apostrophed, (
+        "no parameter description contains an apostrophe any more. If they were "
+        "removed to satisfy a character check, that check is mis-scoped: EC2's "
+        "security-group alphabet does not apply to CloudFormation parameters."
+    )
+
+
 # -------------------------------------------------------------- the database
 
 

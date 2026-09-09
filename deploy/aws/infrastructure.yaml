@@ -433,10 +433,25 @@ Resources:
           FromPort: 7844
           ToPort: 7844
           CidrIp: 0.0.0.0/0
+          # NOT "cloudflared's". An EC2 security-group rule description may
+          # only contain A-Za-z0-9, spaces, and ._-:/()#,@[]+=&;{}!$* -- and
+          # the ASCII apostrophe U+0027 is not in that set. This exact string
+          # is what failed the first deployment:
+          #
+          #   AppSecurityGroup  CREATE_FAILED
+          #   Invalid rule description. Valid descriptions are strings less
+          #   than 256 characters from the following set:
+          #   a-zA-Z0-9. _-:/()#,@[]+=&;{}!$*
+          #
+          # It took the whole stack to ROLLBACK_COMPLETE, and it is worth being
+          # precise about why it was not caught: a non-ASCII sweep returns
+          # nothing here, because an apostrophe IS ASCII. The character set is
+          # narrower than ASCII, so only an ALLOW-LIST catches it. There is one
+          # now, in test_aws_deployment.py.
           Description: >-
-            cloudflared's QUIC transport. Without this it silently falls back to
-            HTTP/2 over 443 -- which works, and is slower, and gives no signal
-            that it happened.
+            QUIC transport for cloudflared. Without this it silently falls back
+            to HTTP/2 over 443 -- which works, and is slower, and gives no
+            signal that it happened.
         - IpProtocol: tcp
           FromPort: 7844
           ToPort: 7844
