@@ -7,13 +7,42 @@
 
 [Unit]
 Description=Ramos portfolio construction and risk analytics
-Documentation=file:///opt/ramos/docs/deployment-aws.md
+# No Documentation= here. It pointed at file:///opt/ramos/docs/deployment-aws.md,
+# which the EC2 artifact deliberately does not ship: that document carries the
+# VPC id, the subnet CIDRs, the KMS key policy and the IAM permission boundary,
+# and every file under /opt/ramos is readable by the `ramos` user this unit runs
+# as. The document lives in the repository; `systemctl status` does not need it.
 After=network-online.target ramos-secrets.service
 Wants=network-online.target
 # Requires=, not Wants=: without the secrets the application refuses to start
 # anyway (config.check_startup), and a unit that fails for want of a file is
 # harder to read than one that was never allowed to try.
 Requires=ramos-secrets.service
+
+# --- start rate limit ------------------------------------------------------
+# Five failures inside a minute is a broken deployment, not a transient fault.
+# Stopping lets the CloudWatch alarm fire on the unit being inactive; an endless
+# restart loop looks healthy to anything that only counts restarts.
+#
+# THESE TWO BELONG TO [Unit] AND systemd READS THEM NOWHERE ELSE. They were in
+# [Service], and the first real deployment showed what that costs:
+#
+#   ramos.service:94: Unknown key name 'StartLimitIntervalSec' in section
+#   'Service', ignoring.
+#
+# "ignoring" is the whole problem. The unit still loaded, still started, and
+# Restart=on-failure still worked -- so nothing looked wrong. What was missing
+# was the rate limit itself: the one thing standing between a broken deployment
+# and an endless restart loop was silently not configured, which is precisely
+# the failure this pair exists to prevent. Only `systemd-analyze verify` says
+# so, and only if somebody runs it.
+#
+# Confirmed on the instance after moving them here:
+#   systemctl show ramos.service -p StartLimitIntervalUSec -p StartLimitBurst
+#   StartLimitIntervalUSec=1min
+#   StartLimitBurst=5
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 Type=exec
@@ -88,11 +117,9 @@ ExecStart=/opt/ramos/venv/bin/python -m uvicorn ramos.api.app:app \
 # --- restart policy --------------------------------------------------------
 Restart=on-failure
 RestartSec=5s
-# Five failures inside a minute is a broken deployment, not a transient fault.
-# Stopping lets the CloudWatch alarm fire on the unit being inactive; an endless
-# restart loop looks healthy to anything that only counts restarts.
-StartLimitIntervalSec=60
-StartLimitBurst=5
+# The rate limit these two work against -- StartLimitIntervalSec and
+# StartLimitBurst -- is declared in [Unit], NOT here. Do not move it back: see
+# the note beside it for what systemd does with it in this section.
 
 # --- hardening -------------------------------------------------------------
 #

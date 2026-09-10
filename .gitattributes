@@ -1,0 +1,58 @@
+# Line endings for the files that get installed onto the Ubuntu EC2 host.
+#
+# WHY THIS FILE EXISTS. The first real AWS deployment failed because
+# `deploy/aws/bootstrap.sh` arrived on the instance with CRLF line endings. The
+# emergency repair was `sed -i 's/\r$//'` on the instance, which fixes one copy
+# of one file and nothing about the next transfer.
+#
+# It was not a checkout-time or transfer-time corruption. `core.autocrlf` is
+# `false` here, there was no .gitattributes at all, and the deployment artifact
+# is built with `git archive` -- which faithfully reproduces the bytes in the
+# commit. The bytes in the commit were CRLF. The file had been committed that
+# way from a Windows editor and had been CRLF in every tagged commit since
+# ramos-pre-aws-rc1; nothing along the path corrupted it, and nothing along the
+# path could have noticed.
+#
+# What CRLF costs a shell script on Linux: the shebang line becomes
+# `#!/usr/bin/env bash\r`, so the kernel looks for an interpreter whose name
+# ends in a carriage return and reports `bad interpreter: ^M`. If it gets past
+# that, every unquoted word ends in \r -- so `set -euo pipefail\r` is not
+# `pipefail`, and a path built from a variable has an invisible character on
+# the end.
+#
+# `eol=lf` normalizes on check-IN as well as check-out, so a file re-saved by a
+# Windows editor with CRLF is stored as LF regardless, and the next
+# `git archive` therefore cannot ship CRLF again.
+
+# Shell scripts. bootstrap.sh and fetch-secrets.sh are executed by root and by
+# systemd on the instance; backup-logical.sh and verify-rls-backup.sh are the
+# phase-2 backup tooling and run there too.
+deploy/aws/*.sh                    text eol=lf
+
+# systemd units. These are already LF and are pinned so they stay that way: a
+# CRLF unit does not fail loudly, it carries a trailing \r into the VALUE of
+# every directive -- an ExecStart path, a User name, a ReadWritePaths entry --
+# which systemd then cannot resolve, for a reason invisible in the file.
+deploy/aws/*.service               text eol=lf
+
+# Configuration installed verbatim onto the host.
+deploy/aws/cloudflared-config.yml  text eol=lf
+deploy/aws/cloudwatch-agent.json   text eol=lf
+deploy/aws/production.env.example  text eol=lf
+
+# DELIBERATELY NOT LISTED, and this is the reason the rule is scoped rather
+# than a repository-wide `* text=auto`:
+#
+#   deploy/aws/infrastructure.yaml  CRLF today. It is a CloudFormation template
+#                                   uploaded to the AWS API from CloudShell; it
+#                                   is never installed on the instance, YAML
+#                                   accepts CRLF, and normalizing it would be a
+#                                   ~1000-line diff on a reviewed, deployed
+#                                   template for no functional gain.
+#   deploy/aws/README.md            CRLF today. An operator document, read on
+#                                   the workstation. Same reasoning.
+#   everything else in the repo     Untouched on purpose. A blanket
+#                                   normalization here would rewrite hundreds
+#                                   of application and documentation files that
+#                                   have nothing to do with this defect, and
+#                                   bury the fix in the diff.

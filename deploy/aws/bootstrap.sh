@@ -8,8 +8,10 @@
 #
 #     aws ssm start-session --target i-0123456789abcdef0
 #     sudo -i
-#     git clone <repo> /opt/ramos && cd /opt/ramos
-#     bash deploy/aws/bootstrap.sh
+#     # /opt/ramos comes from the artifact built and transferred in README.md
+#     # step 4 -- there is no git remote to clone from, and this script does
+#     # not fetch anything itself; it only requires the tree to be there.
+#     bash /opt/ramos/deploy/aws/bootstrap.sh
 #
 # It is idempotent: every step checks before acting, so a re-run after a fixed
 # failure resumes rather than duplicating.

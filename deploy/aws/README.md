@@ -68,7 +68,8 @@ still says why an inbound rule here is worse than it looks.
 | `cloudflared.service` | The tunnel, under systemd, as an unprivileged user. |
 | `cloudflared-config.yml` | Tunnel ingress. No credentials in it. |
 | `production.env.example` | The non-secret half of the configuration. |
-| `cloudwatch-agent.json` | Ships syslog; publishes disk and memory. |
+| `cloudwatch-agent.json` | Ships syslog; publishes disk and memory. Strict JSON with no comment keys — see below. |
+| `cloudwatch-agent.md` | Why that file is shaped as it is. It is a separate file because the reasoning used to live inside the JSON under a `"//"` key, and the CloudWatch agent rejected the configuration for it. Workstation reference; not shipped to the instance. |
 | `backup-logical.sh` | The **secondary** backup: `pg_dump` → S3, for portability. **Phase 2 — not used in this deployment.** Kept, not deleted; see §12. |
 | `verify-rls-backup.sh` | Proves a dump actually contains rows rather than an RLS-blanked shell. **Phase 2**, with the above. |
 
@@ -473,16 +474,177 @@ aws ssm start-session --target <InstanceId>
 No SSH key, no open port, no bastion. If this does not work the instance role
 or the SSM agent is the problem — do **not** open port 22 to make progress.
 
-### 4. Provision it
+### 4. Transfer the application, then provision it
+
+**There is no git remote to clone from.** This step used to say
+`git clone <your remote> /opt/ramos`, and that instruction could never be
+executed: Ramos lives on the Bloomberg workstation and nowhere else. The
+instance also has no SSH, no inbound rule and no public path, so `scp` is out
+too, and the EC2 instance role deliberately holds **no S3 permission at all**,
+so it cannot simply pull from a bucket under its own credentials.
+
+What follows is what the first real deployment actually did: build a
+deterministic artifact from a commit, move it through a **temporary private S3
+transit bucket**, verify it by hash before extracting, and take the temporary
+permission away again.
+
+#### 4a. Build the artifact (on the workstation)
+
+```bash
+COMMIT=$(git rev-parse --short HEAD)
+ARTIFACT="ramos-ec2-app-${COMMIT}.tar.gz"
+
+git archive --format=tar.gz --prefix=ramos/ "$COMMIT" -- \
+    requirements-production.txt \
+    services/analytics/pyproject.toml \
+    services/analytics/src \
+    docs/architecture.html \
+    docs/uw-api-findings.md \
+    deploy/aws/bootstrap.sh \
+    deploy/aws/fetch-secrets.sh \
+    deploy/aws/ramos.service \
+    deploy/aws/ramos-secrets.service \
+    deploy/aws/cloudflared.service \
+    deploy/aws/cloudflared-config.yml \
+    deploy/aws/cloudwatch-agent.json \
+    deploy/aws/production.env.example \
+    deploy/aws/backup-logical.sh \
+    deploy/aws/verify-rls-backup.sh \
+  > "$ARTIFACT"
+
+sha256sum "$ARTIFACT" | tee "${ARTIFACT}.sha256"
+```
+
+**`git archive` rather than zipping the working directory, and the reason is
+not tidiness.** It emits TRACKED files only, so the exclusion of `.env` (real
+`UW_API_KEY`, `DATABASE_URL`, `RAMOS_SESSION_SECRET`), of
+`data/master_bloomberg_enrichment.*.xlsx` (the Bloomberg workbook itself), of
+`venv/`, `node_modules/` and `shots/` is **structural** — there is no exclusion
+list to maintain or to get wrong on a tired evening. It is also deterministic:
+every mtime comes from the commit, so the same commit produces the same bytes
+and therefore the same SHA-256 on any machine.
+
+**`--prefix=ramos/`** is what makes the archive extract to `/opt/ramos` in one
+step, and stops it being a tar bomb.
+
+**What is deliberately NOT in the list**, so nobody adds it back without a
+reason:
+
+| Left out | Why |
+|---|---|
+| `services/analytics/tests/` | Never imported at runtime; `packages.find` reads `src` only |
+| `scripts/` | Windows PowerShell and Node dev tooling |
+| `deploy/aws/README.md`, `infrastructure.yaml` | `bootstrap.sh` reads neither, and it `chmod 644`s the whole tree — so anything here is readable by the `ramos` user the internet-facing app runs as. These two carry the VPC id, the subnet CIDRs, the KMS key policy and the IAM permission boundary |
+| the rest of `docs/` | Only `architecture.html` and `uw-api-findings.md` are served by live routes |
+| `deploy/aws/fargate/` | A separate, frozen candidate. Not this deployment path |
+| `Dockerfile`, `package.json`, `start.bat`, `CLAUDE.md` | Not read on this host |
+
+`docs/architecture.html` and `docs/uw-api-findings.md` are **not**
+documentation here — they are runtime dependencies. `REPO_ROOT` is
+`parents[4]` from `config.py` and two authenticated routes read out of
+`REPO_ROOT/"docs"`. The repository shape is load-bearing: `config.py` must land
+at `/opt/ramos/services/analytics/src/ramos/config.py` with `/opt/ramos/docs/`
+beside it.
+
+#### 4b. Stage it in a temporary private transit bucket
+
+Upload from CloudShell (Actions -> Upload file puts it in your home directory).
+**The bucket is temporary, private, and deleted in 4d.**
+
+```bash
+export AWS_REGION=us-east-2
+export AWS_DEFAULT_REGION=us-east-2
+BUCKET="ramos-transit-$(date +%s)"          # any unused name; it does not persist
+
+aws s3api create-bucket --bucket "$BUCKET" \
+  --region us-east-2 --create-bucket-configuration LocationConstraint=us-east-2
+
+# All four Block Public Access settings, before anything is put in it.
+aws s3api put-public-access-block --bucket "$BUCKET" \
+  --public-access-block-configuration \
+  BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
+
+aws s3 cp "$ARTIFACT" "s3://$BUCKET/" --sse aws:kms
+aws s3 cp "${ARTIFACT}.sha256" "s3://$BUCKET/"
+```
+
+**No bucket policy, no ACL, no presigned URL published anywhere.** The artifact
+is never public for an instant, and it carries no secret in the first place —
+`4a` is what guarantees that.
+
+Then grant the instance role read access to **exactly these two objects**, for
+as long as the transfer takes:
+
+```bash
+cat > /tmp/transit.json <<JSON
+{ "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Action": "s3:GetObject",
+    "Resource": [
+      "arn:aws:s3:::${BUCKET}/${ARTIFACT}",
+      "arn:aws:s3:::${BUCKET}/${ARTIFACT}.sha256"
+    ]
+  }]
+}
+JSON
+
+aws iam put-role-policy --role-name ramos-instance \
+  --policy-name ramos-transit-read --policy-document file:///tmp/transit.json
+```
+
+**Object ARNs, not the bucket.** Not `s3:*`, not `${BUCKET}/*`, not
+`s3:ListBucket`. The standing role is built with no S3 permission whatsoever
+and this is the one deliberate, named, temporary exception to that — which is
+why 4d takes it away again rather than leaving it to be noticed later.
+
+#### 4c. Download, verify, extract, provision (in the SSM session)
 
 ```bash
 sudo -i
-git clone <your remote> /opt/ramos
-cd /opt/ramos && bash deploy/aws/bootstrap.sh
+cd /tmp
+aws s3 cp "s3://<BUCKET>/<ARTIFACT>" .
+aws s3 cp "s3://<BUCKET>/<ARTIFACT>.sha256" .
+
+sha256sum -c "<ARTIFACT>.sha256"        # STOP HERE if this does not say OK
 ```
 
-It stops before anything can serve, on purpose, and prints the four things that
-need a human.
+**Do not extract an artifact whose hash you have not checked.** The check is
+the only thing standing between a truncated or altered upload and a silently
+wrong deployment; `sha256sum -c` exits non-zero and prints `FAILED`, so a
+failure cannot be mistaken for success.
+
+```bash
+tar xzf "<ARTIFACT>" -C /opt          # --prefix=ramos/ makes this /opt/ramos
+rm -f "<ARTIFACT>" "<ARTIFACT>.sha256"
+
+test -f /opt/ramos/services/analytics/src/ramos/config.py   # the shape is load-bearing
+bash /opt/ramos/deploy/aws/bootstrap.sh
+```
+
+`bootstrap.sh` normalizes ownership and permissions across the tree itself
+(`chown -R root:root`, then `chmod`), so it does not matter which user
+extracted the archive. It stops before anything can serve, on purpose, and
+prints the four things that need a human.
+
+#### 4d. Revoke the temporary permission and delete the bucket
+
+**Do this now, not later.** A transit bucket nobody deleted is an artifact
+store nobody is watching, and a role permission nobody removed is a standing
+grant that the next reviewer has to work out the reason for.
+
+```bash
+aws iam delete-role-policy --role-name ramos-instance --policy-name ramos-transit-read
+aws s3 rm "s3://$BUCKET" --recursive
+aws s3 rb "s3://$BUCKET"
+
+# Confirm the exception is gone -- expect an empty list.
+aws iam list-role-policies --role-name ramos-instance
+```
+
+The instance role is now back to exactly what `infrastructure.yaml` defines:
+`AmazonSSMManagedInstanceCore`, its own SSM parameters, `kms:Decrypt` through
+SSM, and its own log group and metric namespace. No S3, of anything.
 
 ### 5. Database roles
 
@@ -1114,14 +1276,38 @@ a restore has produced matching row counts.**
 
 ## Updating
 
+**There is no `git pull` here either, and for the same reason as step 4** --
+`/opt/ramos` was extracted from a tarball, so it is not a git working tree and
+there is no remote for it to pull from. An update is the same transfer as step
+4, at a newer commit:
+
 ```bash
+# 1. Workstation: build the new artifact exactly as in 4a, at the new commit.
+# 2. CloudShell:  stage it and grant the temporary read, as in 4b.
+# 3. Instance:
+sudo -i
 sudo systemctl stop ramos
-sudo -u root git -C /opt/ramos pull
+cd /tmp && aws s3 cp "s3://<BUCKET>/<ARTIFACT>" . \
+        && aws s3 cp "s3://<BUCKET>/<ARTIFACT>.sha256" .
+sha256sum -c "<ARTIFACT>.sha256"        # STOP if this does not say OK
+tar xzf "<ARTIFACT>" -C /opt            # extracts over the existing tree
 sudo /opt/ramos/venv/bin/python -m pip install -r /opt/ramos/requirements-production.txt
 sudo /opt/ramos/venv/bin/python -m pip install --no-deps -e /opt/ramos/services/analytics
 # migrations as ramos_owner, per step 5
 sudo systemctl start ramos
+# 4. CloudShell: revoke and delete, as in 4d.
 ```
+
+**`tar xzf` extracts over the old tree and does not delete anything the new
+artifact no longer contains.** A file removed from the repository survives on
+the instance until somebody removes it by hand. If that matters for a given
+update -- a module deleted, a renamed unit file -- move the old tree aside
+(`mv /opt/ramos /opt/ramos.old`) and extract clean, rather than trusting the
+overlay.
+
+**Re-running `bootstrap.sh` after an update is safe and is usually what you
+want**, since it reinstalls the unit files from the new artifact. It does not
+restart anything, so finish with the `systemctl` line above.
 
 **Do not run the test suite here.** `tests/dbguard.py` refuses it — the target
 is remote and `RAMOS_ENV=production`, either of which is disqualifying — but

@@ -924,6 +924,172 @@ def test_the_tunnel_config_carries_no_credential_and_no_host_override() -> None:
     assert "BEGIN " not in cfg and "TunnelSecret" not in cfg
 
 
+# ------------------------------ what the first real deployment actually broke
+#
+# Three defects reached the EC2 instance and were repaired by hand there. Each
+# one is repaired canonically now; these are the guards that stop them coming
+# back. All three share a shape worth naming: NONE of them would have failed a
+# test that merely read the file and parsed it.
+
+
+def test_no_linux_bound_deployment_file_carries_crlf() -> None:
+    """REGRESSION. `bootstrap.sh` reached EC2 with CRLF and would not run.
+
+    On Linux a CRLF shell script has a shebang ending in a carriage return, so
+    the kernel looks for an interpreter whose name ends in \r and reports
+    `bad interpreter: ^M`. Past that, every unquoted word carries a trailing
+    \r. The emergency repair was `sed -i 's/\r$//'` on the instance, which
+    fixes one copy of one file.
+
+    IT WAS NOT A TRANSFER CORRUPTION. `core.autocrlf` is false, there was no
+    .gitattributes, and the artifact is built with `git archive`, which
+    reproduces the bytes in the commit. The bytes in the commit were CRLF, in
+    every tagged commit back to ramos-pre-aws-rc1.
+
+    READ AS BYTES, AND THAT IS THE ENTIRE POINT. This module's `read()` helper
+    uses `Path.read_text()`, whose universal-newline translation turns \r\n
+    into \n before any assertion can see it -- so
+    `test_every_shell_script_is_strict_and_ascii` was structurally incapable of
+    catching this, not merely silent about it. It looked, and the evidence had
+    already been erased.
+    """
+    #: Every deploy/aws file `bootstrap.sh` installs onto the host, or that runs
+    #: there. NOT infrastructure.yaml (uploaded to the CloudFormation API from
+    #: CloudShell, never on the instance) and NOT README.md (read on the
+    #: workstation) -- both are still CRLF deliberately, and .gitattributes says
+    #: why.
+    on_the_host = sorted(
+        [p for p in DEPLOY.glob("*.sh")]
+        + [p for p in DEPLOY.glob("*.service")]
+        + [DEPLOY / "cloudflared-config.yml",
+           DEPLOY / "cloudwatch-agent.json",
+           DEPLOY / "production.env.example"]
+    )
+    assert len(on_the_host) >= 8, f"the file set collapsed to {on_the_host}"
+
+    CRLF = b"\r\n"
+    offenders = []
+    for path in on_the_host:
+        assert path.is_file(), f"{path.name} is missing"
+        raw = path.read_bytes()
+        if CRLF in raw:
+            offenders.append(f"{path.name} ({raw.count(CRLF)} CRLF lines)")
+        elif b"\r" in raw:
+            offenders.append(f"{path.name} (lone CR)")
+    assert not offenders, (
+        "these are installed on Ubuntu and carry Windows line endings:\n  "
+        + "\n  ".join(offenders)
+        + "\n.gitattributes pins them to LF; a file listed here that is CRLF "
+          "means the attribute was removed or the file was added outside it."
+    )
+
+
+def test_the_start_limit_directives_are_in_the_unit_section() -> None:
+    """REGRESSION, and it was SILENT on a running instance.
+
+    `StartLimitIntervalSec` and `StartLimitBurst` were in [Service]. systemd
+    reads them in [Unit] only; in [Service] it logs
+
+        ramos.service:94: Unknown key name 'StartLimitIntervalSec' in section
+        'Service', ignoring.
+
+    and carries on. The unit loaded, started, and `Restart=on-failure` worked
+    -- so nothing looked wrong, while the rate limit that is supposed to stop
+    an endless restart loop simply did not exist. Only `systemd-analyze verify`
+    reports it, and only if somebody runs it.
+
+    Confirmed on the instance after the move:
+        StartLimitIntervalUSec=1min
+        StartLimitBurst=5
+
+    Asserted by PARSING SECTIONS rather than by grepping for the key name: the
+    old file contained both directives too, spelled identically. Their presence
+    was never the question; only which section they sit in.
+    """
+    unit = read("ramos.service")
+
+    section = None
+    placement: dict[str, str | None] = {}
+    for line in unit.splitlines():
+        stripped = line.strip()
+        header = re.match(r"^\[(\w+)\]$", stripped)
+        if header:
+            section = header.group(1)
+            continue
+        if stripped.startswith("#") or "=" not in stripped:
+            continue
+        key = stripped.split("=", 1)[0].strip()
+        if key in ("StartLimitIntervalSec", "StartLimitBurst"):
+            placement[key] = section
+
+    assert placement.get("StartLimitIntervalSec") == "Unit", (
+        f"StartLimitIntervalSec is in [{placement.get('StartLimitIntervalSec')}]; "
+        f"systemd reads it in [Unit] only and ignores it anywhere else"
+    )
+    assert placement.get("StartLimitBurst") == "Unit", (
+        f"StartLimitBurst is in [{placement.get('StartLimitBurst')}]; "
+        f"systemd reads it in [Unit] only and ignores it anywhere else"
+    )
+
+    # The semantics, not just the placement: five failures inside sixty seconds.
+    assert re.search(r"^StartLimitIntervalSec=60$", unit, re.M)
+    assert re.search(r"^StartLimitBurst=5$", unit, re.M)
+    # And the restart policy they bound is still there to be bounded.
+    assert re.search(r"^Restart=on-failure$", unit, re.M)
+
+
+def test_the_cloudwatch_agent_config_has_no_comment_keys() -> None:
+    """REGRESSION. The agent refused this file during real provisioning.
+
+    It carried its own documentation in arrays under a key named `"//"`, a
+    widespread convention for commenting JSON. The CloudWatch agent validates
+    against a schema and `//` is not in it, so the agent rejected the
+    configuration and the emergency repair was to strip the entries by hand.
+
+    A STRICT-PARSE TEST WOULD NOT HAVE CAUGHT THIS AND STILL WOULD NOT. `"//"`
+    is an ordinary, legal JSON string key -- `json.loads` accepted the old file
+    without complaint, so a test asserting "the config parses" passes on the
+    broken file and on the fixed one alike, and proves nothing. The defect was
+    an UNKNOWN KEY, so the assertion has to be about keys.
+
+    The prose that was in those arrays is not lost: it moved to
+    `deploy/aws/cloudwatch-agent.md`, which is a file format that has comments.
+    """
+    raw = (DEPLOY / "cloudwatch-agent.json").read_text(encoding="utf-8")
+    config = json.loads(raw)          # still worth asserting; just not sufficient
+
+    def comment_keys(node, path="$"):
+        if isinstance(node, dict):
+            for key, value in node.items():
+                here = f"{path}.{key}"
+                if key.strip().startswith("//") or key.strip() in ("#", "_comment"):
+                    yield here
+                yield from comment_keys(value, here)
+        elif isinstance(node, list):
+            for i, item in enumerate(node):
+                yield from comment_keys(item, f"{path}[{i}]")
+
+    found = list(comment_keys(config))
+    assert not found, (
+        "the CloudWatch agent validates against a schema and refuses unknown "
+        f"keys; these would fail provisioning: {found}"
+    )
+
+    # And the operational configuration the comments used to sit beside is
+    # still here -- removing a comment must not quietly remove a log stream.
+    streams = config["logs"]["logs_collected"]["files"]["collect_list"]
+    assert {e["file_path"] for e in streams} == {
+        "/var/log/syslog",
+        "/var/log/amazon/ssm/amazon-ssm-agent.log",
+    }, f"a log source was lost: {[e['file_path'] for e in streams]}"
+    assert set(config["metrics"]["metrics_collected"]) == {"disk", "mem"}
+    assert config["metrics"]["namespace"] == "ramos"
+    for name, collected in config["metrics"]["metrics_collected"].items():
+        assert collected["metrics_collection_interval"] == 300, (
+            f"{name} no longer matches the 300s alarm period in infrastructure.yaml"
+        )
+
+
 # ------------------------------------------------------------------ backups
 
 

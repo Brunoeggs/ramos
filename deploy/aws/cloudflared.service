@@ -12,7 +12,9 @@
 
 [Unit]
 Description=Cloudflare Tunnel for Ramos
-Documentation=file:///opt/ramos/docs/deployment-aws.md
+# No Documentation= here -- it pointed at file:///opt/ramos/docs/deployment-aws.md,
+# which the EC2 artifact deliberately does not ship. See the note in
+# ramos.service for the reason.
 After=network-online.target ramos.service
 Wants=network-online.target
 # Wants=, not Requires=. cloudflared retries the origin on its own, so a tunnel
