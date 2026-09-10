@@ -305,7 +305,42 @@ def resolve_api_key(conn: Any, presented: str | None) -> Resolved:
     if not presented or not credentials.looks_like_api_key(presented):
         return Resolved(decision=None)
 
-    row = store.load_api_key(conn, credentials.api_key_hash(presented))
+    key_hash = credentials.api_key_hash(presented)
+
+    # TWO READS, AND THE FIRST GOES THROUGH A ONE-ROW WINDOW. Migration 014 made
+    # the api_key policy strict equality, so this connection -- opened unscoped,
+    # because nothing yet knows which workspace the caller belongs to -- can see
+    # no api_key row at all. `locate_api_key_tenant` installs the presented hash
+    # in `ramos.authn_probe` for exactly one statement, which 014's SELECT-only
+    # probe policy answers with the single live row carrying that hash, and
+    # clears it again in a `finally` before returning. No privileged role and no
+    # SECURITY DEFINER function is involved; the connection is the same
+    # NOBYPASSRLS role it always was.
+    tenant_id = store.locate_api_key_tenant(conn, key_hash)
+    if tenant_id is None:
+        # No live key hashes to this. Indistinguishable from "not a key at all",
+        # which is the same answer the previous single lookup gave.
+        return Resolved(decision=None)
+
+    # From here this is an ordinary tenant-scoped connection and every read below
+    # goes through FORCE RLS like any other one. The tenant came from possession
+    # of the key -- never from a header, a query parameter or a body.
+    #
+    # `store.scope_connection` already existed and had no caller; this is it. It
+    # sets `ramos.tenant_id` session-scoped, the same statement `db.engine`
+    # applies when it opens a connection, so the scope survives the commits that
+    # happen part way through a unit of work. Every other connection in this
+    # application is born with its scope; this is the one that cannot be, because
+    # the tenant is not known until the key has been resolved.
+    store.scope_connection(conn, tenant_id)
+
+    # The real row, read back through the ordinary tenant policy -- the probe is
+    # already cleared by the time the locator returns, so this read has no window
+    # of its own and sees this workspace's keys like any other request would. Not
+    # an optimisation to skip: the locator returns a uuid, so the id, the owning
+    # user and the scopes are still unknown, and reading them through RLS is what
+    # proves the scope just established actually admits this row.
+    row = store.load_api_key(conn, key_hash)
     if row is None:
         return Resolved(decision=None)
 

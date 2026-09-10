@@ -671,6 +671,24 @@ run — and the *primary* backup, the RDS automated snapshot, is unaffected
 because it works at the storage layer and never touches RLS. See §7 of the
 architecture doc for what to do instead.
 
+**Three roles, and migration 014 does not make it four.** 014 closes a
+tenant-isolation hole in `api_key` and was first written as a `SECURITY DEFINER`
+locator owned by a dedicated `NOLOGIN BYPASSRLS` role. That was rejected for the
+reason immediately above — it would have made this deployment depend on a
+privilege RDS may not let anyone assign. It now uses a SELECT-only row-level
+policy keyed on a session setting instead: **no new role, no `BYPASSRLS`, no
+`SECURITY DEFINER`, no `GRANT`, and nothing to do here beyond running the
+migrations below.** `ramos_app` stays `NOBYPASSRLS`.
+
+**`ramos_app` must exist before you run the migrations.** It is the role the
+probe policy is granted to, and 014 **refuses to substitute `ramos_owner`** for
+it: run the migrations first and you get
+`ERROR: role ramos_app does not exist, and migration 014 refuses to substitute
+ramos_owner for it`. That is the migration failing closed rather than attaching
+a one-row `api_key` window to the role that owns every table. Create all three
+roles, then migrate. **§10a is the blocking check that this came out right, and
+it runs before anything starts.**
+
 **Run the migrations as `ramos_owner`, never as the master user.** The tables
 must not end up owned by the master: `ramos_app`'s isolation from DDL is the
 whole point of the split.
@@ -1089,6 +1107,69 @@ sudo -u ramos env DATABASE_URL='...ramos_owner...' \
 ```
 
 There is no default credential anywhere in the source, and a test asserts it.
+
+### 10a. BLOCKING PRE-START CHECK — the api_key policies
+
+**Run this before §11. If any line disagrees, DO NOT START RAMOS.**
+
+Migration 014 is what stops an unscoped connection reading every workspace's API
+keys — 1,977 rows across 466 tenants, measured on production before the repair.
+It is a pair of row-level policies, and every one of the properties below is load
+bearing: a policy that is present but attached to the wrong role, or that reads
+`FOR ALL` instead of `FOR SELECT`, is a hole that looks exactly like a repair.
+Nothing in the application checks this at startup, so this is the check.
+
+```bash
+sudo -u ramos env DATABASE_URL='...ramos_app...' /opt/ramos/venv/bin/python - <<'PY'
+import os, psycopg
+ok = True
+def need(label, got, want):
+    global ok
+    good = got == want
+    ok = ok and good
+    print(f"{'PASS' if good else 'FAIL'}  {label}: {got!r}" + ("" if good else f"  expected {want!r}"))
+
+with psycopg.connect(os.environ["DATABASE_URL"]) as c:
+    pol = {r[0]: r[1:] for r in c.execute(
+        "SELECT polname, polcmd, coalesce(polroles::regrole[]::text[], '{}'),"
+        "       pg_get_expr(polqual, polrelid), pg_get_expr(polwithcheck, polrelid)"
+        "  FROM pg_policy WHERE polrelid = 'api_key'::regclass").fetchall()}
+    need("policies present", sorted(pol), ["api_key_authn_probe", "api_key_tenant_scope"])
+    if "api_key_tenant_scope" in pol:
+        cmd, roles, qual, chk = pol["api_key_tenant_scope"]
+        need("tenant policy USING", " ".join(qual.split()), "(tenant_id = ramos_tenant())")
+        need("tenant policy WITH CHECK", " ".join(chk.split()), "(tenant_id = ramos_tenant())")
+    if "api_key_authn_probe" in pol:
+        cmd, roles, qual, chk = pol["api_key_authn_probe"]
+        need("probe command is SELECT", cmd, "r")
+        need("probe roles", roles, ["ramos_app"])
+        need("probe has no WITH CHECK", chk, None)
+    need("RLS enabled and FORCED", c.execute(
+        "SELECT relrowsecurity, relforcerowsecurity FROM pg_class"
+        " WHERE oid = 'api_key'::regclass").fetchone(), (True, True))
+    need("ramos_app is NOBYPASSRLS", c.execute(
+        "SELECT rolbypassrls FROM pg_roles WHERE rolname = 'ramos_app'").fetchone(), (False,))
+    need("unscoped read sees no key", c.execute(
+        "SELECT count(*) FROM api_key").fetchone(), (0,))
+
+print("\n" + ("ALL CHECKS PASSED - safe to start" if ok
+              else "*** DO NOT START RAMOS - see the FAIL lines above ***"))
+raise SystemExit(0 if ok else 1)
+PY
+```
+
+The seven conditions, and what a failure means:
+
+| Check | If it fails |
+|---|---|
+| Both policies present | 014 was not applied. Run `jobs.migrate` as `ramos_owner`. |
+| Tenant `USING`/`WITH CHECK` strictly `tenant_id = ramos_tenant()` | An older or edited policy is in place. An `OR ramos_tenant() IS NULL` branch **is the defect** — every unscoped connection reads every tenant's keys. |
+| Probe `polcmd` = `r` (SELECT) | `FOR ALL` would make the probed row writable and deletable from an unscoped connection. Measured: it does. |
+| Probe roles exactly `{ramos_app}` | Empty means `TO PUBLIC`. `{ramos_owner}` means `ramos_app` did not exist when the migration ran — 014 refuses that, so seeing it means the policy was created by hand. |
+| Probe has no `WITH CHECK` | A `WITH CHECK` on the probe could admit a written row. |
+| RLS enabled **and** forced | Without FORCE the owner is exempt and both policies are inert. |
+| `ramos_app` is `NOBYPASSRLS` | A `BYPASSRLS` runtime role ignores every tenant policy in the database. |
+| Unscoped `count(*)` on `api_key` is `0` | This is the whole repair, stated as one number. Anything else means it did not take. |
 
 ### 11. Start
 

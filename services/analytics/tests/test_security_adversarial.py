@@ -171,7 +171,11 @@ def test_a_revoked_key_stops_working_at_once(attacker):
         headers = {"Authorization": f"Bearer {key}"}
         assert client.get("/api/v1/portfolios", headers=headers).status_code == 200
 
-        with unscoped_session() as conn:
+        # SCOPED. Migration 014 made the api_key policy strict tenant equality,
+        # so an unscoped connection matches no key row -- `load_api_key` would
+        # return None and the revoke would silently affect nothing, leaving this
+        # test asserting that a key which was never revoked still works.
+        with session(tenant_id=attacker.tenant_id) as conn:
             row = pstore.load_api_key(conn, credentials.api_key_hash(key))
             pstore.revoke_api_key(conn, key_id=row["id"], tenant_id=attacker.tenant_id)
 
@@ -180,7 +184,9 @@ def test_a_revoked_key_stops_working_at_once(attacker):
 
 def test_only_the_hash_of_a_key_is_stored(attacker):
     key = attacker.key()
-    with unscoped_session() as conn:
+    # Scoped, because under migration 014 an unscoped read of api_key returns
+    # nothing -- which would make `raw == 0` true for the wrong reason.
+    with session(tenant_id=attacker.tenant_id) as conn:
         raw = conn.execute(
             "SELECT count(*) FROM api_key WHERE key_hash = %s", (key,)
         ).fetchone()[0]
@@ -410,7 +416,7 @@ def test_every_mcp_tool_is_read_only(attacker):
 
 def test_mcp_refuses_a_revoked_key(attacker):
     key = attacker.key()
-    with unscoped_session() as conn:
+    with session(tenant_id=attacker.tenant_id) as conn:
         row = pstore.load_api_key(conn, credentials.api_key_hash(key))
         pstore.revoke_api_key(conn, key_id=row["id"], tenant_id=attacker.tenant_id)
     import os

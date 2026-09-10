@@ -306,6 +306,75 @@ ALTER DEFAULT PRIVILEGES IN SCHEMA public
     GRANT USAGE, SELECT ON SEQUENCES TO ramos_app;
 ```
 
+### Three roles, and migration 014 does not make it four
+
+Worth saying explicitly, because the alternative was seriously proposed and
+rejected. Migration 014 closes a tenant-isolation hole in `api_key`: 011's policy
+carried a `ramos_tenant() IS NULL OR ...` branch, so any connection with no
+tenant in scope read every workspace's keys — 1,977 rows across 466 tenants,
+measured on production.
+
+The bootstrap that branch existed for is real: **a key is resolved before its
+tenant is known.** The obvious repair is a `SECURITY DEFINER` locator that can
+see past the policy — and it does not work here. `FORCE ROW LEVEL SECURITY`
+binds the table's owner too, which is the point of FORCE, so ownership buys such
+a function nothing; only `BYPASSRLS` escapes a forced policy, assigning
+`BYPASSRLS` requires `SUPERUSER` or a role that already has it, and **AWS RDS
+provides no native superuser login** — the master user is `NOSUPERUSER` with the
+managed `rds_superuser` role. That design would have made the whole deployment
+depend on a role the platform may refuse to create.
+
+So 014 uses row-level security to answer it instead: a second, additive,
+**SELECT-only** policy that matches the single live row whose `key_hash` equals
+`ramos.authn_probe`, a session setting the application installs for exactly one
+statement and clears in a `finally`. No new role, no `BYPASSRLS`, no
+`SECURITY DEFINER`, no `GRANT`, and nothing for an operator to do beyond running
+`jobs.migrate`. `ramos_app` stays `NOBYPASSRLS`.
+
+**Create `ramos_app` before you migrate.** The probe policy is granted to it, and
+014 **refuses to substitute `ramos_owner`** — migrating first fails with
+`role ramos_app does not exist, and migration 014 refuses to substitute
+ramos_owner for it`. That is deliberate: `ramos_owner` owns every table and never
+resolves a credential, so silently attaching the probe to it would leave a
+standing one-row `api_key` window that nothing uses and nobody would look for. The
+deployment role is itself the signal — nothing here reads an environment variable
+or a database name to guess where it is running. On a development workstation,
+where one role does both jobs and neither `ramos_app` nor `ramos_owner` exists,
+the connecting role is used and that is the only case in which it is.
+
+### The blocking pre-start check
+
+**Run this after migrating and before starting Ramos. If any line disagrees, do
+not start.** Nothing in the application verifies this at boot, and every property
+below is load bearing — a policy that is present but attached to the wrong role,
+or that reads `FOR ALL` instead of `FOR SELECT`, is a hole that looks exactly like
+a repair.
+
+```sql
+-- as ramos_app, with no tenant and no probe
+SELECT count(*) FROM api_key;                     -- MUST be 0, not a number
+SELECT rolbypassrls FROM pg_roles WHERE rolname IN ('ramos_app','ramos_owner');
+-- MUST be: f, f
+SELECT relrowsecurity, relforcerowsecurity FROM pg_class
+ WHERE oid = 'api_key'::regclass;                 -- MUST be: t, t
+SELECT polname, polcmd, polroles::regrole[],
+       pg_get_expr(polqual, polrelid), pg_get_expr(polwithcheck, polrelid)
+  FROM pg_policy WHERE polrelid = 'api_key'::regclass ORDER BY polname;
+-- MUST be exactly two rows:
+--   api_key_authn_probe   r  {ramos_app}  (key_hash = NULLIF(...) AND ...)  NULL
+--   api_key_tenant_scope  *  {-}          (tenant_id = ramos_tenant())      (tenant_id = ramos_tenant())
+```
+
+A count of `0` is the whole repair, stated as one number. `polcmd` of `r` is
+`SELECT`; `*` on the probe row would make the probed key writable and deletable
+from an unscoped connection — measured, it does. `{-}` is PUBLIC, correct for the
+tenant policy and wrong for the probe; an empty `polroles` on the probe row means
+it was granted to every role in the database. A `WITH CHECK` on the probe (a
+non-NULL last column) could admit a written row.
+
+`deploy/aws/README.md` §10a is the same check as a script that exits non-zero, and
+it is a numbered step in the runbook rather than an appendix.
+
 **Migrations keep the owning role.** `ramos.jobs.migrate` issues DDL, so run it
 with `ramos_owner`'s `DATABASE_URL`, not the application's:
 

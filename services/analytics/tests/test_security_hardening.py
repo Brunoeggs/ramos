@@ -722,17 +722,28 @@ test_the_api_key_table_is_covered_by_row_level_security = needs_db(
 @needs_db
 def test_a_scoped_query_with_no_predicate_sees_one_tenants_keys():
     """The property the migration buys: a future query that forgets its tenant
-    predicate is caught by the database rather than by review."""
+    predicate is caught by the database rather than by review.
+
+    The subject is found by asking each tenant *in its own scope*, not by an
+    unscoped `GROUP BY`. Migration 014 made that unscoped read return nothing, so
+    the old form would have found no row and skipped -- passing for ever, on a
+    database full of keys, while asserting nothing at all.
+    """
     from ramos.db.engine import session, unscoped_session
 
     with unscoped_session() as conn:
-        row = conn.execute(
-            "SELECT tenant_id, count(*) FROM api_key "
-            "GROUP BY tenant_id ORDER BY count(*) DESC LIMIT 1"
-        ).fetchone()
-    if row is None:
-        pytest.skip("no api keys stored")
-    with session(tenant_id=str(row[0])) as conn:
+        tenants = [str(t[0]) for t in conn.execute("SELECT id FROM tenant").fetchall()]
+
+    subject = None
+    for tenant_id in tenants:
+        with session(tenant_id=tenant_id) as conn:
+            if conn.execute("SELECT count(*) FROM api_key").fetchone()[0]:
+                subject = tenant_id
+                break
+    if subject is None:
+        pytest.skip("no api keys stored in any workspace")
+
+    with session(tenant_id=subject) as conn:
         distinct = conn.execute(
             "SELECT count(DISTINCT tenant_id) FROM api_key"
         ).fetchone()[0]

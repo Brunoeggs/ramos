@@ -24,7 +24,7 @@ from ramos.api import design as d
 from ramos.api.design import esc, icon
 from ramos.api.security import client_ip_of, csrf_for, request_id_of, require_principal
 from ramos.db import platform as store
-from ramos.db.engine import DatabaseNotConfigured, unscoped_session
+from ramos.db.engine import DatabaseNotConfigured, session, unscoped_session
 from ramos.deliverables.format import stamp
 from ramos.platform import credentials
 from ramos.platform.policy import (
@@ -605,7 +605,14 @@ def keys_screen(request: Request, error: str = "", done: str = "") -> Response:
     """
     who = require_principal(request)
     try:
-        with unscoped_session() as conn:
+        # SCOPED, not unscoped, and migration 014 is why. `api_key` now
+        # carries a strict `tenant_id = ramos_tenant()` policy, so on an
+        # unscoped connection this screen would read no keys, create none and
+        # revoke none -- silently, because a policy that matches nothing is
+        # not an error. The tenant is the caller's own, and the store
+        # functions still pass it in their own predicates: the policy is the
+        # backstop, not the filter.
+        with session(tenant_id=who.tenant_id) as conn:
             keys = store.list_api_keys(conn, who.tenant_id)
     except DatabaseNotConfigured as exc:
         return HTMLResponse(
@@ -756,7 +763,14 @@ async def create_key(request: Request) -> Response:
 
     issued = credentials.issue_api_key()
     try:
-        with unscoped_session() as conn:
+        # SCOPED, not unscoped, and migration 014 is why. `api_key` now
+        # carries a strict `tenant_id = ramos_tenant()` policy, so on an
+        # unscoped connection this screen would read no keys, create none and
+        # revoke none -- silently, because a policy that matches nothing is
+        # not an error. The tenant is the caller's own, and the store
+        # functions still pass it in their own predicates: the policy is the
+        # backstop, not the filter.
+        with session(tenant_id=who.tenant_id) as conn:
             key_id = store.create_api_key(
                 conn,
                 tenant_id=who.tenant_id,
@@ -822,7 +836,14 @@ async def create_key(request: Request) -> Response:
 def revoke_key(request: Request, key: str = Form("")) -> Response:
     who = require_principal(request)
     try:
-        with unscoped_session() as conn:
+        # SCOPED, not unscoped, and migration 014 is why. `api_key` now
+        # carries a strict `tenant_id = ramos_tenant()` policy, so on an
+        # unscoped connection this screen would read no keys, create none and
+        # revoke none -- silently, because a policy that matches nothing is
+        # not an error. The tenant is the caller's own, and the store
+        # functions still pass it in their own predicates: the policy is the
+        # backstop, not the filter.
+        with session(tenant_id=who.tenant_id) as conn:
             # Scoped in the UPDATE itself: a key id belonging to another workspace
             # matches nothing and is reported as not found, never as forbidden.
             removed = store.revoke_api_key(conn, key_id=key, tenant_id=who.tenant_id)

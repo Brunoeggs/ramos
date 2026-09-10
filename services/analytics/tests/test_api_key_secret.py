@@ -41,7 +41,8 @@ import pytest
 
 pytest.importorskip("fastapi", reason="fastapi not installed")
 
-from ramos.db.engine import unscoped_session  # noqa: E402
+from ramos.db import platform as pstore  # noqa: E402
+from ramos.db.engine import session, unscoped_session  # noqa: E402
 from ramos.platform import credentials as pcreds  # noqa: E402
 from ramos.platform.types import Role, Scope  # noqa: E402
 
@@ -182,6 +183,8 @@ def test_no_secret_reaches_the_audit_trail_or_the_database(workspace):
         secret = _secret_in(response.text)
         assert secret
 
+    # `audit_event` carries no row-level policy -- it is read in order to work
+    # out who is asking -- so the audit half stays unscoped.
     with unscoped_session() as conn:
         details = conn.execute(
             "SELECT detail::text FROM audit_event WHERE action = 'apikey.create'"
@@ -192,7 +195,14 @@ def test_no_secret_reaches_the_audit_trail_or_the_database(workspace):
             assert pcreds.API_KEY_PREFIX not in detail, (
                 "something key-shaped is in the audit detail"
             )
+        tenant = pstore.tenant_by_slug(conn, workspace)
+        assert tenant is not None
 
+    # The api_key half must be SCOPED. Migration 014 made the policy strict
+    # equality, so an unscoped connection reads no key rows at all -- and the
+    # `assert rows` below would then fail for a reason that has nothing to do
+    # with what this test is about.
+    with session(tenant_id=tenant.id) as conn:
         # The whole api_key row, every column, as text.
         rows = conn.execute(
             "SELECT to_jsonb(k)::text FROM api_key k"

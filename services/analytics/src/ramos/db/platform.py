@@ -527,6 +527,95 @@ def create_api_key(
     return str(row[0])
 
 
+#: The session setting migration 014's `api_key_authn_probe` policy reads.
+#:
+#: Held in one constant because three places have to agree on the spelling and a
+#: typo in any of them fails *open* in the direction that matters least and
+#: silently in the direction that matters most: a misspelt setter makes every key
+#: fail to authenticate, and a misspelt clear leaves a live probe on a connection
+#: that has moved on to ordinary work.
+AUTHN_PROBE_SETTING = "ramos.authn_probe"
+
+
+def _clear_authn_probe(conn: Any) -> None:
+    """Put the probe back to empty. Called from a `finally`, so it must not lie.
+
+    One case has to be reasoned about rather than handled: if the probed SELECT
+    itself failed, the transaction is aborted and no further statement can run on
+    it -- including this one. That is not a leak, and it is the one situation in
+    which the clear is redundant: `set_config(..., false)` is *transactional*
+    like any `SET`, so the ROLLBACK that an aborted transaction obliges the
+    caller to perform (`engine.session` and `engine.unscoped_session` both do it
+    in their own `except`) reverts the probe along with everything else.
+
+    So an aborted transaction is allowed through and anything else is re-raised.
+    Checked against `transaction_status` rather than assumed from the exception
+    type, because "the cleanup swallowed the error" is how a real failure to
+    clear would look exactly like this one.
+    """
+    try:
+        conn.execute(f"SELECT set_config('{AUTHN_PROBE_SETTING}', '', false)")
+    except Exception:
+        import psycopg
+
+        status = getattr(getattr(conn, "info", None), "transaction_status", None)
+        if status is not psycopg.pq.TransactionStatus.INERROR:
+            raise
+
+
+def locate_api_key_tenant(conn: Any, key_hash: str) -> str | None:
+    """Which workspace does this exact key hash belong to? Nothing else.
+
+    The authentication bootstrap, and the only thing in this module that reads
+    api_key without a tenant in scope. Migration 014 made the ordinary policy
+    strict `tenant_id = ramos_tenant()`, so an unscoped connection matches no
+    api_key row at all -- which is that migration's point, and which is why this
+    needs a way through.
+
+    THE WAY THROUGH IS A ONE-ROW WINDOW, NOT A PRIVILEGE. The hash goes into
+    `ramos.authn_probe`; 014's `api_key_authn_probe` policy is `FOR SELECT` only
+    and exposes exactly the live row whose `key_hash` equals it. No BYPASSRLS, no
+    SECURITY DEFINER, no second role: the connection is the same NOBYPASSRLS
+    application role it always was, and the row it can see is the row whose secret
+    the caller has just presented.
+
+    THE PROBE IS SET AND CLEARED AROUND ONE STATEMENT, and the `finally` is the
+    whole design. It is cleared before this function returns, so it is already
+    gone before `scope_connection`, before `load_api_key`, and before any other
+    work happens on this connection -- a live probe surviving into ordinary
+    application work would mean one foreign key row was visible alongside the
+    caller's own for the rest of the session.
+
+    WHAT IT DELIBERATELY DOES NOT RETURN: the key id, the hash, the prefix, the
+    owning user, the scopes, the name, or any timestamp. A uuid, or None. The row
+    the application actually uses is read afterwards by `load_api_key`, through
+    the ordinary tenant policy, on a connection this answer has scoped. Widening
+    this return value would put api_key metadata back on an unscoped connection
+    and undo 014.
+
+    Revocation and expiry are applied in the policy as well as here, so a revoked
+    or expired key does not even resolve to a workspace.
+    """
+    if not key_hash:
+        # Never install an empty probe. `NULLIF(..., '')` already makes an empty
+        # setting match nothing, so this is the second of two answers to the same
+        # question rather than the only one.
+        return None
+    try:
+        conn.execute(
+            f"SELECT set_config('{AUTHN_PROBE_SETTING}', %s, false)", (key_hash,)
+        )
+        # The predicate is written out even though the policy enforces it. The
+        # policy is the backstop; a query that relied on row-level security as its
+        # WHERE clause would be one edit away from returning a whole table.
+        row = conn.execute(
+            "SELECT k.tenant_id FROM api_key k WHERE k.key_hash = %s", (key_hash,)
+        ).fetchone()
+    finally:
+        _clear_authn_probe(conn)
+    return str(row[0]) if row and row[0] else None
+
+
 def load_api_key(conn: Any, key_hash: str) -> dict[str, Any] | None:
     """Resolve a key, with revocation and expiry applied in the query.
 
