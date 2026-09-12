@@ -475,6 +475,125 @@ def test_bootstrap_provisions_the_log_path_and_proves_the_agent_can_read_it() ->
     assert 'run_as_user": "root"' not in read("cloudwatch-agent.json")
 
 
+def test_the_bootstrap_header_does_not_read_as_safe_to_rerun_in_production() -> None:
+    """The runbook's no-rerun rule has to survive the artifact boundary.
+
+    `deploy/aws/README.md` carries the rule and the targeted alternative, and it
+    is deliberately NOT in the canonical EC2 path list -- it is an operator
+    document read on the workstation. `bootstrap.sh` IS shipped. So on the
+    instance the only thing an operator has to hand said, in full:
+
+        It is idempotent: every step checks before acting, so a re-run after a
+        fixed failure resumes rather than duplicating.
+
+    True, and about a half-provisioned host. Read alone on a live one it is an
+    invitation to replay a script that reinstalls packages, rewrites unit files
+    and restarts every service -- which is exactly what the runbook forbids, in
+    a file that is not there to forbid it.
+
+    ASSERTED SEMANTICALLY, NOT AGAINST ONE PARAGRAPH. Pinning the wording would
+    fail on any rewrite and prove nothing about meaning. What has to hold is
+    that the header states both halves: what the script IS for, and that it is
+    not for replaying on an existing production instance.
+    """
+    script = read("bootstrap.sh")
+    header = script[: script.index("set -euo pipefail")]
+    prose = " ".join(
+        line.lstrip("#").strip() for line in header.splitlines() if line.startswith("#")
+    )
+    lowered = prose.lower()
+
+    # The claim itself stays. It is true, and it is what makes resuming a failed
+    # first run safe; the defect was that it stood alone.
+    assert "idempotent" in lowered, "the idempotency note was removed rather than qualified"
+
+    # EVERY CHECK BELOW REQUIRES CO-OCCURRENCE IN ONE SENTENCE, and two of them
+    # did not at first. A bare `resum|interrupted` search passed on the original
+    # "a re-run after a fixed failure resumes rather than duplicating" -- the very
+    # sentence being qualified -- and a bare "readme.md" search passed on two
+    # unrelated mentions elsewhere in the header. Both negative controls slipped
+    # through until the assertions were tied to the sentence that has to carry
+    # the meaning.
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", prose) if s.strip()]
+
+    # (1) what it IS for: first provisioning, and resuming an interrupted one.
+    assert re.search(r"(first|initial) provisioning", lowered), (
+        "the header does not say the script is for FIRST provisioning"
+    )
+    assert re.search(r"fresh or replacement|fresh/replacement|replacement instance", lowered)
+    assert [
+        s for s in sentences
+        if re.search(r"\b(resum\w*|interrupted)\b", s, re.IGNORECASE)
+        and re.search(r"\b(first|initial)\b", s, re.IGNORECASE)
+    ], (
+        "no sentence ties resuming to an interrupted FIRST provisioning; "
+        "'resumes rather than duplicating' in the idempotency note is not that "
+        "statement, it is the claim being qualified"
+    )
+
+    # (2)+(3) what it is NOT for. One sentence has to carry a prohibition, a
+    # re-run verb and an existing-production subject together -- any of the
+    # three alone is satisfied by prose that means something else.
+    prohibitions = [
+        s for s in sentences
+        if re.search(r"\b(do not|don't|must not|never)\b", s, re.IGNORECASE)
+        and re.search(r"\b(re-?run|re-?play|replay|repeat)\w*\b", s, re.IGNORECASE)
+        and re.search(r"\b(production|existing|already provisioned|accepted)\b", s, re.IGNORECASE)
+    ]
+    assert prohibitions, (
+        "no sentence in the bootstrap header forbids replaying the whole script "
+        "on an existing production instance. README.md says so, but README.md "
+        "is not shipped in the EC2 artifact -- this file is."
+    )
+
+    # The qualification must come AFTER the claim it qualifies: an operator
+    # reads downward, and a warning above the sentence that prompts the mistake
+    # is a warning about something they have not read yet.
+    assert lowered.index("idempotent") < lowered.index(prohibitions[0].lower()[:40])
+
+    # (3) where to go instead. The pointer has to be IN the redirect, not merely
+    # somewhere in the header -- README.md is mentioned twice more for unrelated
+    # reasons, and a bare containment check passed with the redirect gutted.
+    assert [
+        s for s in sentences
+        if "readme.md" in s.lower()
+        and re.search(r"\b(instead|procedure|rollout|maintenance)\b", s, re.IGNORECASE)
+    ], (
+        "no sentence sends the operator to deploy/aws/README.md for the targeted "
+        "procedure; other mentions of the runbook in this header are not that"
+    )
+
+    # (4) what to do if it is not on the host.
+    assert "readme.md" in lowered, "the header does not point at the runbook"
+    assert re.search(r"not\s+(on this host|present|shipped)", lowered) and \
+        re.search(r"\bstop\b", lowered), (
+            "the header does not tell an operator to stop and obtain the runbook "
+            "when it is absent from the host"
+        )
+
+    # And the inverse must never reappear: an unconditional all-clear.
+    for unconditional in ("safe to re-run", "safe to rerun", "always safe",
+                          "re-run at any time", "rerun at any time"):
+        assert unconditional not in lowered, (
+            f"the header carries an unconditional {unconditional!r} claim"
+        )
+
+    # Comments only -- the requirement was explicitly not to add runtime gates
+    # that could break unattended first provisioning.
+    executable = "\n".join(
+        line for line in header.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    )
+    assert executable.strip() in ("", "#!/usr/bin/env bash"), (
+        f"the header gained executable statements: {executable!r}"
+    )
+    for interactive in ("read -p", "read -r -p", "RAMOS_CONFIRM", "--force",
+                        "Are you sure", "confirm"):
+        assert interactive not in script, (
+            f"{interactive!r} would break unattended first provisioning"
+        )
+
+
 def test_the_rsyslog_rule_is_scoped_to_this_deployments_units() -> None:
     """`/ramos/app` has to keep describing what is in it.
 

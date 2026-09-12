@@ -16,6 +16,39 @@
 # It is idempotent: every step checks before acting, so a re-run after a fixed
 # failure resumes rather than duplicating.
 #
+# ===========================================================================
+# WHAT "IDEMPOTENT" DOES AND DOES NOT LICENCE
+# ===========================================================================
+#
+# WHEN TO RUN THIS SCRIPT, and it is only these two:
+#
+#   1. FIRST PROVISIONING of a fresh or replacement instance.
+#   2. RESUMING AN INTERRUPTED FIRST PROVISIONING, after the underlying
+#      failure has been fixed. That is what the idempotency above is for.
+#
+# IT IS NOT A MAINTENANCE TOOL, and the sentence above is the reason this
+# warning has to sit next to it. "Idempotent" is a statement about what a
+# re-run does to a HALF-PROVISIONED host: it resumes instead of duplicating.
+# It is NOT a statement that replaying the whole script on an already
+# provisioned, accepted, traffic-serving production instance is a safe or
+# ordinary thing to do. It reinstalls packages, rewrites unit files, reinstalls
+# configuration and restarts services across the entire host -- a blast radius
+# no routine change earns, and one that a reader of that one line alone would
+# not expect.
+#
+# ON AN EXISTING PRODUCTION INSTANCE, DO NOT REPLAY THIS SCRIPT. Use the
+# targeted maintenance and rollout procedure in deploy/aws/README.md instead --
+# it exists precisely so that a change reaches a live host as the smallest
+# delta that carries it, and it names, per change, which files to install and
+# which services to reload.
+#
+# IF deploy/aws/README.md IS NOT ON THIS HOST, STOP. It is deliberately not
+# shipped in the EC2 artifact -- it is an operator document, read on the
+# workstation or in CloudShell, and its absence here is by design rather than a
+# missing file. Obtain the canonical runbook from the repository and follow it;
+# do not improvise a production change from this script because it is the only
+# thing to hand.
+#
 # WHAT IT DOES NOT DO, on purpose:
 #   - create the database roles          (needs the RDS master password)
 #   - write the SSM parameters           (needs the secrets)
