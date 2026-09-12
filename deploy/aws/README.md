@@ -1188,6 +1188,172 @@ curl -sSI https://ramos.yourfirm.com/login
 curl -sS -H 'Host: not-your-domain.com' https://ramos.yourfirm.com/login   # expect 421
 ```
 
+### 11b. BLOCKING MONITORING-ACCEPTANCE CHECK — run it once the app is up
+
+**Monitoring that is wired but not delivering looks exactly like monitoring that
+is fine.** Every defect this step exists to catch was live in production for the
+whole life of the first deployment, and every one of them was invisible from the
+template:
+
+| What was wrong | What it looked like |
+|---|---|
+| The disk alarm's dimensions did not match the metric the agent publishes | A `ramos-disk-nearly-full` alarm permanently in ALARM, on a volume at 13.97% |
+| The CloudWatch agent could not read either log file it was told to tail | A `/ramos/app` log group with **zero** streams |
+| The SNS email subscription did not exist | Four alarms wired to a topic with nobody on it |
+
+None of those fails a CloudFormation deploy. The stack reports CREATE_COMPLETE
+for all three. **So this check is the acceptance gate, and a failure here means
+the deployment is not finished.**
+
+```bash
+TOPIC=<AlarmTopicArn output>
+INSTANCE=<InstanceId output>
+
+# 1. The alarm topic has a CONFIRMED subscriber.
+#    Confirmed, not merely present: an email subscription sits in
+#    "PendingConfirmation" until somebody clicks the link, and an alarm wired to
+#    an unconfirmed topic delivers nothing.
+#
+#    OBSERVED ON THIS DEPLOYMENT, and worth stating precisely because it is the
+#    reason this is a check rather than a note: the template declares the
+#    subscription, AlarmEmail was supplied at stack creation, the topic exists
+#    and all four alarms reference it -- and the topic reported zero confirmed
+#    AND zero pending subscriptions. The subscription was simply absent. WHICH
+#    LIFECYCLE EVENT REMOVED OR PREVENTED IT HAS NOT BEEN ESTABLISHED; do not
+#    assume a cause from this file.
+#
+#    What matters operationally is that a stack update is not the repair. With
+#    the Subscription property unchanged, CloudFormation has nothing to act on.
+#    Re-subscribing, and confirming, is what creates it.
+aws sns get-topic-attributes --topic-arn "$TOPIC" \
+  --query 'Attributes.[SubscriptionsConfirmed,SubscriptionsPending]' --output text
+#    REQUIRE: first column >= 1. "0 1" means nobody has clicked yet; "0 0" means
+#    there is no subscription at all and one must be created:
+#    aws sns subscribe --topic-arn "$TOPIC" --protocol email --notification-endpoint <address>
+#    then click the link in the mail and re-run this command until it reads >= 1.
+
+# 2. The disk metric is published with the dimension set the alarm names.
+aws cloudwatch list-metrics --namespace ramos --metric-name disk_used_percent \
+  --query 'Metrics[].Dimensions' --output json
+#    REQUIRE: one entry is exactly [{"Name":"InstanceId",...},{"Name":"path","Value":"/"}]
+#    -- the rolled-up series the agent's aggregation_dimensions produces. If the
+#    only entries also carry "device" and "fstype", the agent is running an older
+#    config: re-run bootstrap.sh.
+
+# 3. No alarm is sitting in ALARM at acceptance time.
+aws cloudwatch describe-alarms --alarm-name-prefix ramos- --state-value ALARM \
+  --query 'MetricAlarms[].[AlarmName,StateReason]' --output text
+#    REQUIRE: empty. "No datapoints were received ... treated as [Breaching]"
+#    here is the dimension-mismatch defect, not a real shortage.
+
+# 4. The log group is actually receiving lines.
+aws logs describe-log-streams --log-group-name /ramos/app \
+  --query 'logStreams[].[logStreamName,lastIngestionTime]' --output text
+#    REQUIRE: at least one stream, with a recent lastIngestionTime.
+```
+
+And on the instance, the same question the agent answers with silence:
+
+```bash
+sudo -u cwagent test -r /var/log/ramos/app.log && echo "agent can read its log source"
+sudo tail -n 3 /opt/aws/amazon-cloudwatch-agent/logs/amazon-cloudwatch-agent.log
+#    "permission denied" here means the log path is broken however healthy the
+#    agent's systemd unit looks.
+```
+
+**If any of the four requirements is unmet, do not treat the deployment as
+complete.** The application will serve correctly and nobody will be told when it
+stops.
+
+#### Applying a monitoring change to an instance that is already running
+
+**Do NOT re-run `bootstrap.sh` on a provisioned production instance.** It is
+idempotent, and that is not the point: it installs units, rewrites `.env`
+handling, reinstalls packages and restarts services across the whole host, and a
+monitoring change earns none of that. A live host gets the smallest delta that
+carries the change, and nothing else.
+
+There are therefore two paths, and they are not interchangeable:
+
+| | Path |
+|---|---|
+| **Fresh or replacement instance** | `bootstrap.sh` does the whole provisioning, monitoring included. Nothing extra to do. |
+| **Existing production instance** | The four files below, and a reload of the two services that read them. |
+
+The delta is exactly what the monitoring repair added — nothing from the rest of
+`bootstrap.sh` applies:
+
+```bash
+sudo -i
+REPO=/opt/ramos          # the extracted artifact, already updated
+
+# 0. ROLLBACK POINT FIRST. Without this copy there is nothing to go back to.
+cp -a /opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json \
+      /root/amazon-cloudwatch-agent.json.bak
+
+# 1. The directory the agent is given read access through.
+install -d -o syslog -g cwagent -m 0750 /var/log/ramos
+
+# 2 + 3. The rsyslog rule and its rotation. Copy them out of the updated
+#        bootstrap.sh rather than retyping: it is the only source for both.
+#        The heredocs are marked RSYSLOG and LOGROTATE.
+sed -n "/^cat > \/etc\/rsyslog.d\/49-ramos.conf <<'RSYSLOG'$/,/^RSYSLOG$/p" \
+    "$REPO/deploy/aws/bootstrap.sh" | sed '1d;$d' > /etc/rsyslog.d/49-ramos.conf
+sed -n "/^cat > \/etc\/logrotate.d\/ramos <<'LOGROTATE'$/,/^LOGROTATE$/p" \
+    "$REPO/deploy/aws/bootstrap.sh" | sed '1d;$d' > /etc/logrotate.d/ramos
+chmod 0644 /etc/rsyslog.d/49-ramos.conf /etc/logrotate.d/ramos
+
+rsyslogd -N1                       # MUST pass before restarting anything
+systemctl restart rsyslog
+logrotate --debug /etc/logrotate.d/ramos   # parse check; --debug changes nothing
+
+# 4. The agent's configuration. fetch-config restarts the agent itself.
+install -m 0644 "$REPO/deploy/aws/cloudwatch-agent.json" \
+    /opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json
+/opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl \
+    -a fetch-config -m ec2 -s \
+    -c file:/opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json
+
+# 5. The same proof bootstrap.sh makes, asked as the user that has to answer it.
+logger -t ramos "monitoring rollout: verifying the rsyslog -> agent log path"
+sleep 3
+sudo -u cwagent test -x /var/log/ramos       && echo "dir  OK"
+sudo -u cwagent test -r /var/log/ramos/app.log && echo "file OK"
+tail -n 3 /opt/aws/amazon-cloudwatch-agent/logs/amazon-cloudwatch-agent.log
+```
+
+Then run checks 1–4 of step 11b above. The disk alarm needs two 300-second
+periods of real data before it leaves ALARM; do not judge it sooner.
+
+**`ramos.service` is NOT restarted, and does not need to be.** Nothing in this
+repair touches the unit — the application still writes to the journal exactly as
+before. rsyslog reads *from* the journal, so changing where rsyslog files those
+lines is invisible to the producer, and rsyslog resumes from its journal cursor
+after a restart. The only services that stop and start are `rsyslog` and
+`amazon-cloudwatch-agent`. Restarting Ramos would drop in-flight requests to buy
+nothing.
+
+**Rollback**, if the change makes something worse:
+
+```bash
+rm -f /etc/rsyslog.d/49-ramos.conf /etc/logrotate.d/ramos
+systemctl restart rsyslog
+cp -a /root/amazon-cloudwatch-agent.json.bak \
+      /opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json
+/opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl \
+    -a fetch-config -m ec2 -s \
+    -c file:/opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json
+# /var/log/ramos can stay; it is an empty 0750 directory owned by syslog:cwagent
+# and nothing else refers to it.
+```
+
+**Know what rolling back returns you to**, because it is not a safe default: the
+previous state is the one where `/ramos/app` receives nothing and the disk alarm
+sits permanently in ALARM. Roll back only if this change has broken something
+that was working — rsyslog failing to start, the agent refusing the config —
+not because monitoring is still imperfect afterwards. Ramos itself is unaffected
+either way.
+
 ### 11a. Reaching the application before the tunnel — and afterwards
 
 **SSM Session Manager port forwarding.** This is NOT a workaround for the wait

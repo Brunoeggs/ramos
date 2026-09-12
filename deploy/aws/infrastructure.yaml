@@ -1046,20 +1046,37 @@ Resources:
         itself the thing worth knowing about.
       Namespace: !Ref ProjectName
       MetricName: disk_used_percent
-      # WITHOUT THESE THE ALARM IS PERMANENTLY IN ALARM.
+      # A CLOUDWATCH ALARM MATCHES A DIMENSION SET EXACTLY -- NOT A SUBSET.
       #
-      # A CloudWatch alarm with no Dimensions binds to the zero-dimension
-      # signature of the metric name, which the agent never publishes -- it
-      # emits InstanceId (append_dimensions) plus the disk plugin's own path.
-      # No data point ever arrives, TreatMissingData: breaching fires on the
-      # first evaluation, and it never clears. A "disk nearly full" email that
-      # arrives every day from day one is one nobody reads on the day the disk
-      # is actually full.
+      # This pair is a contract with deploy/aws/cloudwatch-agent.json, and the
+      # note that used to stand here got the other side of it wrong. It said the
+      # agent emits "InstanceId plus the disk plugin's own path". The disk plugin
+      # emits `path`, `device` AND `fstype`, so the real signature in production
+      # was {InstanceId, path, device=nvme0n1p1, fstype=ext4}. A {InstanceId,
+      # path} alarm matches none of it, no datapoint ever arrived, and
+      # TreatMissingData: breaching fired on the first evaluation and never
+      # cleared -- confirmed live as "No datapoints were received for 2 periods
+      # and 2 missing datapoints were treated as [Breaching]" while the volume
+      # sat at 13.97%. A "disk nearly full" alert that has been shouting since
+      # day one is one nobody reads on the day the disk is actually full.
       #
-      # Verify against a real agent before trusting it: the disk plugin's
-      # dimension set varies with the config, and the alarm must match it
-      # exactly. `aws cloudwatch list-metrics --namespace ramos` shows what is
-      # really being published.
+      # THESE TWO STAY, AND THE AGENT WAS CHANGED TO EMIT THEM. The agent config
+      # now carries `"aggregation_dimensions": [["InstanceId"],
+      # ["InstanceId","path"]]`, which publishes a rolled-up series whose
+      # dimension set is exactly this pair, and `"drop_device": true`, which
+      # keeps the volatile device name out of the detailed series too.
+      #
+      # Naming device and fstype here instead would have worked today and broken
+      # on replacement: the device is nvme0n1p1 on a Nitro instance and xvda1 on
+      # an older one, and fstype follows the AMI. `path` is a mount point -- a
+      # property of the filesystem layout, not of the hardware -- and InstanceId
+      # is !Ref'd, so CloudFormation re-points this alarm whenever the instance
+      # is replaced. Neither can drift out from under the alarm.
+      #
+      # Still verify after deploying rather than trusting this comment, which is
+      # the lesson the previous one did not survive:
+      # `aws cloudwatch list-metrics --namespace ramos` prints what is really
+      # being published. README.md step 11b makes that a blocking check.
       Dimensions:
         - {Name: InstanceId, Value: !Ref AppInstance}
         - {Name: path, Value: "/"}

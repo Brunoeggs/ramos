@@ -289,6 +289,105 @@ if ! dpkg -l amazon-cloudwatch-agent 2>/dev/null | grep -q '^ii'; then
     dpkg -i -E /tmp/cwa.deb
     rm -f /tmp/cwa.deb
 fi
+# ------------------------------------------------------ the log cwagent reads
+#
+# THE AGENT COULD NOT READ A SINGLE LOG FILE IN PRODUCTION, and the check that
+# used to stand here could not see it. It asked whether /var/log/syslog exists
+# and is non-empty. It does and it is. The question that mattered was whether
+# the unprivileged `cwagent` user can READ it, and it cannot:
+#
+#   /var/log/syslog                       0640 syslog:adm  -- cwagent is not in adm
+#   /var/log/amazon/ssm/                  0700 root:root   -- cwagent cannot traverse
+#
+# so /ramos/app had zero log streams for the life of the deployment while the
+# agent's own log repeated "Failed to tail file /var/log/syslog: permission
+# denied". Exactly the icacls failure this script is full of warnings about: the
+# check asked a weaker question than the one that decided the outcome.
+#
+# THE REPAIR IS NOT TO WIDEN THOSE. Adding cwagent to `adm` would buy one file
+# by granting a daemon read of auth.log and every other adm-group log on the
+# host; chmod on /var/log/amazon fights the SSM agent's own design and would be
+# undone by its next package update. Instead rsyslog -- which already receives
+# every journal line, which is how ramos.service's output reaches
+# /var/log/syslog today -- writes the lines this deployment actually wants into
+# ONE file whose group is cwagent. The agent reads that and nothing else.
+install -d -o syslog -g cwagent -m 0750 /var/log/ramos
+
+cat > /etc/rsyslog.d/49-ramos.conf <<'RSYSLOG'
+# Ramos -> CloudWatch. Installed by deploy/aws/bootstrap.sh; the reasoning is in
+# deploy/aws/cloudwatch-agent.md. Edit it there, not here: this file is
+# overwritten on every bootstrap run.
+#
+# fileGroup=cwagent is the whole point. It gives the CloudWatch agent read
+# access to this one file instead of putting it in `adm`, which would grant it
+# every other log on the host including auth.log.
+#
+# No `stop`: these lines still reach /var/log/syslog exactly as before, so
+# nothing about the host's own logging changes.
+#
+# THE THIRD CLAUSE IS NARROW ON PURPOSE. What it is for is the one thing the
+# first two cannot show: why the application STOPPED. ramos.service runs under
+# MemoryMax=1500M, and when the kernel OOM-kills a worker the line comes from
+# `kernel`, and systemd's "a process of this unit has been killed by the OOM
+# killer" comes from `systemd` -- neither carries the `ramos` identifier, so
+# without this the log group would show the application going quiet and never
+# say why.
+#
+# It matches on the UNIT NAMES rather than on severity. An earlier draft took
+# every message of severity err-or-higher from any facility, which would have
+# swept unrelated daemon failures -- cron, apt, sshd -- into a log group called
+# /ramos/app. Breadth is not the goal; explaining a Ramos failure is, and a
+# group whose name stops describing its contents is the defect this repair is
+# also fixing.
+if ($programname == "ramos")
+   or ($programname == "cloudflared")
+   or (($programname == "systemd" or $programname == "kernel")
+       and ($msg contains "ramos.service"
+            or $msg contains "ramos-secrets.service"
+            or $msg contains "cloudflared.service"))
+then {
+    action(type="omfile"
+           file="/var/log/ramos/app.log"
+           fileOwner="syslog"
+           fileGroup="cwagent"
+           fileCreateMode="0640"
+           dirCreateMode="0750")
+}
+RSYSLOG
+
+# Why matching the unit name catches an OOM rather than missing it: a
+# MemoryMax= breach is a CGROUP OOM, and the kernel's line names the victim's
+# cgroup -- `oom_memcg=/system.slice/ramos.service`, `task_memcg=...` -- so
+# "ramos.service" is in the message text. A host-wide OOM names the victim's
+# cgroup in `task_memcg` for the same reason. ramos-secrets.service is included
+# because a failure there is why Ramos would not start at all.
+
+cat > /etc/logrotate.d/ramos <<'LOGROTATE'
+/var/log/ramos/app.log {
+    daily
+    rotate 7
+    missingok
+    notifempty
+    compress
+    delaycompress
+    # `create` NAMES THE GROUP, and it has to. Without it the first rotation
+    # recreates the file from rsyslog's defaults as 0640 syslog:adm, the agent
+    # loses access at midnight on day one, and the only symptom is a log group
+    # that stops updating.
+    create 0640 syslog cwagent
+    sharedscripts
+    postrotate
+        /usr/lib/rsyslog/rsyslog-rotate 2>/dev/null || systemctl kill -s HUP rsyslog.service
+    endscript
+}
+LOGROTATE
+
+rsyslogd -N1 >/dev/null 2>&1 \
+    || die "the rsyslog drop-in is invalid; check it with: rsyslogd -N1"
+systemctl restart rsyslog
+systemctl is-active --quiet rsyslog \
+    || die "rsyslog is not running, so no logs reach CloudWatch: systemctl status rsyslog"
+
 install -m 0644 "$REPO/deploy/aws/cloudwatch-agent.json" \
     /opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json
 /opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl \
@@ -302,12 +401,31 @@ install -m 0644 "$REPO/deploy/aws/cloudwatch-agent.json" \
 systemctl is-active --quiet amazon-cloudwatch-agent \
     || die "the CloudWatch agent is not running: journalctl -u amazon-cloudwatch-agent"
 
-# And the log source has to exist, or the agent tails nothing forever. Ubuntu
-# forwards journald to rsyslog by default; if that has been turned off, this
-# config ships no application logs at all and says so nowhere.
-[ -s /var/log/syslog ] \
-    || die "/var/log/syslog is missing or empty -- rsyslog is not running, so no logs will reach CloudWatch"
-ok "agent is running; /var/log/syslog and disk metrics are shipping"
+# And the log source has to exist AND BE READABLE BY THE AGENT. The check this
+# replaced tested only the first half, against /var/log/syslog, and passed for
+# the whole life of a deployment whose log group never received a single line.
+#
+# One marker line, then read the file back as cwagent itself. Both halves are
+# needed: rsyslog may be running and never have matched the rule, or may have
+# written a file the agent cannot open.
+logger -t ramos "bootstrap: verifying the rsyslog -> CloudWatch agent log path"
+for _ in $(seq 1 20); do
+    [ -s /var/log/ramos/app.log ] && break
+    sleep 0.5
+done
+[ -s /var/log/ramos/app.log ] \
+    || die "rsyslog wrote nothing to /var/log/ramos/app.log. journald->rsyslog forwarding may be off: systemctl status rsyslog; journalctl -t ramos -n 5"
+
+# THE QUESTION THE OLD CHECK DID NOT ASK. Not "does the file exist" but "can the
+# user that will tail it open it". `sudo -u` runs the binary directly rather
+# than through a login shell, so cwagent's nologin shell does not matter -- the
+# same form this script already uses to prove the ramos user CANNOT read the
+# backup directory.
+sudo -u cwagent test -x /var/log/ramos \
+    || die "the cwagent user cannot traverse /var/log/ramos; the agent will tail nothing"
+sudo -u cwagent test -r /var/log/ramos/app.log \
+    || die "the cwagent user cannot read /var/log/ramos/app.log; the agent will tail nothing"
+ok "agent is running; cwagent can read /var/log/ramos/app.log; disk and memory metrics are shipping"
 
 # ---------------------------------------------------------------- done
 cat <<EOF

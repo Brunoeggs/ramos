@@ -250,16 +250,368 @@ def test_neither_security_group_references_the_other_directly(referenced: dict) 
     )
 
 
+def _agent_config() -> dict:
+    return json.loads((DEPLOY / "cloudwatch-agent.json").read_text(encoding="utf-8"))
+
+
 def test_the_disk_alarm_watches_a_metric_that_is_published(template: dict) -> None:
-    """An alarm with no Dimensions binds to the zero-dimension signature of the
-    metric name, which the agent never publishes. With TreatMissingData:
-    breaching -- chosen deliberately -- it fires on the first evaluation and
-    never clears. A daily false alarm is one nobody reads on the day it is real.
+    """REGRESSION, AND IT WAS LIVE IN PRODUCTION FOR A WHOLE DEPLOYMENT.
+
+    A CloudWatch alarm matches a dimension set EXACTLY, never a subset. The
+    alarm named {InstanceId, path}; the disk plugin emits path, device AND
+    fstype, so the published signature was {InstanceId, path=/,
+    device=nvme0n1p1, fstype=ext4}. Nothing matched, no datapoint ever arrived,
+    and `TreatMissingData: breaching` -- chosen deliberately, to catch an agent
+    that stops reporting -- fired on the first evaluation and never cleared. The
+    volume was at 13.97% and the alarm had been shouting since day one.
+
+    THE OLD VERSION OF THIS TEST PASSED THROUGHOUT. It asserted that Dimensions
+    exists and contains InstanceId, which was true of the broken alarm and is
+    true of the fixed one, so it could not tell them apart. The defect is a
+    CONTRACT BETWEEN TWO FILES, so the assertion has to read both of them: the
+    alarm's dimension set must be one the agent is configured to publish.
     """
     alarm = template["Resources"]["AlarmDiskSpace"]["Properties"]
     assert "Dimensions" in alarm, "the disk alarm would sit permanently in ALARM"
-    names = {d["Name"] for d in alarm["Dimensions"]}
-    assert "InstanceId" in names
+    named = {d["Name"] for d in alarm["Dimensions"]}
+
+    metrics = _agent_config()["metrics"]
+    published = [set(group) for group in metrics.get("aggregation_dimensions", [])]
+
+    assert named in published, (
+        f"AlarmDiskSpace names dimensions {sorted(named)}, which the CloudWatch "
+        f"agent does not publish. Its aggregation_dimensions produce "
+        f"{[sorted(p) for p in published]}, and its detailed disk series also "
+        f"carries device/fstype. An alarm matches a dimension set exactly, so "
+        f"this alarm would receive no datapoints and sit permanently in ALARM."
+    )
+    # The pair itself, spelled out: path is a mount point and survives instance
+    # replacement; device and fstype do not and must stay out of the alarm.
+    assert named == {"InstanceId", "path"}, sorted(named)
+    assert {d["Name"]: d["Value"] for d in alarm["Dimensions"]}.get("path") == "/"
+    assert "device" not in named and "fstype" not in named, (
+        "device is nvme0n1p1 on a Nitro instance and xvda1 on an older family, "
+        "and fstype follows the AMI -- naming either here works until the "
+        "instance is replaced"
+    )
+
+
+def test_the_alarm_and_the_agent_agree_on_the_namespace(template: dict) -> None:
+    """The other half of the same contract, and it is easy to miss.
+
+    The alarm's Namespace is `!Ref ProjectName`; the agent's is the literal
+    string "ramos". They agree only because ProjectName defaults to "ramos".
+    Change that default and the alarm watches a namespace nothing publishes to
+    -- the same permanently-ALARM failure as the dimension mismatch, arriving
+    from a parameter that looks unrelated.
+    """
+    agent_namespace = _agent_config()["metrics"]["namespace"]
+    project_default = template["Parameters"]["ProjectName"]["Default"]
+    assert agent_namespace == project_default, (
+        f"the agent publishes to namespace {agent_namespace!r} but the alarms "
+        f"watch !Ref ProjectName, which defaults to {project_default!r}"
+    )
+    # The alarm must not hardcode a namespace of its own either.
+    assert template["Resources"]["AlarmDiskSpace"]["Properties"]["Namespace"] is None, (
+        "Namespace should stay !Ref ProjectName -- the fixture flattens "
+        "intrinsics to None, so a literal string here means it was hardcoded"
+    )
+
+
+def test_memory_metrics_survive_the_disk_aggregation() -> None:
+    """`aggregation_dimensions` was added for the disk alarm; memory must not be
+    collateral damage.
+
+    mem_used_percent carries only InstanceId -- it has no `path` -- so it
+    matches the ["InstanceId","path"] set not at all. ["InstanceId"] is listed
+    alongside it deliberately, so that memory keeps a roll-up whichever way the
+    agent treats aggregation: if aggregated series are published IN ADDITION to
+    the detailed ones, this is a harmless duplicate; if they REPLACE them, it is
+    the only thing keeping the memory metric alive. Listing it costs one extra
+    disk series and removes the need to be certain which.
+    """
+    metrics = _agent_config()["metrics"]
+    assert "mem" in metrics["metrics_collected"], "the memory metric was dropped"
+    groups = [set(g) for g in metrics["aggregation_dimensions"]]
+    assert {"InstanceId"} in groups, (
+        "mem_used_percent has only the InstanceId dimension. Without an "
+        "['InstanceId'] aggregation set it matches none of them, and whether it "
+        "survives then depends on an agent behaviour this repository cannot "
+        "verify without AWS."
+    )
+
+
+def test_the_agent_keeps_the_volatile_disk_dimensions_out() -> None:
+    """`drop_device` is the other half of the contract above.
+
+    Without it the detailed series still carries a device name that changes with
+    the instance family, which is what made the original alarm impossible to
+    write correctly by hand.
+    """
+    disk = _agent_config()["metrics"]["metrics_collected"]["disk"]
+    assert disk.get("drop_device") is True
+    assert disk.get("resources") == ["/"], (
+        "the alarm names path=/ only; collecting other filesystems publishes "
+        "series nothing watches"
+    )
+
+
+def test_the_disk_alarm_does_not_evaluate_faster_than_the_agent_reports(
+    template: dict,
+) -> None:
+    """An alarm whose period is shorter than the publishing interval sees gaps,
+    and with `TreatMissingData: breaching` every gap is an alert.
+
+    READ FROM THE PARSED TEMPLATE, NOT THE TEXT, and that is not a style
+    preference. The first version of this test searched the raw YAML for
+    `AlarmDiskSpace:.*?TreatMissingData:\\s*(\\w+)` -- and the explanatory
+    comment above the alarm quotes the string `TreatMissingData: breaching`
+    while describing the outage, so the non-greedy match stopped on the PROSE
+    and reported `breaching` no matter what the directive said. A negative
+    control that flipped the real directive to `notBreaching` passed. It is the
+    same assert-on-a-comment failure the rest of this file keeps finding, one
+    level in.
+    """
+    alarm = template["Resources"]["AlarmDiskSpace"]["Properties"]
+    interval = (
+        _agent_config()["metrics"]["metrics_collected"]["disk"]
+        ["metrics_collection_interval"]
+    )
+
+    assert alarm["TreatMissingData"] == "breaching", (
+        "TreatMissingData: breaching is deliberate -- an agent that stopped "
+        "reporting is itself the thing worth knowing about, and it is half of "
+        "what this alarm is for"
+    )
+    assert int(alarm["Period"]) >= interval, (
+        f"alarm period {alarm['Period']}s is shorter than the agent's "
+        f"{interval}s disk interval; every gap between datapoints would alert"
+    )
+    assert int(alarm["Threshold"]) == 85
+    assert alarm["ComparisonOperator"] == "GreaterThanThreshold"
+    assert alarm["Statistic"] == "Maximum"
+
+
+# --------------------------------------------------- the agent's log source
+
+
+def test_the_agent_only_tails_files_it_has_permission_to_read() -> None:
+    """REGRESSION. `/ramos/app` had ZERO log streams in production.
+
+    The agent was told to tail two files it could not open:
+
+        /var/log/syslog                       0640 syslog:adm, cwagent not in adm
+        /var/log/amazon/ssm/...agent.log      parents are 0700 root:root
+
+    and said so once per retry in its own log -- "Failed to tail file
+    /var/log/syslog: permission denied" -- where nothing was reading. The unit
+    was active, the config was schema-valid, the stack was CREATE_COMPLETE.
+
+    The repair is a dedicated rsyslog-written file whose GROUP is cwagent, not
+    wider permissions on the host's own logs. This test pins the source list to
+    that decision: a future edit that points the agent back at an adm-group or
+    root-only path fails here rather than in six months of silence.
+    """
+    collect = _agent_config()["logs"]["logs_collected"]["files"]["collect_list"]
+    paths = [entry["file_path"] for entry in collect]
+    assert paths, "the agent collects no logs at all"
+
+    for path in paths:
+        assert path.startswith("/var/log/ramos/"), (
+            f"{path} is not under /var/log/ramos, the one directory bootstrap.sh "
+            f"gives the cwagent group. /var/log/syslog is 0640 syslog:adm and "
+            f"/var/log/amazon/ssm is 0700 root:root -- the agent cannot read "
+            f"either, and widening them is not the repair."
+        )
+    for forbidden in ("/var/log/syslog", "/var/log/auth.log",
+                      "/var/log/amazon/ssm/amazon-ssm-agent.log"):
+        assert forbidden not in paths, f"{forbidden} is unreadable by cwagent"
+
+    # The group name still has to describe what is in it.
+    groups = {entry["log_group_name"] for entry in collect}
+    assert groups == {"/ramos/app"}, groups
+    assert {e["retention_in_days"] for e in collect} == {30}
+
+
+def test_bootstrap_provisions_the_log_path_and_proves_the_agent_can_read_it() -> None:
+    """The check this replaces asked a weaker question than the one that decided
+    the outcome -- exactly the icacls failure the script is full of warnings
+    about. `[ -s /var/log/syslog ]` was true on a host shipping no logs at all.
+
+    What has to be asserted is the whole chain: the directory exists with the
+    cwagent group, rsyslog is told to write it with that group, logrotate
+    RECREATES it with that group, and the script reads the result back AS
+    cwagent rather than as root.
+    """
+    script = read("bootstrap.sh")
+
+    assert "install -d -o syslog -g cwagent -m 0750 /var/log/ramos" in script, (
+        "the log directory must be group-readable by the agent"
+    )
+    assert 'fileGroup="cwagent"' in script, "rsyslog must write the file to that group"
+    assert "create 0640 syslog cwagent" in script, (
+        "without the group on logrotate's `create`, the first rotation recreates "
+        "the file as syslog:adm and the agent goes silent at midnight on day one"
+    )
+    assert "sudo -u cwagent test -r /var/log/ramos/app.log" in script, (
+        "bootstrap must read the log back as cwagent; 'the file exists' is the "
+        "question that passed for a whole deployment that shipped nothing"
+    )
+    assert "sudo -u cwagent test -x /var/log/ramos" in script
+
+    # And it must no longer gate on the file it could never read.
+    executable = "\n".join(
+        line for line in script.splitlines() if not line.strip().startswith("#")
+    )
+    assert "[ -s /var/log/syslog ]" not in executable, (
+        "the old check is back; it passes on a host whose agent can read nothing"
+    )
+
+    # The host's permissions are not to be widened to make monitoring work.
+    for weakening in ("usermod -aG adm cwagent", "gpasswd -a cwagent adm",
+                      "chmod 777", "chmod o+r /var/log/syslog",
+                      "chmod 755 /var/log/amazon"):
+        assert weakening not in executable, f"bootstrap weakens the host: {weakening}"
+    assert 'run_as_user": "root"' not in read("cloudwatch-agent.json")
+
+
+def test_the_rsyslog_rule_is_scoped_to_this_deployments_units() -> None:
+    """`/ramos/app` has to keep describing what is in it.
+
+    The rule needs a third clause, because neither `ramos` nor `cloudflared`
+    carries the messages that explain why the application STOPPED: a
+    MemoryMax= breach is logged by `kernel` and by `systemd`, not by the unit
+    being killed. The question is how wide that clause is.
+
+    An earlier draft used `$syslogseverity <= 3` -- every err-or-higher message
+    from any facility -- which would have put cron, apt and sshd failures into a
+    log group named for the application. This pins the narrower selector:
+    systemd and kernel messages that NAME one of this deployment's units. A
+    cgroup OOM qualifies because the kernel's line carries
+    `oom_memcg=/system.slice/ramos.service`.
+    """
+    script = read("bootstrap.sh")
+    rule = script[script.index("cat > /etc/rsyslog.d/49-ramos.conf"):]
+    rule = rule[: rule.index("\nRSYSLOG\n")]
+    executable = "\n".join(
+        line for line in rule.splitlines() if not line.strip().startswith("#")
+    )
+
+    assert "$syslogseverity" not in executable, (
+        "a bare severity match sweeps unrelated host and daemon errors into "
+        "/ramos/app; scope the clause to this deployment's units instead"
+    )
+    assert '$programname == "ramos"' in executable
+    assert '$programname == "cloudflared"' in executable
+    for unit in ("ramos.service", "ramos-secrets.service", "cloudflared.service"):
+        assert f'$msg contains "{unit}"' in executable, (
+            f"the failure-context clause does not match {unit}; an OOM or a "
+            f"failed start would not be explained in the log group"
+        )
+    assert '$programname == "systemd"' in executable
+    assert '$programname == "kernel"' in executable
+    # Still no `stop`: the host's own logging must be unchanged by this.
+    assert "stop" not in executable.split("action(")[0]
+
+
+def test_the_alarm_topic_has_no_address_baked_into_source(template: dict) -> None:
+    """AlarmEmail is a required parameter with no default, and must stay that
+    way: a default would put somebody's address in version control, and an
+    empty one used to produce a CREATE_COMPLETE stack with no alarms at all."""
+    parameter = template["Parameters"]["AlarmEmail"]
+    assert "Default" not in parameter, (
+        "a default AlarmEmail either embeds an address in source or silently "
+        "deploys alarms nobody receives"
+    )
+    text = read("infrastructure.yaml")
+    addresses = re.findall(r"[\w.+-]+@[\w-]+\.[\w.]+", text)
+    assert not addresses, f"an email address is embedded in the template: {addresses}"
+
+
+def test_the_runbook_blocks_on_monitoring_that_is_wired_but_not_delivering() -> None:
+    """SNS IS NOT A SOURCE DEFECT AND THE TEMPLATE CANNOT FIX IT.
+
+    What is established: the template declares an email subscription, AlarmEmail
+    is a required parameter and was supplied at stack creation, the topic exists
+    and all four alarms reference it -- and the live topic reported zero
+    confirmed and zero pending subscriptions. The subscription is absent.
+
+    WHICH LIFECYCLE EVENT REMOVED OR PREVENTED IT IS NOT ESTABLISHED, and this
+    test does not assert one. It does not need to: the operational consequence
+    is the same either way, and it is that a stack update is not the repair.
+    With the Subscription property unchanged, CloudFormation has nothing to act
+    on; only re-subscribing and confirming creates it.
+
+    So nothing local can detect or repair this. What source can do is refuse to
+    call the deployment finished until an operator has checked, which is what
+    step 11b is -- alongside the two defects that were equally invisible to
+    CloudFormation: a permanently-ALARM alarm and an empty log group.
+    """
+    runbook = read("README.md")
+    assert "BLOCKING MONITORING-ACCEPTANCE CHECK" in runbook
+
+    for required in (
+        "aws sns get-topic-attributes",          # confirmed subscriber
+        "SubscriptionsConfirmed",
+        "aws cloudwatch list-metrics --namespace ramos",   # dimension set is real
+        "--state-value ALARM",                   # nothing stuck in ALARM
+        "aws logs describe-log-streams",         # the group is receiving
+        "sudo -u cwagent test -r /var/log/ramos/app.log",
+    ):
+        assert required in runbook, (
+            f"step 11b does not check: {required}"
+        )
+    assert "do not treat the deployment as" in runbook.lower()
+
+
+def test_the_runbook_does_not_send_an_operator_to_rerun_bootstrap_on_production() -> None:
+    """A standing operational rule, and a monitoring change is exactly the shape
+    of change that tempts somebody to break it.
+
+    `bootstrap.sh` is idempotent, which is not the point. It reinstalls packages,
+    rewrites unit files and restarts services across the whole host; a change to
+    two config files and two daemons earns none of that on a live instance
+    serving traffic. The runbook has to offer a delta for a running host, and it
+    has to be distinguishable from the fresh-instance path rather than left for
+    the operator to infer.
+    """
+    runbook = read("README.md")
+    section = runbook[runbook.index("Applying a monitoring change to an instance"):]
+    section = section[: section.index("### 11a.")]
+
+    assert "Do NOT re-run `bootstrap.sh` on a provisioned production instance"in section
+    assert "Fresh or replacement instance" in section and "Existing production instance" in section
+
+    # The delta itself has to be present, or the rule is an instruction with no
+    # alternative -- which is how rules get ignored.
+    for step in ("/etc/rsyslog.d/49-ramos.conf", "/etc/logrotate.d/ramos",
+                 "install -d -o syslog -g cwagent -m 0750 /var/log/ramos",
+                 "rsyslogd -N1", "amazon-cloudwatch-agent-ctl",
+                 "sudo -u cwagent test -r /var/log/ramos/app.log"):
+        assert step in section, f"the existing-instance delta omits: {step}"
+
+    # And it must say what it does NOT restart, because that is the risk an
+    # operator is weighing.
+    assert "`ramos.service` is NOT restarted" in section
+
+    # A rollback that has no restore point is not a rollback, and checking that
+    # the word ".bak" appears is not enough to tell the difference -- the
+    # restore command mentions it either way. Both halves, in order.
+    live = "/opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json"
+    backup = "/root/amazon-cloudwatch-agent.json.bak"
+    take = section.find(f"cp -a {live}")
+    restore = section.find(f"cp -a {backup}")
+    assert take != -1, (
+        "the rollout overwrites the agent config without copying it aside first; "
+        "the rollback below would have nothing to restore from"
+    )
+    assert restore != -1, "the rollback does not restore the saved agent config"
+    assert take < restore, "the backup must be taken before it is restored"
+    assert "Rollback" in section
+
+    # The stale HOME drop-in instruction must not reappear: it was removed from
+    # the instance and ramos.service carries the setting canonically.
+    assert "ramos.service.d" not in runbook and "home.conf" not in runbook
 
 
 def test_the_storage_parameter_cannot_exceed_the_autoscaling_ceiling(template: dict) -> None:
@@ -1166,10 +1518,17 @@ def test_the_cloudwatch_agent_config_has_no_comment_keys() -> None:
 
     # And the operational configuration the comments used to sit beside is
     # still here -- removing a comment must not quietly remove a log stream.
+    #
+    # THE SET CHANGED ONCE, DELIBERATELY, AND NOT BY LOSING ANYTHING. It was
+    # /var/log/syslog plus the SSM agent's log; the agent's own user could read
+    # neither, so the log group had zero streams for a whole deployment. Both
+    # were replaced by one rsyslog-written file whose group is cwagent. See
+    # `test_the_agent_only_tails_files_it_has_permission_to_read` for the
+    # permission reasoning; this assertion's job is unchanged -- an edit here
+    # must not silently drop a source.
     streams = config["logs"]["logs_collected"]["files"]["collect_list"]
     assert {e["file_path"] for e in streams} == {
-        "/var/log/syslog",
-        "/var/log/amazon/ssm/amazon-ssm-agent.log",
+        "/var/log/ramos/app.log",
     }, f"a log source was lost: {[e['file_path'] for e in streams]}"
     assert set(config["metrics"]["metrics_collected"]) == {"disk", "mem"}
     assert config["metrics"]["namespace"] == "ramos"
