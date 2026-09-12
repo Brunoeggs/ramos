@@ -879,6 +879,95 @@ def test_the_service_may_write_only_the_data_directory() -> None:
     assert "CapabilityBoundingSet=" in unit
 
 
+def test_home_points_at_a_directory_the_sandbox_can_read() -> None:
+    """REGRESSION, and the first production start died on it.
+
+    libpq resolves its default client-certificate path from `$HOME` before every
+    connection and tolerates that file being ABSENT but not UNREADABLE: a
+    missing file is ENOENT and it carries on, an unreadable one is EACCES and
+    the connection fails. The `ramos` user's passwd home is /home/ramos, which
+    does not exist, and ProtectHome=yes masks /home regardless -- so every
+    connection was refused with
+
+        /home/ramos/.postgresql/postgresql.crt: Permission denied
+
+    while RDS and TLS were entirely correct (the DSN pins sslmode=verify-full
+    and sslrootcert=/etc/ramos/rds-ca.pem, so no client certificate is wanted).
+
+    The repair is one Environment= line, and the three things it must not cost
+    are asserted beside it. Fixing this by creating /home/ramos, by dropping
+    ProtectHome, or by planting a client certificate would each satisfy a
+    narrower test than this one.
+
+    PARSED, NOT GREPPED. The unit explains all of the above in a comment, so the
+    words `HOME` and `/home/ramos` both appear in the file as prose -- a
+    containment check would pass on the explanation and the "no /home/ramos"
+    half would fail on it. Only executable directives are read.
+    """
+    unit = read("ramos.service")
+
+    section = None
+    directives: list[tuple[str, str, str]] = []  # (section, key, value)
+    for line in unit.splitlines():
+        stripped = line.strip()
+        header = re.match(r"^\[(\w+)\]$", stripped)
+        if header:
+            section = header.group(1)
+            continue
+        if stripped.startswith("#") or "=" not in stripped:
+            continue
+        key, value = stripped.split("=", 1)
+        directives.append((section or "", key.strip(), value.strip()))
+
+    service = [(k, v) for sec, k, v in directives if sec == "Service"]
+
+    home = [v for k, v in service if k == "Environment" and v.startswith("HOME=")]
+    assert home == ["HOME=/var/lib/ramos"], (
+        f"ramos.service must set Environment=HOME=/var/lib/ramos in [Service]; "
+        f"found {home}. Without it systemd derives $HOME from the passwd entry "
+        f"(/home/ramos), ProtectHome=yes makes it unreadable, and libpq refuses "
+        f"every database connection."
+    )
+
+    # The directory has to stay writable and the sandbox has to stay on, or the
+    # fix has been paid for with the thing it was protecting.
+    assert ("ReadWritePaths", "/var/lib/ramos") in service
+    assert ("ProtectHome", "yes") in service
+    assert ("ProtectSystem", "strict") in service
+    assert ("User", "ramos") in service and ("Group", "ramos") in service
+
+    # Ordering is load-bearing: systemd applies Environment= and EnvironmentFile=
+    # in the order written, so a HOME= appearing in production.env would win from
+    # above and restore the defect.
+    keys = [k for k, _ in service]
+    last_env_file = len(keys) - 1 - keys[::-1].index("EnvironmentFile")
+    home_at = next(
+        i for i, (k, v) in enumerate(service)
+        if k == "Environment" and v.startswith("HOME=")
+    )
+    assert home_at > last_env_file, (
+        "Environment=HOME= is written before the EnvironmentFile= lines, so a "
+        "HOME= in production.env or /run/ramos/env would silently override it"
+    )
+
+    # And nothing anywhere in the deployment may depend on /home/ramos again.
+    offenders = []
+    for path in sorted(DEPLOY.glob("*")):
+        if not path.is_file():
+            continue
+        executable = "\n".join(
+            line for line in path.read_text(encoding="utf-8").splitlines()
+            if not line.strip().startswith("#")
+        )
+        if "/home/ramos" in executable:
+            offenders.append(path.name)
+    assert not offenders, (
+        f"these reintroduce a /home/ramos dependency in executable content: "
+        f"{offenders}. The directory does not exist on the instance and "
+        f"ProtectHome=yes would hide it if it did."
+    )
+
+
 def test_secrets_are_fetched_by_a_separate_unit_ordered_first() -> None:
     """Not an ExecStartPre.
 

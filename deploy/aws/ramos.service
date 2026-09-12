@@ -56,6 +56,37 @@ WorkingDirectory=/opt/ramos
 EnvironmentFile=/etc/ramos/production.env
 EnvironmentFile=/run/ramos/env
 
+# HOME, and it is a sandbox repair rather than a convenience. The first
+# production start on EC2 died here, with an error about neither Ramos nor RDS:
+#
+#   connection to server ... failed:
+#   /home/ramos/.postgresql/postgresql.crt: Permission denied
+#
+# libpq resolves its DEFAULT CLIENT CERTIFICATE path from $HOME before every
+# connection, and it tolerates that file being ABSENT but not being
+# UNREADABLE -- a missing file is ENOENT and it carries on without a client
+# certificate, while an unreadable one is EACCES and it fails the connection
+# outright. The `ramos` user's passwd home is /home/ramos, which does not exist
+# on the instance, and ProtectHome=yes masks /home in any case. So the stat
+# returned EACCES rather than ENOENT and every connection was refused.
+#
+# TLS itself was correct throughout and is untouched: the DSN pins
+# sslmode=verify-full with sslrootcert=/etc/ramos/rds-ca.pem, so no client
+# certificate is wanted at all. The fix is to point HOME at a directory this
+# service can actually read, which turns the EACCES back into an ENOENT.
+# /var/lib/ramos is 0700 ramos:ramos (created and verified by bootstrap.sh) and
+# is the one path in ReadWritePaths below, so this needs no new directory, no
+# client certificate that nothing asks for, and no weakening of ProtectHome=yes
+# or ProtectSystem=strict. RAMOS_DATA_DIR is /var/lib/ramos/data, a level down,
+# so anything HOME-rooted lands beside the workbook directory rather than in it.
+#
+# AFTER the EnvironmentFile= lines on purpose. systemd applies Environment= and
+# EnvironmentFile= in the order they are written, so a HOME= that ever appeared
+# in production.env would silently win from above and put the defect straight
+# back -- with the same shape as the original: working TLS, correct database,
+# and a permission error nobody would look for here.
+Environment=HOME=/var/lib/ramos
+
 # --- the command -----------------------------------------------------------
 #
 # TWO WORKERS, not one, and not `--reload`.
