@@ -33,8 +33,7 @@
             "file_path": "/var/log/ramos/app.log",
             "log_group_name": "/ramos/app",
             "log_stream_name": "{instance_id}/app",
-            "timezone": "UTC",
-            "retention_in_days": 30
+            "timezone": "UTC"
           }
         ]
       }

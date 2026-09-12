@@ -111,6 +111,39 @@ The host's full `/var/log/syslog` is not shipped either. The severity clause
 above carries the part of it that matters for this deployment without the
 privilege grant that reading the whole file would need.
 
+### Who owns the log group — and why this file does not declare retention
+
+**CloudFormation owns the log group, its retention and its CMK. The agent only
+writes to it.** `infrastructure.yaml` creates `AppLogGroup` with
+`RetentionInDays: 30` and `KmsKeyId`, and the instance role deliberately does
+**not** carry `logs:CreateLogGroup` — the comment beside that statement, and
+§"IAM" of `README.md`, both already said so before this file did.
+
+This config therefore declares **no `retention_in_days`**, and that absence is
+the point rather than an oversight.
+
+It used to. The value was the same 30, so nothing was ever wrong with the
+number — what was wrong was the second owner. Declaring retention here makes the
+agent try to *manage* the group rather than write to it, and the first
+production rollout logged the consequence on a loop:
+
+```
+AccessDeniedException: not authorized to perform logs:DescribeLogGroups
+```
+
+Nothing broke: the stream was created, application log events and metrics
+uploaded, the corrected disk rollups published. The agent simply asked a
+question its role is not allowed to ask, forever, in its own log.
+
+**The fix is to stop asking, not to widen IAM.** Adding `logs:DescribeLogGroups`
+(and then, inevitably, `logs:PutRetentionPolicy`) would hand a runtime agent on
+an internet-adjacent instance the ability to inspect and re-time every log group
+under `/ramos/*` — to buy agreement on a number the stack already sets. If a
+future change appears to need those permissions, the question to ask first is
+why the agent is managing infrastructure it does not own.
+
+Retention changes in `infrastructure.yaml`. Nowhere else.
+
 ### Rotation is part of the permission, not separate from it
 
 `bootstrap.sh` also writes `/etc/logrotate.d/ramos`, and its `create 0640 syslog

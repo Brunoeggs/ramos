@@ -430,7 +430,150 @@ def test_the_agent_only_tails_files_it_has_permission_to_read() -> None:
     # The group name still has to describe what is in it.
     groups = {entry["log_group_name"] for entry in collect}
     assert groups == {"/ramos/app"}, groups
-    assert {e["retention_in_days"] for e in collect} == {30}
+
+    # RETENTION IS NOT DECLARED HERE, and this assertion was inverted rather
+    # than deleted. It used to require retention_in_days == 30 in this file,
+    # which is a second declaration of a value CloudFormation owns -- see
+    # `test_retention_is_owned_by_cloudformation_alone` for what that cost.
+    for entry in collect:
+        assert "retention_in_days" not in entry, (
+            "the agent declares retention for a log group the stack owns; that "
+            "makes it call logs:DescribeLogGroups, which its role deliberately "
+            "does not allow"
+        )
+
+
+def test_retention_is_owned_by_cloudformation_alone(template: dict) -> None:
+    """REGRESSION. One value, two owners, and the second one had no permission.
+
+    `AppLogGroup` is created by the stack with `RetentionInDays: 30` and a CMK,
+    and the instance role deliberately omits `logs:CreateLogGroup` -- the
+    template says so beside that statement and README.md says so again. The
+    agent config nonetheless declared `retention_in_days: 30`. The number
+    matched; the ownership did not. Declaring it makes the agent try to MANAGE
+    the group rather than write to it, and production logged the result on a
+    loop:
+
+        AccessDeniedException: not authorized to perform logs:DescribeLogGroups
+
+    Nothing broke -- streams were created, events and metrics uploaded. The
+    agent simply asked a question its role is not allowed to ask, for ever.
+
+    THE FIX IS TO STOP ASKING, NOT TO WIDEN IAM. This test pins both halves, so
+    that a future engineer who meets the AccessDenied cannot resolve it by
+    granting DescribeLogGroups (and then PutRetentionPolicy) to a runtime agent
+    on an internet-adjacent instance, to buy agreement on a number the stack
+    already sets.
+    """
+    group = template["Resources"]["AppLogGroup"]["Properties"]
+    assert group["RetentionInDays"] == 30, "CloudFormation must keep owning retention"
+    assert "KmsKeyId" in group, "the CMK on the log group must stay"
+
+    agent = _agent_config()
+    for entry in agent["logs"]["logs_collected"]["files"]["collect_list"]:
+        assert "retention_in_days" not in entry, (
+            "retention belongs to infrastructure.yaml; declaring it in the agent "
+            "config is what causes the logs:DescribeLogGroups AccessDenied"
+        )
+
+    # IAM must not have been broadened to make the redundant declaration work.
+    statements = template["Resources"]["InstanceRole"]["Properties"]["Policies"]
+    actions = {
+        action
+        for policy in statements
+        for statement in policy["PolicyDocument"]["Statement"]
+        for action in (statement["Action"] if isinstance(statement["Action"], list)
+                       else [statement["Action"]])
+    }
+    for forbidden in ("logs:DescribeLogGroups", "logs:PutRetentionPolicy",
+                      "logs:CreateLogGroup", "logs:DeleteLogGroup",
+                      "logs:DeleteRetentionPolicy"):
+        assert forbidden not in actions, (
+            f"{forbidden} was granted to the instance role. The agent does not "
+            f"own the log group; removing its retention declaration is the fix, "
+            f"not extending what it may do to infrastructure."
+        )
+    # The permissions it legitimately needs are still there.
+    assert {"logs:CreateLogStream", "logs:PutLogEvents"} <= actions
+
+
+def test_bootstrap_precreates_the_log_file_root_owns_the_group(template: dict) -> None:
+    """REGRESSION, and the defect is a privilege-drop race one file wide.
+
+    The drop-in asks rsyslog for `fileOwner="syslog" fileGroup="cwagent"`. For
+    the DIRECTORY root would honour that; for the FILE rsyslog does not, because
+    it has already dropped to syslog:syslog and a process running as syslog
+    cannot chown into a group it is not in. Production's first creation failed:
+
+        omfile: chown for file '/var/log/ramos/app.log' failed:
+        Operation not permitted
+
+    leaving `-rw-r----- syslog:syslog`, unreadable by cwagent -- with a correct
+    directory and a correct rotation contract on either side of it.
+
+    The asymmetry with logrotate is the tell and is why this survived review:
+    `create 0640 syslog cwagent` works because LOGROTATE RUNS AS ROOT. Only the
+    first creation is exposed, so every rotation afterwards is right.
+
+    So root must create the file. Asserted on the executable lines, in order,
+    and asserted NOT to truncate.
+    """
+    script = read("bootstrap.sh")
+    executable = "\n".join(
+        line for line in script.splitlines() if not line.strip().startswith("#")
+    )
+
+    # 1/2/3. it exists, with the right owner:group and mode.
+    assert "touch /var/log/ramos/app.log" in executable, (
+        "bootstrap does not pre-create the log file; rsyslog cannot chown it "
+        "into the cwagent group after dropping privileges"
+    )
+    assert "chown syslog:cwagent /var/log/ramos/app.log" in executable
+    assert "chmod 0640 /var/log/ramos/app.log" in executable
+
+    # 4. NON-DESTRUCTIVE. `install` would truncate a log that already has lines
+    #    in it, which an interrupted first provisioning can easily produce.
+    #
+    #    Scoped to the lines that actually touch app.log. A bare "truncate"
+    #    token over the whole script matched an unrelated error message about a
+    #    truncated CA certificate -- a false positive of exactly the kind these
+    #    assertions are supposed to avoid.
+    app_log_lines = [
+        line for line in executable.splitlines()
+        if "/var/log/ramos/app.log" in line
+    ]
+    assert app_log_lines, "nothing in the executable script names app.log"
+    for destructive in ("install ", "truncate", "rm ", "rm -f", "cp /dev/null",
+                        "> /var/log/ramos/app.log", ": >", "tee "):
+        offenders = [ln for ln in app_log_lines if destructive in ln]
+        assert not offenders, (
+            f"{destructive!r} discards an existing log; this step has to be "
+            f"idempotent across an interrupted first provisioning: {offenders}"
+        )
+
+    # 5. ORDERING. rsyslog must open a file that is already correct.
+    precreate = executable.index("touch /var/log/ramos/app.log")
+    chown = executable.index("chown syslog:cwagent /var/log/ramos/app.log")
+    chmod = executable.index("chmod 0640 /var/log/ramos/app.log")
+    restart = executable.index("systemctl restart rsyslog")
+    mkdir = executable.index("install -d -o syslog -g cwagent -m 0750 /var/log/ramos")
+    assert mkdir < precreate < chown < chmod < restart, (
+        "the file must be created and owned before rsyslog is restarted; "
+        f"indices mkdir={mkdir} touch={precreate} chown={chown} "
+        f"chmod={chmod} restart={restart}"
+    )
+
+    # 6. the rotation contract that already worked is untouched.
+    assert "create 0640 syslog cwagent" in executable, (
+        "logrotate must keep recreating the file with the cwagent group; it "
+        "runs as root, which is why that half was never broken"
+    )
+
+    # And no weakening crept in to make this easier.
+    for weakening in ("usermod -aG adm cwagent", "gpasswd -a cwagent adm",
+                      "usermod -aG cwagent syslog", "chmod 777", "chmod 0777",
+                      "chmod o+r /var/log/ramos"):
+        assert weakening not in executable, f"bootstrap weakens the host: {weakening}"
 
 
 def test_bootstrap_provisions_the_log_path_and_proves_the_agent_can_read_it() -> None:

@@ -346,6 +346,37 @@ fi
 # ONE file whose group is cwagent. The agent reads that and nothing else.
 install -d -o syslog -g cwagent -m 0750 /var/log/ramos
 
+# AND THE FILE ITSELF IS CREATED HERE, BY ROOT, NOT BY RSYSLOG.
+#
+# The `fileOwner`/`fileGroup` directives in the drop-in below look like they
+# handle this, and for the DIRECTORY they would. For the file they do not:
+# rsyslog drops privileges to syslog:syslog before that action ever runs, and a
+# process running as syslog cannot chown a file into a group it is not in. On
+# Ubuntu 24.04 production the first creation therefore failed with
+#
+#     omfile: chown for file '/var/log/ramos/app.log' failed:
+#     Operation not permitted
+#
+# leaving `-rw-r----- syslog:syslog`, which cwagent cannot read. The directory
+# was right, the rotation contract was right, and the one file the agent tails
+# was wrong.
+#
+# The asymmetry with logrotate is the whole lesson: `create 0640 syslog cwagent`
+# in /etc/logrotate.d/ramos works because LOGROTATE RUNS AS ROOT. Only the very
+# first creation is exposed, which is why every rotation afterwards is correct
+# and why this survived review -- the defect lives in a window one file wide and
+# one boot long.
+#
+# touch, not `install`: this must be idempotent across an interrupted first
+# provisioning, and `install` would truncate a log that already has lines in it.
+# touch creates an empty file when absent and changes nothing but the timestamp
+# when present; the chown/chmod then assert the ownership either way. Done
+# BEFORE `systemctl restart rsyslog` below, so rsyslog opens a file that is
+# already correct rather than trying to create one it cannot.
+touch /var/log/ramos/app.log
+chown syslog:cwagent /var/log/ramos/app.log
+chmod 0640 /var/log/ramos/app.log
+
 cat > /etc/rsyslog.d/49-ramos.conf <<'RSYSLOG'
 # Ramos -> CloudWatch. Installed by deploy/aws/bootstrap.sh; the reasoning is in
 # deploy/aws/cloudwatch-agent.md. Edit it there, not here: this file is
