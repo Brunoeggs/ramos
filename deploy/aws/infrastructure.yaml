@@ -758,6 +758,139 @@ Resources:
                 Condition:
                   StringEquals:
                     "cloudwatch:namespace": !Sub "${ProjectName}"
+        # ===================================================================
+        # THE BACKUP GRANT -- exactly what backup-logical.sh calls, and nothing
+        # that would let the instance read what it wrote.
+        #
+        # Traced from the script rather than assembled from what a backup
+        # "normally" needs. It makes three AWS calls against this bucket:
+        #
+        #   aws s3 cp <dump> s3://$BUCKET/$key --sse aws:kms   -> PutObject
+        #   aws s3api list-objects-v2 --bucket $BUCKET --prefix $key
+        #                                                      -> ListBucket
+        #   (the KMS calls S3 makes on the caller's behalf for the first)
+        #
+        # There is no fourth. In particular it never reads an object back: the
+        # upload is confirmed by comparing the SIZE returned by list-objects-v2
+        # against the local file. That is not a stylistic choice -- HeadObject
+        # has no IAM action of its own and is authorised by s3:GetObject, so
+        # verifying with `head-object` would have meant either a backup that
+        # reports failure on every successful night, or granting the
+        # internet-facing instance read access to every tenant's data. The
+        # second is the trade nobody would have noticed being made.
+        #
+        # s3:AbortMultipartUpload IS GRANTED, and it is the one action here
+        # that is not a write of a backup, so the reason is written down.
+        #
+        #   `aws s3 cp` multiparts above 8 MB and the dump is ~85 MB, so every
+        #   upload is multipart and s3transfer aborts a failed one. That abort
+        #   is a real call the tool makes; a role that cannot make it produces a
+        #   SECOND AccessDenied in the journal, underneath the one that actually
+        #   matters, and sends an operator after the wrong permission.
+        #
+        #   IT IS NOT A ROUTE TO DELETING A BACKUP. AbortMultipartUpload acts
+        #   only on a transfer still in flight and has no effect on an object
+        #   that exists; removing a finished archive needs s3:DeleteObject or
+        #   s3:DeleteObjectVersion, and neither is granted anywhere here.
+        #
+        #   The bucket's AbortIncompleteMultipartUpload lifecycle rule (7 days)
+        #   remains the server-side backstop. This makes the cleanup immediate
+        #   rather than eventual, and the journal readable.
+        #
+        #   It is scoped to the OBJECT resource, postgres/*, alongside
+        #   PutObject -- deliberately NOT added to the bucket-level ListBucket
+        #   statement, where it would neither belong nor be meaningful.
+        # ===================================================================
+        - PolicyName: write-own-backups
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: WriteOwnBackups
+                Effect: Allow
+                # TWO ACTIONS, AND THE SECOND IS CLEANUP -- NOT DELETION.
+                #
+                # s3:AbortMultipartUpload does not delete a backup and cannot.
+                # It acts ONLY on a multipart upload that is still in progress:
+                # it discards the parts of a transfer that never completed, and
+                # it has no effect whatever on an object that exists. There is
+                # no spelling of it that reaches a finished archive -- that
+                # needs s3:DeleteObject or s3:DeleteObjectVersion, and neither
+                # is granted anywhere in this template.
+                #
+                # WHY IT IS NEEDED. The dump is ~85 MB and `aws s3 cp`
+                # multiparts above 8 MB, so every night's upload is multipart.
+                # When one fails, s3transfer tries to abort it. Without this
+                # action that abort is refused -- and the consequence is not a
+                # failed backup reported as a success (the `cp` has already
+                # failed, backup-logical.sh's own `die "upload failed"` still
+                # fires, and the local dump is kept). The consequence is a
+                # SECOND AccessDenied in the journal, for AbortMultipartUpload,
+                # sitting underneath the one that actually matters -- and an
+                # operator chasing the wrong permission at 2am is the failure
+                # this deployment's tooling exists to prevent.
+                #
+                # The bucket's AbortIncompleteMultipartUpload lifecycle rule
+                # still removes orphaned parts after 7 days, server-side,
+                # needing no permission at all. That remains the backstop; this
+                # makes the cleanup immediate and the journal honest.
+                #
+                # STILL NOT HERE, and none of them ever should be: GetObject,
+                # GetObjectVersion, DeleteObject, DeleteObjectVersion,
+                # DeleteBucket, PutBucketPolicy, PutBucketVersioning,
+                # PutLifecycleConfiguration, s3:* or any wildcard. An instance
+                # that can read its own backups is an instance an attacker
+                # reads every tenant's rows from without touching the database;
+                # one that can delete them is a step from ransomware.
+                Action: [s3:PutObject, s3:AbortMultipartUpload]
+                # The PREFIX, not the bucket. backup-logical.sh writes
+                # postgres/YYYY/MM/ramos-<stamp>.dump; RAMOS_BACKUP_PREFIX is
+                # what sets the first segment and its default is "postgres".
+                # Changing that variable without changing this line gives a
+                # nightly AccessDenied on the upload -- which is the correct
+                # direction and is written down here so it is diagnosable.
+                Resource: !Sub "${BackupBucket.Arn}/postgres/*"
+              - Sid: ListOwnBackupPrefix
+                Effect: Allow
+                # ListBucket is a BUCKET-level action -- there is no object ARN
+                # form of it, so the resource has to be the bucket itself and
+                # the narrowing has to come from the condition. Without the
+                # condition this grants a listing of every key in the bucket,
+                # which is a small leak (names and sizes, not contents) but an
+                # unnecessary one.
+                Action: s3:ListBucket
+                Resource: !GetAtt BackupBucket.Arn
+                Condition:
+                  StringLike:
+                    "s3:prefix": "postgres/*"
+              - Sid: EncryptBackupsWithTheStackKey
+                Effect: Allow
+                # BOTH ACTIONS ARE REQUIRED, AND kms:Decrypt IS THE SURPRISING
+                # ONE. It is here for the multipart upload, not for reading.
+                #
+                # `aws s3 cp` switches to multipart above 8 MB and the dump is
+                # ~85 MB, so every night's upload is multipart. S3 SSE-KMS
+                # multipart needs the caller to hold kms:Decrypt as well as
+                # kms:GenerateDataKey -- the data key is decrypted when the
+                # parts are assembled. Granting only GenerateDataKey gives an
+                # AccessDenied part way through the upload, on a backup that
+                # would work fine while the database is small and start failing
+                # the night it is not.
+                #
+                # IT DOES NOT GIVE THE INSTANCE READ ACCESS TO THE BACKUPS, and
+                # the reason is worth stating because this reads like a
+                # contradiction of everything above. KMS decrypts a data key;
+                # it does not hand over an object. To read a backup you must
+                # first GET it from S3, and s3:GetObject is absent -- so there
+                # is no S3 call this role can make that would produce ciphertext
+                # for this permission to act on. The ViaService condition is
+                # what keeps it that way: the key is usable only as S3 acting
+                # for this role, never by this role directly, so it cannot be
+                # pointed at an EBS volume's data key or an RDS snapshot's.
+                Action: [kms:GenerateDataKey, kms:Decrypt]
+                Resource: !GetAtt EncryptionKey.Arn
+                Condition:
+                  StringEquals:
+                    "kms:ViaService": !Sub "s3.${AWS::Region}.amazonaws.com"
       Tags: [{Key: Name, Value: !Sub "${ProjectName}-instance"}]
 
   InstanceProfile:
@@ -767,40 +900,235 @@ Resources:
       Roles: [!Ref InstanceRole]
 
   # ===========================================================================
-  # S3 -- DEFERRED from phase 1, deliberately, and not merely unfinished
-  #
-  # There was a backup bucket here with a TLS-only bucket policy, a lifecycle
-  # rule, versioning and a KMS grant. It is gone from phase 1, and
-  # `backup-logical.sh` and `verify-rls-backup.sh` are KEPT rather than deleted:
-  # they are the secondary, portable backup, they are wanted, and they are a
-  # later phase.
+  # S3 -- the SECONDARY, portable backup. Phase 2, and this is it.
   #
   # THE PRIMARY BACKUP IS NOT S3 AND NEVER WAS. RDS automated backups and
   # point-in-time recovery operate BELOW the SQL layer, so FORCE ROW LEVEL
   # SECURITY cannot affect them and no BYPASSRLS role is needed for them at all.
   # `BackupRetentionPeriod` on the Database resource below is the whole of the
-  # primary mechanism, and it is on from the moment this stack completes.
-  # `pg_dump` to S3 buys portability -- the one thing a snapshot cannot give,
-  # since a snapshot can only ever become another RDS instance in the same
-  # account -- and portability is not a phase-1 requirement.
+  # primary mechanism and it is on from the moment this stack completes. What
+  # this bucket adds is portability -- a file restorable on a laptop, in another
+  # account, on another cloud, on bare metal -- since an RDS snapshot can only
+  # ever become another RDS instance in the same account.
   #
-  # AND THE BUCKET WAS AN ACTIVE HAZARD IN A FIRST DEPLOYMENT. Its name was
-  # deterministic (${ProjectName}-backups-${AWS::AccountId}-${AWS::Region}) and
-  # its DeletionPolicy was Retain, so a stack that rolled back for any unrelated
-  # reason -- the IAM refusal above, most likely -- left the bucket behind. The
-  # retry then failed on "bucket already exists", against a stack sitting in
-  # ROLLBACK_COMPLETE, which cannot be updated and can only be deleted and
-  # recreated. Two failures deep for a resource nothing in phase 1 reads.
+  # THE DEFERRAL IS OVER, AND BOTH HALVES COME BACK TOGETHER. The previous
+  # revision removed the bucket and said, in this place, that turning it on
+  # needs the bucket AND s3:PutObject / s3:ListBucket / a KMS grant on the
+  # instance role, because either alone gives a nightly job that fails on its
+  # first upload. Both are in this file now: the bucket here, the grant in the
+  # write-own-backups policy above.
   #
-  # WHEN THE BACKUP PHASE ARRIVES it needs BOTH halves put back: the bucket and
-  # its policy here, and s3:PutObject / s3:ListBucket / kms:GenerateDataKey on
-  # the administrator's role. Either alone gives a nightly job that fails on its
-  # first upload. Note also that s3:GetObject is deliberately NOT among them --
-  # an instance that can read its own backups is an instance an attacker reads
-  # every tenant's rows from without touching the database, which is why
-  # backup-logical.sh verifies uploads with list-objects-v2 rather than
-  # head-object.
+  # THE ROLLBACK HAZARD THAT CAUSED THE DEFERRAL IS REAL AND IS NOT GONE.
+  #   `DeletionPolicy: Retain` plus a deterministic name means a stack operation
+  #   that rolls back leaves the bucket behind, and the retry then fails on
+  #   "bucket already exists". That is what made this a hazard in a FIRST
+  #   deployment, where the rollback took the whole stack to ROLLBACK_COMPLETE.
+  #   It is a smaller problem for an UPDATE to a stack that already exists --
+  #   an update rollback returns to the previous good state rather than to an
+  #   undeployable one -- but the retry still fails until the orphan is dealt
+  #   with. The recovery is in README.md step 12: delete the bucket once it is
+  #   confirmed EMPTY, or import it into the stack.
+  #
+  #   Retain is kept anyway, and deliberately: the alternative is a stack
+  #   deletion that destroys every backup it has ever taken. A bucket that
+  #   outlives the stack is an operational nuisance; DeletionPolicy: Delete on
+  #   this resource is a way to lose the thing the resource exists for.
+  #
+  # NOT THE TRANSIT BUCKET, AND NOT ANY ARTIFACT BUCKET. README.md step 4b
+  # creates a ramos-transit-<epoch> bucket by hand to move the application
+  # tarball in, and step 4d DELETES it. Writing backups there would put every
+  # tenant's rows in a bucket whose whole design is that it is thrown away, and
+  # which is granted a temporary read permission for the duration of a
+  # transfer. This bucket is created by the stack, is never read by the
+  # instance, and is never deleted by a runbook step.
   # ===========================================================================
+
+  BackupBucket:
+    Type: AWS::S3::Bucket
+    # See the hazard note above before changing either of these.
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      # Deterministic, so the runbook and /etc/ramos/backup.env can name it
+      # without reading it back out of the stack. S3 bucket names are globally
+      # unique; the account id is what makes this one collision-free, and the
+      # region is what keeps a future second region from colliding with it.
+      BucketName: !Sub "${ProjectName}-backups-${AWS::AccountId}-${AWS::Region}"
+      # All four, and they are the setting that matters most on this bucket:
+      # its contents are every tenant's complete financial data, RLS-bypassed,
+      # in one flat file. BlockPublicPolicy and RestrictPublicBuckets are the
+      # two that stop a LATER mistake -- a bucket policy someone adds in the
+      # console -- rather than a current one.
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        IgnorePublicAcls: true
+        BlockPublicPolicy: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              # This stack's own CMK -- the same key as EBS, RDS and the log
+              # group. NOT the AWS-managed aws/s3 key: a customer-managed key
+              # is what makes the KMS grant on the instance role a real,
+              # revocable control. Revoking it stops uploads; the AWS-managed
+              # key has no such lever.
+              KMSMasterKeyID: !GetAtt EncryptionKey.Arn
+            # One GenerateDataKey per upload instead of one per part. The dump
+            # is ~85 MB and `aws s3 cp` multiparts above 8 MB, so this is a
+            # real reduction in KMS calls, and it changes nothing about who can
+            # decrypt.
+            BucketKeyEnabled: true
+      VersioningConfiguration:
+        # ON. A dump is written once and never overwritten -- the key carries a
+        # UTC timestamp -- so versioning buys nothing against the ordinary
+        # write path. It is here for the path that is not ordinary: the
+        # instance role has no s3:DeleteObject, but an operator or a
+        # compromised administrator credential does, and with versioning a
+        # delete writes a delete marker over a version that is still there.
+        # It is the difference between "someone deleted the backups" being
+        # recoverable and being final.
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          # 90 DAYS, and that number is not invented here: backup-logical.sh
+          # has said "the S3 lifecycle rule that expired remote copies at 90
+          # days" since it was written, and named it as a rule to RESTORE
+          # alongside the bucket. It is the repository's canonical value and
+          # this is the rule it was referring to.
+          #
+          # Why 90 and not 14 to match RDS: these two retain against different
+          # failures. RDS PITR answers "restore this instance to Tuesday"; this
+          # answers "produce a file, months later, for an auditor, a migration,
+          # or an account nobody can log into any more". Ninety days is one
+          # quarter, which is also the restore-drill cadence in step 13 -- so
+          # every archive is covered by at least one drill while it exists.
+          - Id: ExpireLogicalBackups
+            Status: Enabled
+            # Scoped to the prefix backup-logical.sh actually writes
+            # (RAMOS_BACKUP_PREFIX, default "postgres"). An unprefixed rule
+            # would also expire anything an operator ever put here by hand,
+            # which is not this rule's business to decide.
+            Prefix: postgres/
+            #
+            # WHAT ACTUALLY HAPPENS TO A BACKUP, AND IT IS NOT "DELETED AT 90".
+            # This bucket is VERSIONED, and expiration means something different
+            # there. Stated in full because the difference is 30 days of retained
+            # client financial data and it is invisible from the number alone:
+            #
+            #   day   0  written; it is the CURRENT version, and the only one
+            #   day  90  ExpirationInDays fires. On a versioned bucket that does
+            #            NOT delete anything -- S3 writes a DELETE MARKER and the
+            #            object becomes NONCURRENT. It leaves `aws s3 ls` and it
+            #            is still stored and still billed.
+            #   day 120  NoncurrentVersionExpirationInDays (30, counted from the
+            #            day it became noncurrent) permanently deletes the data.
+            #   day 120+ the RemoveExpiredDeleteMarkers rule below tidies the
+            #            marker away once no version is left behind it.
+            #
+            # So: HIDDEN at 90 days, DESTROYED at 120. That is deliberate rather
+            # than a miscalculation -- the two numbers answer different
+            # questions, and no single pair makes both exactly 90:
+            #
+            #   90 is the RETENTION policy: how far back a restore can reach.
+            #   30 is the RECOVERY WINDOW for a backup someone deletes by
+            #      accident -- which is the whole reason versioning is on, and
+            #      shortening it to make the arithmetic tidy would spend the
+            #      protection to fix a label.
+            #
+            # README 12 says the same thing to the operator, and a test asserts
+            # the two numbers against each other so the effective age cannot
+            # drift without somebody restating it.
+            ExpirationInDays: 90
+            NoncurrentVersionExpirationInDays: 30
+            # A multipart upload interrupted by the instance rebooting mid-dump
+            # leaves billed parts that `aws s3 ls` cannot show. This is also the
+            # cleanup that makes s3:AbortMultipartUpload unnecessary on the
+            # instance role -- see the note beside that policy.
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+          # A SEPARATE RULE, AND IT HAS TO BE. `ExpiredObjectDeleteMarker` and
+          # `Days` are MUTUALLY EXCLUSIVE inside one S3 Expiration element, and
+          # CloudFormation flattens ExpirationInDays and ExpiredObjectDeleteMarker
+          # into exactly that element -- so a single rule carrying both is
+          # refused by the S3 API at deploy time ("Found mutually exclusive
+          # parameters 'Days' and 'ExpiredObjectDeleteMarker'"), after the stack
+          # has begun updating. It is not a template-syntax error and cfn-lint
+          # does not model it; the first version of this file had both in one
+          # rule and could not have deployed.
+          #
+          # What it does: once the last noncurrent version behind a delete
+          # marker is gone, remove the marker too. Without it the bucket
+          # accumulates one zero-byte marker per backup, forever.
+          - Id: RemoveExpiredDeleteMarkers
+            Status: Enabled
+            Prefix: postgres/
+            ExpiredObjectDeleteMarker: true
+      Tags: [{Key: Name, Value: !Sub "${ProjectName}-backups"}]
+
+  BackupBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref BackupBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          # TLS-only, matching the posture rds.force_ssl already sets on the
+          # database: neither store accepts a plaintext connection, so the two
+          # halves of this deployment's data at rest are consistent.
+          #
+          # `aws:SecureTransport` is false only for a genuine http:// request.
+          # Both the bucket and every object are named, because the two are
+          # separate resources to IAM and a policy naming only the bucket
+          # leaves PutObject -- the one action this deployment performs --
+          # entirely uncovered.
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt BackupBucket.Arn
+              - !Sub "${BackupBucket.Arn}/*"
+            Condition:
+              Bool: {"aws:SecureTransport": false}
+          # Refuse an object encrypted some other way. Bucket default
+          # encryption is the MECHANISM and already applies the CMK to a request
+          # that asks for nothing; these two are the GUARD on it, because a
+          # caller may override a default -- by naming a different key, or by
+          # asking for SSE-S3 -- and that would write every tenant's rows under
+          # a key this deployment's KMS grant does not govern.
+          #
+          # BOTH USE `...IfExists`, AND THAT IS LOAD-BEARING RATHER THAN
+          # DEFENSIVE. `backup-logical.sh` runs `aws s3 cp --sse aws:kms` and
+          # names no key, so the request carries the algorithm header and NO
+          # key-id header at all. A condition key that is absent from a request
+          # does not equal anything -- so a plain `StringNotEquals` MATCHES, the
+          # Deny fires, and every night's upload dies with AccessDenied on a
+          # correctly encrypted object. The first version of this file had
+          # exactly that, and nothing short of a real upload would have shown it.
+          #
+          # With `IfExists` the statements read as "if you state an algorithm it
+          # must be aws:kms; if you name a key it must be this one", and a
+          # request that states neither falls through to the bucket default,
+          # which is this same key. Two statements rather than two keys in one:
+          # conditions within a statement are ANDed, so a single Deny would fire
+          # only when BOTH were wrong.
+          - Sid: DenyUnencryptedOrNonKmsUploads
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:PutObject"
+            Resource: !Sub "${BackupBucket.Arn}/*"
+            Condition:
+              StringNotEqualsIfExists:
+                "s3:x-amz-server-side-encryption": "aws:kms"
+          - Sid: DenyWrongEncryptionKey
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:PutObject"
+            Resource: !Sub "${BackupBucket.Arn}/*"
+            Condition:
+              StringNotEqualsIfExists:
+                "s3:x-amz-server-side-encryption-aws-kms-key-id": !GetAtt EncryptionKey.Arn
 
   # ===========================================================================
   # RDS PostgreSQL
@@ -1161,6 +1489,15 @@ Outputs:
       internet -- which is the second of the two controls keeping RDS private,
       the first being PubliclyAccessible: false.
     Value: !Join [",", [!Ref DbSubnetA, !Ref DbSubnetB]]
+
+  BackupBucketName:
+    Description: >-
+      The SECONDARY logical-backup bucket. Put this in RAMOS_BACKUP_BUCKET in
+      /etc/ramos/backup.env -- see README.md step 12. It is NOT the transit
+      bucket of step 4b, which is created by hand and deleted in 4d. The
+      instance can PutObject under postgres/ and deliberately cannot read or
+      delete anything here.
+    Value: !Ref BackupBucket
 
   KmsKeyArn:
     Value: !GetAtt EncryptionKey.Arn

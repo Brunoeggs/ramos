@@ -299,6 +299,26 @@ step 8 "systemd units"
 install -m 0644 "$REPO/deploy/aws/ramos-secrets.service" /etc/systemd/system/
 install -m 0644 "$REPO/deploy/aws/ramos.service"         /etc/systemd/system/
 install -m 0644 "$REPO/deploy/aws/cloudflared.service"   /etc/systemd/system/
+
+# The SECONDARY backup's unit and its timer. INSTALLED, NOT ENABLED and NOT
+# STARTED -- like everything else in this step, and for a stronger reason here:
+# the service refuses to run without /etc/ramos/backup.env, which this script
+# deliberately does not create. That file holds the ramos_backup credential,
+# and there is nowhere on a fresh instance for this script to obtain one from
+# without either inventing a password or reusing another role's. Both are
+# refused; an operator writes it once, per README.md step 12.
+#
+# NOT PUT IN SSM ALONGSIDE THE OTHER THREE SECRETS, and the reason is
+# structural rather than a preference. There is ONE instance role, shared by
+# every OS user on this host, and its grant is on parameter/ramos/production/*
+# -- so any parameter under that prefix is readable by the `ramos` user through
+# IMDS, with one `aws ssm get-parameter` call. IAM cannot distinguish OS users.
+# Fetching this credential the way fetch-secrets.sh fetches the others would
+# therefore hand the internet-facing process a BYPASSRLS key to every tenant's
+# rows, which is precisely the boundary the ramosbackup account exists to draw.
+install -m 0644 "$REPO/deploy/aws/ramos-backup.service"  /etc/systemd/system/
+install -m 0644 "$REPO/deploy/aws/ramos-backup.timer"    /etc/systemd/system/
+
 systemctl daemon-reload
 ok "installed (not started -- configuration comes first)"
 

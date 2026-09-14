@@ -331,9 +331,26 @@ def test_the_role_grants_only_what_the_application_actually_needs(
         # reasonable change and it belongs in this set when it happens, not
         # before.
         "ssm:GetParameter",                           # its own secrets
-        "kms:Decrypt",                                # to read them, via ssm only
+        "kms:Decrypt",                                # to read them via ssm, and
+                                                      # to complete a multipart
+                                                      # SSE-KMS upload via s3;
+                                                      # BOTH are ViaService-bound
         "logs:CreateLogStream", "logs:PutLogEvents", "logs:DescribeLogStreams",
         "cloudwatch:PutMetricData",
+        # The secondary logical backup, and exactly what backup-logical.sh
+        # calls. s3:GetObject and s3:DeleteObject are NOT here and must never
+        # be: an instance that can read its own backups is an instance an
+        # attacker reads every tenant's rows from without touching the database.
+        "s3:PutObject",                               # postgres/* only
+        # Cleanup of a FAILED multipart upload -- it discards the parts of a
+        # transfer that never completed and has NO effect on an object that
+        # exists. Deleting a finished backup needs s3:DeleteObject or
+        # s3:DeleteObjectVersion, neither of which is granted. Same postgres/*
+        # object resource as PutObject; deliberately not on the bucket-level
+        # ListBucket statement.
+        "s3:AbortMultipartUpload",                    # postgres/* only
+        "s3:ListBucket",                              # to confirm the upload's size
+        "kms:GenerateDataKey",                        # to encrypt it
     }
     granted = _role_actions(_role(template))
     assert granted <= permitted, (
@@ -733,23 +750,64 @@ def test_the_ami_is_chosen_by_that_condition_alone(template: dict) -> None:
     }, f"the AMI is selected some other way: {image}"
 
 
-# ==================================================== 10. S3 is deferred, kept
+# ============================== 10. S3: deferred through phase 1, now restored
 
 
-def test_phase_one_provisioning_creates_no_s3_resource(types: dict) -> None:
-    """The bucket had a deterministic name and `DeletionPolicy: Retain`, so any
-    rollback orphaned it and the retry then failed on "bucket already exists",
-    against a stack in ROLLBACK_COMPLETE -- which cannot be updated and can only
-    be deleted and recreated. Two failures deep for a resource nothing in phase
-    1 reads."""
-    offenders = [n for n, t in types.items() if t.startswith("AWS::S3::")]
-    assert not offenders, f"{offenders}: S3 is deferred from phase 1"
+def test_the_stack_creates_one_s3_bucket_and_it_is_the_backup_bucket(
+    types: dict,
+) -> None:
+    """`test_phase_one_provisioning_creates_no_s3_resource` WAS HERE.
+
+    It was right while there was no bucket, and it is deliberately replaced
+    rather than relaxed: a prohibition satisfied by the absence of a whole
+    feature says nothing once the feature exists, and leaving it to pass on a
+    technicality would be worse than rewriting it. What has to survive the
+    change is the narrower property -- exactly ONE bucket, and it is the
+    logical-backup one. A second bucket appearing in this template is the thing
+    to catch, because the transit bucket of README 4b is supposed to be created
+    by hand and DELETED in 4d.
+
+    The hazard the deferral was about has not gone away and is not re-asserted
+    here because it cannot be: a deterministic name plus `DeletionPolicy:
+    Retain` still means a rolled-back stack operation orphans the bucket and
+    the retry fails on "bucket already exists". That is now a documented
+    recovery (README 12) rather than a reason to have no bucket, because the
+    alternative -- `DeletionPolicy: Delete` -- destroys every backup the moment
+    anybody deletes the stack.
+    """
+    buckets = [n for n, t in types.items() if t == "AWS::S3::Bucket"]
+    assert buckets == ["BackupBucket"], (
+        f"expected exactly one bucket, BackupBucket; found {buckets}"
+    )
+    policies = [n for n, t in types.items() if t == "AWS::S3::BucketPolicy"]
+    assert policies == ["BackupBucketPolicy"], (
+        f"the backup bucket has no bucket policy, so nothing requires TLS or the "
+        f"right KMS key: {policies}"
+    )
 
 
-def test_no_output_promises_a_bucket_that_does_not_exist(template: dict) -> None:
+def test_the_backup_bucket_is_retained_when_the_stack_goes(template: dict) -> None:
+    """The half of the rollback trade-off that is not negotiable."""
+    bucket = template["Resources"]["BackupBucket"]
+    assert bucket.get("DeletionPolicy") == "Retain", (
+        "deleting the stack would destroy every backup it has ever taken"
+    )
+    assert bucket.get("UpdateReplacePolicy") == "Retain"
+
+
+def test_the_bucket_output_names_a_resource_that_exists(template: dict) -> None:
+    """`test_no_output_promises_a_bucket_that_does_not_exist` inverted, and for
+    the reason that test existed: an output naming a bucket and a bucket are two
+    things, and the failure mode either way round is an operator putting a name
+    into /etc/ramos/backup.env that nothing answers to."""
     outputs = template["Outputs"]
-    assert "BackupBucketName" not in outputs
-    assert "s3" not in json.dumps(outputs).lower()
+    assert "BackupBucketName" in outputs, (
+        "the runbook tells an operator to read the bucket name from this output"
+    )
+    assert outputs["BackupBucketName"]["Value"] == {"Ref": "BackupBucket"}, (
+        f"the output is a literal or points elsewhere: "
+        f"{outputs['BackupBucketName']['Value']!r}"
+    )
 
 
 def test_the_backup_tooling_is_preserved_rather_than_deleted() -> None:
@@ -760,16 +818,30 @@ def test_the_backup_tooling_is_preserved_rather_than_deleted() -> None:
         assert (DEPLOY / name).is_file(), f"{name} was deleted rather than deferred"
 
 
-def test_the_runbook_says_what_turning_backups_on_would_take(readme: str) -> None:
-    """All three or none. Two of the three gives a nightly job that fails on its
-    first run -- or, with `--enable-row-security`, one that appears to succeed
-    and produces an archive with no client data in it."""
-    assert "PHASE 2" in readme
+def test_the_runbook_carries_both_halves_of_the_backup_change(readme: str) -> None:
+    """All three or none, and this is the "all three".
+
+    This test used to require the words "PHASE 2" and read as a record of what
+    turning backups on WOULD take. It is now a check that all of it actually
+    arrived: the bucket, the grant, and the BYPASSRLS role. Two of the three
+    gives a nightly job that fails on its first upload -- or, with
+    `--enable-row-security`, one that appears to succeed and produces an archive
+    with no client data in it.
+    """
     assert "s3:PutObject" in readme
     assert "BYPASSRLS" in readme
+    assert "ramos-backup.timer" in readme, (
+        "the runbook never tells an operator to enable the schedule, so the "
+        "backup would be a unit nobody runs"
+    )
     assert "pg_dump --enable-row-security" in readme, (
-        "the runbook must keep naming the trap; the deferral is exactly when "
-        "somebody re-derives this procedure from scratch"
+        "the runbook must keep naming the trap; the moment somebody re-derives "
+        "this procedure from scratch is exactly when it bites"
+    )
+    # The deferral is over and the runbook must not still read as pending.
+    assert "PHASE 2 and is not part of this deployment" not in readme, (
+        "the runbook still defers the backup section that this template now "
+        "implements, which sends an operator past a step they need"
     )
 
 
@@ -1150,10 +1222,15 @@ EXPECTED_RESOURCES = {
     "AlarmDbStorage": "AWS::CloudWatch::Alarm",
     "AlarmDbCpu": "AWS::CloudWatch::Alarm",
     "AppLogGroup": "AWS::Logs::LogGroup",
+    # The secondary logical backup. Added when S3 stopped being deferred; the
+    # count in this test's name moved with them, deliberately, so that the
+    # number an operator compares a change set against is never stale.
+    "BackupBucket": "AWS::S3::Bucket",
+    "BackupBucketPolicy": "AWS::S3::BucketPolicy",
 }
 
 
-def test_the_change_set_would_propose_exactly_these_22_resources(
+def test_the_change_set_would_propose_exactly_these_24_resources(
     types: dict,
 ) -> None:
     """The list the operator checks a change set against, as an equality.
@@ -1166,12 +1243,12 @@ def test_the_change_set_would_propose_exactly_these_22_resources(
     line among twenty-two that the operator has no baseline for.
     """
     assert types == EXPECTED_RESOURCES, (
-        "the stack no longer matches the approved 22-resource inventory.\n"
+        "the stack no longer matches the approved 24-resource inventory.\n"
         f"  unexpected: {sorted(set(types) - set(EXPECTED_RESOURCES))}\n"
         f"  missing:    {sorted(set(EXPECTED_RESOURCES) - set(types))}\n"
         f"  retyped:    {sorted(k for k in set(types) & set(EXPECTED_RESOURCES) if types[k] != EXPECTED_RESOURCES[k])}"
     )
-    assert len(types) == 22
+    assert len(types) == 24
 
 
 def test_none_of_the_forbidden_resource_kinds_appears(types: dict) -> None:
@@ -1187,7 +1264,10 @@ def test_none_of_the_forbidden_resource_kinds_appears(types: dict) -> None:
         "AWS::EC2::VPC": "a second VPC beside the firm's own",
         "AWS::EC2::InternetGateway": "the existing VPC already has one",
         "AWS::EC2::NatGateway": "~10x the cost of the public IPv4 this uses",
-        "AWS::S3::Bucket": "S3 is deferred; the application does not use it",
+        # AWS::S3::Bucket WAS on this list and is not any more -- the
+        # secondary logical backup needs one. What replaces the prohibition is
+        # `test_the_stack_creates_one_s3_bucket_and_it_is_the_backup_bucket`,
+        # an equality on WHICH bucket rather than a ban on buckets.
         "AWS::IAM::User": "the instance profile supplies credentials",
         "AWS::IAM::AccessKey": "a permanent key outlives the instance",
         "AWS::RDS::DBProxy": "transaction pooling silently breaks tenant scope",

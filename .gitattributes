@@ -35,6 +35,11 @@ deploy/aws/*.sh                    text eol=lf
 # which systemd then cannot resolve, for a reason invisible in the file.
 deploy/aws/*.service               text eol=lf
 
+# systemd timers, same reasoning. Listed separately rather than by widening
+# the line above to deploy/aws/*, which would also catch README.md and
+# infrastructure.yaml -- both deliberately excluded below.
+deploy/aws/*.timer                 text eol=lf
+
 # Configuration installed verbatim onto the host.
 deploy/aws/cloudflared-config.yml  text eol=lf
 deploy/aws/cloudwatch-agent.json   text eol=lf

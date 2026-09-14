@@ -1,0 +1,49 @@
+# Nightly schedule for the secondary logical backup.
+#
+# THE TIMER IS THE THING TO ENABLE, NOT THE SERVICE. ramos-backup.service has
+# no [Install] section precisely so that `systemctl enable ramos-backup` fails
+# rather than quietly attaching a full database dump to every boot.
+#
+# WHY 06:15 UTC, WHICH IS NOT AN ARBITRARY QUIET HOUR.
+#
+#   Two RDS windows are declared in infrastructure.yaml and this must clear both,
+#   because a dump taken while the storage layer is busy competes with the
+#   mechanism that IS the primary backup:
+#
+#       PreferredBackupWindow      03:00-04:00 UTC   (every day)
+#       PreferredMaintenanceWindow sun:04:30-05:30   (Sundays)
+#
+#   06:15 is clear of both with 45 minutes of margin on the later one, and the
+#   TimeoutStartSec=1800 on the service means even a worst-case run cannot
+#   reach back into the maintenance window. It is also 01:15 US/Eastern, which
+#   is outside any hour this firm works -- relevant because a dump holds no
+#   locks that block writers but does compete for RDS IO credits.
+#
+#   If either RDS window is ever changed, change this with it. They are in one
+#   file and this is in another, which is how they come to overlap.
+#
+# RandomizedDelaySec=900 -- so the run starts somewhere in 06:15-06:30. One
+# instance gains nothing from jitter today; it is here so that adding a second
+# instance later does not have both of them opening a dump connection in the
+# same second. Documented rather than left to be rediscovered, because it also
+# means "the backup did not run at 06:15" is not by itself a fault.
+
+[Unit]
+Description=Nightly Ramos logical backup to S3
+# If the service unit is missing -- an artifact extracted from a commit that
+# predates it, say -- say so at enable time rather than failing silently at
+# 06:15 every morning.
+Requires=ramos-backup.service
+
+[Timer]
+Unit=ramos-backup.service
+OnCalendar=*-*-* 06:15:00 UTC
+RandomizedDelaySec=900
+
+# A missed occurrence runs after the next boot. cron would simply skip it, and
+# the occurrence most likely to be missed is the one after an incident -- the
+# night nobody wants to discover there is no dump for.
+Persistent=true
+
+[Install]
+WantedBy=timers.target

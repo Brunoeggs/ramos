@@ -90,6 +90,139 @@ def referenced() -> dict:
     return yaml.load(read("infrastructure.yaml"), Loader=Loader)
 
 
+def _template_doc() -> dict:
+    """The template with intrinsics PRESERVED -- the plain-function form of the
+    `referenced` fixture, for helpers that are not themselves tests and so
+    cannot take one."""
+    yaml = pytest.importorskip(
+        "yaml", reason="pyyaml is a dev-only tool and is not in the production lock"
+    )
+
+    class Loader(yaml.SafeLoader):
+        pass
+
+    def keep(loader, suffix, node):
+        name = "Ref" if suffix == "Ref" else f"Fn::{suffix}"
+        if isinstance(node, yaml.ScalarNode):
+            return {name: loader.construct_scalar(node)}
+        if isinstance(node, yaml.SequenceNode):
+            return {name: loader.construct_sequence(node, deep=True)}
+        return {name: loader.construct_mapping(node, deep=True)}
+
+    Loader.add_multi_constructor("!", keep)
+    return yaml.load(read("infrastructure.yaml"), Loader)
+
+
+def _sentences(text: str) -> list[str]:
+    """Prose split into sentences, so a check can require several words to
+    co-occur in ONE of them.
+
+    Two mutations survived a whole-file substring search during the monitoring
+    pass, because the words being looked for appeared in the document in
+    unrelated places. Requiring co-occurrence within a sentence is what made
+    those checks non-vacuous.
+    """
+    # WHITESPACE IS COLLAPSED, and that is not cosmetic. README.md is hard
+    # wrapped at ~79 columns, so a phrase a check looks for -- "one instance
+    # role" -- routinely has a newline inside it. Without this, a co-occurrence
+    # check silently never matches: it passes nothing while looking rigorous,
+    # which is the same vacuous shape this module keeps guarding against.
+    return [" ".join(s.split()) for s in re.split(r"(?<=[.!?])\s+", text) if s.strip()]
+
+
+def _runbook_section(heading: str) -> str:
+    """One `###` section of README.md, from its heading to the next one.
+
+    A whole-file search answers "does this document mention X anywhere", which
+    is a different and much weaker question than "does THIS procedure say X".
+    Five mutations survived a whole-file check because the words appeared in a
+    neighbouring section's prose.
+    """
+    # README.md is CRLF (it is a workstation document and .gitattributes leaves
+    # it that way deliberately). Normalised here so that every pattern below can
+    # be written against "\n" -- a fenced-block regex spelling "```bash\n" finds
+    # nothing at all in the raw bytes, which is a silent pass, not an error.
+    readme = read("README.md").replace("\r\n", "\n")
+    start = readme.index(heading)
+    depth = len(heading) - len(heading.lstrip("#"))
+
+    # FENCE-AWARE, and it has to be. The first version ended the section at the
+    # next `\n#{1,N} ` -- which matched `# Prefer running this ON the
+    # application instance`, a SHELL COMMENT inside a ```bash block. Section 13
+    # came back 1,210 characters long containing no code at all, and three
+    # checks then "passed" on an empty command list. A markdown heading and a
+    # shell comment are the same characters; only the fence tells them apart.
+    lines = readme[start:].split("\n")
+    fenced = False
+    end_rel = len(readme) - start
+    offset = 0
+    for i, line in enumerate(lines):
+        if line.startswith("```"):
+            fenced = not fenced
+        elif i and not fenced and re.match(rf"#{{1,{depth}}} \S", line):
+            end_rel = offset
+            break
+        offset += len(line) + 1
+    return readme[start : start + end_rel]
+
+
+def _commands(text: str) -> list[str]:
+    """The lines that would actually run, out of ```bash fences.
+
+    EXCLUDES comments. That is the whole point: `# shred the dump afterwards`
+    and `shred -u "$DUMP"` are indistinguishable to a substring search, and a
+    document that explains a step it no longer performs is exactly the failure
+    these checks exist to catch.
+    """
+    # A LINE WALK, not a regex over the whole document.
+    #
+    # `re.findall(r"```(?:bash|sh)?\n(.*?)```")` looks right and mis-pairs the
+    # fences the moment a ```sql block sits between two ```bash ones: the
+    # optional language makes a bare closing ``` a valid OPENER, so everything
+    # shifts by one and real command blocks are read as prose. Section 12a has
+    # exactly that shape and the helper silently returned an incomplete list --
+    # an under-report, which is the direction that makes a check pass.
+    out: list[str] = []
+    language: str | None = None
+    for raw in text.replace("\r\n", "\n").split("\n"):
+        if raw.startswith("```"):
+            language = None if language is not None else raw[3:].strip().lower()
+            continue
+        if language not in ("bash", "sh", ""):
+            continue
+        stripped = raw.strip()
+        if stripped and not stripped.startswith("#"):
+            out.append(stripped)
+    return out
+
+
+def _printed_commands(script: str, marker: str) -> list[str]:
+    """The same, for a procedure a shell script PRINTS in a heredoc."""
+    script = script.replace("\r\n", "\n")
+    body = script[script.index(marker) :]
+    body = body[: body.index("\nEOF")] if "\nEOF" in body else body
+    return [
+        line.strip()
+        for line in body.splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+
+
+def _unit_sections(name: str) -> list[str]:
+    """The [Section] headers systemd would actually parse, in order.
+
+    Never a substring search for "[Install]": a unit's own comments discuss the
+    sections it does and does not have, and a text search matches the
+    discussion. This reads the lines systemd reads.
+    """
+    out = []
+    for raw in read(name).splitlines():
+        line = raw.strip()
+        if line.startswith("[") and line.endswith("]") and not line.startswith("[#"):
+            out.append(line[1:-1])
+    return out
+
+
 # --------------------------------------------------------------- the network
 
 
@@ -1193,23 +1326,7 @@ def test_the_master_password_is_never_in_the_template(template: dict) -> None:
 
 def _role() -> dict:
     """The instance role, from the template. The source of truth."""
-    yaml = pytest.importorskip(
-        "yaml", reason="pyyaml is a dev-only tool and is not in the production lock"
-    )
-
-    class Loader(yaml.SafeLoader):
-        pass
-
-    def keep(loader, suffix, node):
-        name = "Ref" if suffix == "Ref" else f"Fn::{suffix}"
-        if isinstance(node, yaml.ScalarNode):
-            return {name: loader.construct_scalar(node)}
-        if isinstance(node, yaml.SequenceNode):
-            return {name: loader.construct_sequence(node, deep=True)}
-        return {name: loader.construct_mapping(node, deep=True)}
-
-    Loader.add_multi_constructor("!", keep)
-    doc = yaml.load(read("infrastructure.yaml"), Loader)
+    doc = _template_doc()
     roles = [
         b for b in doc["Resources"].values() if b["Type"] == "AWS::IAM::Role"
     ]
@@ -1250,48 +1367,21 @@ def _actions(role: dict) -> set:
     return out
 
 
-def test_the_instance_role_carries_no_s3_permission_at_all() -> None:
-    """S3 is deferred from phase 1, and the deferral has to reach the role too.
-
-    Approval is not a reason: S3 IS approved now, and the application still does
-    not use it. Half a deferral -- a bucket removed and a grant left behind --
-    is a role holding permissions on a resource nobody reviews, which is what an
-    added-back bucket would silently inherit rather than be deliberately given.
-
-    THIS IS A CLAIM ABOUT THE INLINE POLICIES AND NOTHING ELSE.
-    `AmazonSSMManagedInstanceCore` is an ARN; its contents are AWS's, they
-    change without this template changing, and AWS documents it as including
-    scoped `s3:GetObject` on the AWS-owned buckets the SSM agent distributes
-    itself from. Asserting "this role touches no S3 anywhere" would therefore be
-    an overclaim. The true, narrower claim -- no inline grant, and no bucket of
-    this firm's -- is what is asserted, and README.md says the same thing in the
-    same words.
-    """
-    s3 = {a for a in _actions(_role()) if a.startswith("s3:")}
-    assert not s3, f"S3 is deferred from phase 1 but the role still grants {sorted(s3)}"
+# `test_the_instance_role_carries_no_s3_permission_at_all` WAS HERE, and it was
+# right for a phase with no bucket. It is deliberately gone rather than relaxed:
+# a prohibition satisfied by the absence of the whole feature stops saying
+# anything the moment the feature arrives, and leaving it to pass on a
+# technicality would be worse than deleting it. What replaces it is an EXACT
+# ALLOW-LIST -- `test_the_instance_may_write_backups_and_nothing_more` -- which
+# fails on a fourth S3 action rather than on any S3 action.
 
 
-def test_the_instance_may_never_read_or_delete_a_backup() -> None:
-    """Stated as a prohibition rather than as a shape, so it survives phase 2.
-
-    An instance that can read its own backups is an instance an attacker reads
-    every tenant's rows from without touching the database; one that can delete
-    them is a step from ransomware. When the bucket comes back, `s3:PutObject`,
-    `s3:ListBucket` and `kms:GenerateDataKey` come with it and these three do
-    not -- which is also why `backup-logical.sh` verifies an upload with
-    `list-objects-v2` rather than `head-object`, HeadObject having no separate
-    IAM action and being authorised by `s3:GetObject`.
-    """
-    actions = _actions(_role())
-    for forbidden in ("s3:GetObject", "s3:DeleteObject", "s3:*"):
-        assert forbidden not in actions, f"the instance role grants {forbidden}"
-    assert "*" not in actions, "the instance role grants every action in AWS"
-
-    readme = read("README.md")
-    assert "`s3:GetObject`, ever" in readme, (
-        "README.md no longer forbids s3:GetObject in the role's record, so the "
-        "next person to hit a head-object failure adds it"
-    )
+# `test_the_instance_may_never_read_or_delete_a_backup` moved to the backup
+# section below as `test_no_grant_anywhere_lets_the_instance_read_or_destroy_a_backup`,
+# where the bucket it is a prohibition ABOUT is also asserted, and where it
+# checks a wider list than the three obvious names -- PutBucketVersioning,
+# PutLifecycleConfiguration and PutBucketPolicy each acquire the capability by a
+# different spelling.
 
 
 def test_the_instance_role_asks_for_no_iam_permission() -> None:
@@ -1343,15 +1433,25 @@ def test_secret_access_is_scoped_to_this_deployments_prefix() -> None:
                     f"ssm:GetParameter is not scoped to this deployment: {blob}"
                 )
         if "kms:Decrypt" in acts:
-            saw_kms = True
+            # EVERY kms:Decrypt must be confined to some service. An
+            # unconditioned one lets the role use the key directly -- against
+            # the EBS volume's data key, or an RDS snapshot's.
             via = statement.get("Condition", {}).get("StringEquals", {})
             assert "kms:ViaService" in via, (
-                "kms:Decrypt is not conditioned on being reached through SSM, "
-                "so the role can use the key directly -- against the EBS "
-                "volume's data key, an RDS snapshot's, a future bucket's"
+                f"{statement.get('Sid')} grants kms:Decrypt with no ViaService "
+                f"condition, so the role can use the key directly -- against the "
+                f"EBS volume's data key, an RDS snapshot's, the backup bucket's"
             )
-            assert "ssm." in json.dumps(via["kms:ViaService"])
             assert "kms:*" not in acts
+            # ...but only THIS statement is the SSM one. The backup grant also
+            # holds kms:Decrypt -- for multipart SSE-KMS uploads, conditioned on
+            # s3 -- so a loop requiring `ssm.` of every kms:Decrypt was asserting
+            # a property of the policy set that had stopped being true. Matched
+            # by Sid rather than by position, so a third decrypt grant cannot
+            # quietly satisfy this one.
+            if statement.get("Sid") == "DecryptThoseParametersAndOnlyThroughSsm":
+                saw_kms = True
+                assert "ssm." in json.dumps(via["kms:ViaService"])
 
     assert saw_ssm, "the role reads no SSM parameter, so it cannot get its secrets"
     assert saw_kms, "the role cannot decrypt a SecureString, so the reads fail"
@@ -1890,9 +1990,12 @@ def test_the_backup_does_not_run_as_the_application_user() -> None:
     """The BYPASSRLS credential must not be readable by the internet-facing
     process. Otherwise the S3 permission split protects nothing: a compromise
     would skip the backups and open a direct unscoped connection instead."""
-    runbook = read("README.md")
-    assert "User=ramosbackup" in runbook
-    assert "User=ramos\n" not in runbook
+    # THE UNIT, not the runbook. These directives used to exist only as a
+    # heredoc inside README 12, so this read the documentation; the unit is a
+    # committed file now and is what systemd actually loads.
+    unit = read("ramos-backup.service")
+    assert "\nUser=ramosbackup\n" in unit
+    assert "\nUser=ramos\n" not in unit
     script = read("backup-logical.sh")
     assert "/var/lib/ramos-backups" in script
     assert "/var/lib/ramos/backups" not in script, (
@@ -1923,6 +2026,1176 @@ def test_the_backup_client_is_not_older_than_the_server() -> None:
     assert "postgresql-client-16" not in installs
     assert "apt.postgresql.org" in installs, "client 17 needs the PGDG repository"
     assert "$pg_major" in installs, "the installed version must be read back"
+
+
+# ------------------------------------------------- the backup bucket and grant
+#
+# S3 WAS DEFERRED OUT OF PHASE 1 AND IS NOW BACK. The template used to carry a
+# comment in place of a bucket saying that turning this on needs BOTH the bucket
+# AND the instance grant, because either alone gives a nightly job that fails on
+# its first upload. These assert that both arrived, and -- more importantly --
+# that the half of the design that was never about convenience survived: the
+# instance writes backups it can neither read nor delete.
+
+
+def _bucket() -> dict:
+    """The logical-backup bucket, from the template."""
+    doc = _template_doc()
+    buckets = {
+        name: body["Properties"]
+        for name, body in doc["Resources"].items()
+        if body["Type"] == "AWS::S3::Bucket"
+    }
+    assert set(buckets) == {"BackupBucket"}, (
+        f"expected exactly one S3 bucket in the template, found {sorted(buckets)}"
+    )
+    return buckets["BackupBucket"]
+
+
+def _bucket_resource() -> dict:
+    doc = _template_doc()
+    return doc["Resources"]["BackupBucket"]
+
+
+def test_the_backup_bucket_blocks_every_form_of_public_access() -> None:
+    """All four, not three.
+
+    The contents are every tenant's complete financial data, RLS-bypassed, in
+    one flat file. BlockPublicAcls and IgnorePublicAcls answer today's
+    configuration; BlockPublicPolicy and RestrictPublicBuckets are the two that
+    refuse a bucket policy somebody adds in the console next year, which is the
+    mistake that actually happens.
+    """
+    block = _bucket()["PublicAccessBlockConfiguration"]
+    for setting in (
+        "BlockPublicAcls",
+        "IgnorePublicAcls",
+        "BlockPublicPolicy",
+        "RestrictPublicBuckets",
+    ):
+        assert block.get(setting) is True, (
+            f"{setting} is {block.get(setting)!r} on the backup bucket"
+        )
+
+
+def test_the_backup_bucket_is_encrypted_with_this_stacks_own_key() -> None:
+    """A customer-managed key, and not the AWS-managed aws/s3 one.
+
+    The difference is a lever: revoking the instance role's grant on this key
+    stops uploads. The AWS-managed key has no such control, and a bucket
+    encrypted with it would make `kms:GenerateDataKey` on `EncryptionKey`
+    pointless -- which is how a grant comes to look like a control while
+    guarding nothing.
+    """
+    default = _bucket()["BucketEncryption"]["ServerSideEncryptionConfiguration"][0]
+    sse = default["ServerSideEncryptionByDefault"]
+    assert sse["SSEAlgorithm"] == "aws:kms", f"backups are {sse['SSEAlgorithm']}, not KMS"
+    assert sse["KMSMasterKeyID"] == {"Fn::GetAtt": "EncryptionKey.Arn"}, (
+        f"the bucket is encrypted with {sse['KMSMasterKeyID']!r} rather than this "
+        f"stack's own key"
+    )
+
+
+def test_the_backup_bucket_keeps_versions() -> None:
+    """The instance cannot delete an object; an operator or a stolen
+    administrator credential can. With versioning a delete writes a marker over
+    a version that is still there, which is the difference between "someone
+    deleted the backups" being recoverable and being final."""
+    assert _bucket()["VersioningConfiguration"]["Status"] == "Enabled"
+
+
+def test_the_backup_bucket_expires_old_dumps_including_their_versions() -> None:
+    """90 days, scoped to the prefix, and the noncurrent versions with them.
+
+    The number is not invented in the template: `backup-logical.sh` has named
+    "the S3 lifecycle rule that expired remote copies at 90 days" since it was
+    written, as a rule to RESTORE alongside the bucket. This is that rule, so
+    the two must agree.
+
+    Versioning is on, so an expiration alone leaves noncurrent versions and
+    delete markers accumulating forever -- "90 days" would be true of the
+    listing and false of the bill.
+    """
+    rules = _bucket()["LifecycleConfiguration"]["Rules"]
+    live = [r for r in rules if r.get("Status") == "Enabled"]
+    assert live, "the backup bucket has no enabled lifecycle rule"
+    rule = next((r for r in live if r.get("Prefix", "").startswith("postgres")), None)
+    assert rule is not None, (
+        f"no lifecycle rule covers the postgres/ prefix backup-logical.sh writes "
+        f"to; rules cover {[r.get('Prefix') for r in live]}"
+    )
+    assert rule["ExpirationInDays"] == 90, (
+        f"remote dumps expire at {rule['ExpirationInDays']} days, but "
+        f"backup-logical.sh documents 90"
+    )
+    assert "NoncurrentVersionExpirationInDays" in rule, (
+        "versioning is on, so noncurrent versions must expire too or they are kept "
+        "forever"
+    )
+    assert rule.get("AbortIncompleteMultipartUpload"), (
+        "an upload interrupted mid-dump leaves billed parts that `aws s3 ls` "
+        "cannot show"
+    )
+
+    script = read("backup-logical.sh")
+    assert "90 days" in script, (
+        "backup-logical.sh no longer documents the 90-day rule this one implements"
+    )
+
+
+def test_the_backup_bucket_survives_the_stack_being_deleted() -> None:
+    """`DeletionPolicy: Delete` here is a way to lose the thing the resource
+    exists for. The orphaned-bucket hazard that caused the original deferral is
+    real and is the price; it is documented in the template and in README 12
+    rather than traded away."""
+    resource = _bucket_resource()
+    for key in ("DeletionPolicy", "UpdateReplacePolicy"):
+        assert resource.get(key) == "Retain", (
+            f"BackupBucket.{key} is {resource.get(key)!r}; deleting the stack would "
+            f"destroy every backup it has taken"
+        )
+
+
+def test_the_backup_bucket_refuses_plaintext_and_the_wrong_key() -> None:
+    """Both statements name the OBJECTS as well as the bucket.
+
+    `PutObject` is the one action this deployment performs and it acts on an
+    object ARN, so a policy naming only the bucket leaves it entirely uncovered
+    -- a Deny that reads as a control and stops nothing.
+    """
+    doc = _template_doc()
+    policies = [
+        b for b in doc["Resources"].values() if b["Type"] == "AWS::S3::BucketPolicy"
+    ]
+    assert len(policies) == 1, f"expected one bucket policy, found {len(policies)}"
+    statements = policies[0]["Properties"]["PolicyDocument"]["Statement"]
+    by_sid = {s["Sid"]: s for s in statements}
+
+    tls = by_sid.get("DenyInsecureTransport")
+    assert tls is not None, "the backup bucket does not require TLS"
+    assert tls["Effect"] == "Deny"
+    assert tls["Condition"] == {"Bool": {"aws:SecureTransport": False}}
+    resources = _as_list(tls["Resource"])
+    assert any("/*" in json.dumps(r) for r in resources), (
+        "the TLS denial covers the bucket but not its objects, so PutObject -- the "
+        "only action performed here -- is not covered"
+    )
+
+    # TWO encryption denials, and BOTH must use `...IfExists`.
+    #
+    # This is the defect that would have broken production while looking
+    # correct. backup-logical.sh runs `aws s3 cp --sse aws:kms` and names no
+    # key, so the request carries the algorithm header and NO key-id header. A
+    # condition key absent from a request does not equal anything -- so a plain
+    # `StringNotEquals` MATCHES, the Deny fires, and every night's upload dies
+    # with AccessDenied on a correctly encrypted object. Nothing short of a real
+    # upload would have shown it, which is why it is pinned here.
+    algorithm = by_sid.get("DenyUnencryptedOrNonKmsUploads")
+    assert algorithm is not None, (
+        "nothing stops a caller downgrading to SSE-S3 and writing every tenant's "
+        "rows under a key this deployment's KMS grant does not govern"
+    )
+    assert algorithm["Effect"] == "Deny"
+    assert "StringNotEquals" not in algorithm["Condition"], (
+        "a bare StringNotEquals denies the header-less request that bucket "
+        "default encryption is supposed to handle -- every upload would fail"
+    )
+    assert (
+        algorithm["Condition"]["StringNotEqualsIfExists"][
+            "s3:x-amz-server-side-encryption"
+        ]
+        == "aws:kms"
+    )
+
+    key = by_sid.get("DenyWrongEncryptionKey")
+    assert key is not None, (
+        "nothing stops a caller overriding the bucket default by NAMING a "
+        "different key"
+    )
+    assert key["Effect"] == "Deny"
+    assert "StringNotEquals" not in key["Condition"], (
+        "a bare StringNotEquals on the key id denies `aws s3 cp --sse aws:kms`, "
+        "which sends no key-id header at all"
+    )
+    assert key["Condition"]["StringNotEqualsIfExists"][
+        "s3:x-amz-server-side-encryption-aws-kms-key-id"
+    ] == {"Fn::GetAtt": "EncryptionKey.Arn"}
+
+
+def test_the_backup_bucket_is_not_the_transit_bucket() -> None:
+    """Two buckets, two lifetimes, and they must never be the same one.
+
+    The transit bucket of README 4b is created by hand as
+    `ramos-transit-<epoch>`, is granted a temporary read for the length of one
+    file transfer, and is DELETED in 4d. Writing backups into a bucket whose
+    whole design is that it is thrown away is the mistake this names.
+    """
+    name = _bucket()["BucketName"]
+    rendered = json.dumps(name)
+    assert "backups" in rendered, f"the backup bucket is named {rendered}"
+    assert "transit" not in rendered, "the backup bucket IS the transit bucket"
+    assert "artifact" not in rendered
+
+    readme = read("README.md")
+    assert "ramos-transit-" in readme, "README no longer describes the transit bucket"
+    # The transit bucket must still be temporary: created and deleted by hand,
+    # never by the stack.
+    doc = _template_doc()
+    for body in doc["Resources"].values():
+        if body["Type"] == "AWS::S3::Bucket":
+            assert "transit" not in json.dumps(body.get("Properties", {})), (
+                "the stack creates a transit bucket; it is supposed to be a "
+                "throwaway created by hand in step 4b"
+            )
+
+
+def test_the_instance_may_write_backups_and_nothing_more() -> None:
+    """AN EXACT ALLOW-LIST, replacing "no S3 permission at all".
+
+    That earlier test was right for a phase with no bucket and is the wrong
+    shape now: a prohibition that is satisfied by the absence of the whole
+    feature stops saying anything the moment the feature arrives. What has to
+    survive is narrower and more valuable -- these three actions and no fourth,
+    so that a future `s3:GetObject` added to make some diagnostic work fails
+    here rather than being noticed by nobody.
+    """
+    actions = {a for a in _actions(_role()) if a.startswith("s3:")}
+    assert actions == {"s3:PutObject", "s3:AbortMultipartUpload", "s3:ListBucket"}, (
+        f"the instance role's S3 actions are {sorted(actions)}, expected exactly "
+        f"s3:PutObject, s3:AbortMultipartUpload and s3:ListBucket"
+    )
+
+    by_sid = {st.get("Sid"): st for _, st in _statements(_role())}
+
+    put = by_sid["WriteOwnBackups"]
+    assert set(_as_list(put["Action"])) == {"s3:PutObject", "s3:AbortMultipartUpload"}
+    target = json.dumps(put["Resource"])
+    assert "BackupBucket" in target, "PutObject is not scoped to the backup bucket"
+    assert "postgres/*" in target, (
+        f"PutObject reaches the whole bucket rather than the prefix "
+        f"backup-logical.sh writes: {target}"
+    )
+
+    listing = by_sid["ListOwnBackupPrefix"]
+    assert _as_list(listing["Action"]) == ["s3:ListBucket"]
+    # ListBucket is a bucket-level action -- there is no object ARN form of it,
+    # so the narrowing has to come from the condition and its absence is not
+    # visible in the Resource.
+    assert listing["Condition"]["StringLike"]["s3:prefix"] == "postgres/*", (
+        "s3:ListBucket is unconditioned, so it lists every key in the bucket"
+    )
+
+
+def test_the_instance_can_encrypt_a_backup_without_being_able_to_read_one() -> None:
+    """kms:Decrypt IS granted here and that is not a contradiction.
+
+    `aws s3 cp` multiparts above 8 MB and the dump is ~85 MB, and S3 SSE-KMS
+    multipart requires the caller to hold kms:Decrypt as well as
+    kms:GenerateDataKey -- the data key is decrypted when the parts are
+    assembled. Granting only GenerateDataKey gives a backup that works while the
+    database is small and fails part way through an upload the night it is not.
+
+    What makes it safe is two separate facts, and this asserts BOTH because
+    either alone would be the overclaim: there is no s3:GetObject, so no S3 call
+    this role can make produces ciphertext for the permission to act on; and the
+    ViaService condition means the key is usable only as S3 acting for this
+    role, never directly against an EBS volume's data key or an RDS snapshot's.
+    """
+    by_sid = {st.get("Sid"): st for _, st in _statements(_role())}
+    kms = by_sid["EncryptBackupsWithTheStackKey"]
+    assert set(_as_list(kms["Action"])) == {"kms:GenerateDataKey", "kms:Decrypt"}
+    assert kms["Resource"] == {"Fn::GetAtt": "EncryptionKey.Arn"}
+    via = kms["Condition"]["StringEquals"]["kms:ViaService"]
+    assert "s3." in json.dumps(via), (
+        f"the backup KMS grant is not confined to S3: {via!r} -- the role could "
+        f"decrypt anything else this key protects, directly"
+    )
+    assert "s3:GetObject" not in _actions(_role()), (
+        "kms:Decrypt is only safe because there is no S3 call that can produce "
+        "ciphertext for it"
+    )
+
+
+def test_no_grant_anywhere_lets_the_instance_read_or_destroy_a_backup() -> None:
+    """The prohibition, restated now that the bucket exists to be prohibited on.
+
+    An instance that can read its own backups is an instance an attacker reads
+    every tenant's rows from without touching the database; one that can delete
+    them is a step from ransomware. Checked against a WIDER list than the three
+    obvious names, because the ways to acquire the capability are not all
+    spelled the same: PutBucketVersioning could switch versioning off,
+    PutLifecycleConfiguration could expire everything tomorrow, and
+    PutBucketPolicy could remove the TLS and key denials.
+    """
+    actions = _actions(_role())
+    for forbidden in (
+        "s3:GetObject",
+        "s3:GetObjectVersion",
+        "s3:DeleteObject",
+        "s3:DeleteObjectVersion",
+        "s3:DeleteBucket",
+        "s3:PutBucketPolicy",
+        "s3:PutBucketVersioning",
+        "s3:PutLifecycleConfiguration",
+        "s3:*",
+        "*",
+    ):
+        assert forbidden not in actions, f"the instance role grants {forbidden}"
+    assert not any(a.endswith("*") for a in actions if a.startswith("s3:")), (
+        f"a wildcard S3 action would swallow GetObject: "
+        f"{sorted(a for a in actions if a.startswith('s3:'))}"
+    )
+
+
+def test_aborting_an_upload_is_cleanup_and_cannot_reach_a_finished_backup(
+) -> None:
+    """s3:AbortMultipartUpload is granted, and it is NOT a deletion capability.
+
+    It acts only on a multipart transfer still in progress -- it discards the
+    parts of an upload that never completed, and has no effect whatever on an
+    object that exists. Removing a finished archive needs s3:DeleteObject or
+    s3:DeleteObjectVersion, and this asserts that neither arrived alongside it,
+    because "we granted an S3 cleanup action" is exactly the sentence under
+    which a delete permission would travel unnoticed.
+
+    Why it is here at all: the dump is ~85 MB, `aws s3 cp` multiparts above
+    8 MB, and s3transfer aborts a failed upload. Without the action that abort
+    is refused -- not failing the backup, which has already failed and said so,
+    but printing a SECOND AccessDenied in the journal underneath the one that
+    matters, and sending an operator after the wrong permission.
+
+    THREE SCOPING RULES, each asserted rather than described:
+      1. it sits on the OBJECT statement, with PutObject;
+      2. its resource is the postgres/* prefix, not the bucket, not the account;
+      3. it is NOT on the bucket-level ListBucket statement, where it would
+         neither belong nor be meaningful.
+    """
+    by_sid = {st.get("Sid"): st for _, st in _statements(_role())}
+
+    put = by_sid["WriteOwnBackups"]
+    assert "s3:AbortMultipartUpload" in _as_list(put["Action"]), (
+        "the abort action is not on the object statement beside PutObject"
+    )
+    resource = json.dumps(put["Resource"])
+    assert "BackupBucket" in resource and "postgres/*" in resource, (
+        f"the abort action reaches more than the backup prefix: {resource}"
+    )
+
+    listing = by_sid["ListOwnBackupPrefix"]
+    assert "s3:AbortMultipartUpload" not in _as_list(listing["Action"]), (
+        "the abort action was added to the BUCKET-level statement, where its "
+        "resource is the whole bucket rather than the backup prefix"
+    )
+    assert _as_list(listing["Action"]) == ["s3:ListBucket"], (
+        f"the bucket-level statement grants more than listing: "
+        f"{_as_list(listing['Action'])}"
+    )
+    assert listing["Condition"]["StringLike"]["s3:prefix"] == "postgres/*", (
+        "the ListBucket prefix restriction was lost while adding the abort action"
+    )
+
+    # And the KMS grant is untouched by all of it.
+    kms = by_sid["EncryptBackupsWithTheStackKey"]
+    assert set(_as_list(kms["Action"])) == {"kms:GenerateDataKey", "kms:Decrypt"}
+    assert "s3." in json.dumps(kms["Condition"]["StringEquals"]["kms:ViaService"])
+
+    # THE POINT: cleanup, not deletion. An abort grant that arrived with a
+    # delete grant would be a deletion capability wearing a cleanup name.
+    actions = _actions(_role())
+    for deletion in (
+        "s3:DeleteObject",
+        "s3:DeleteObjectVersion",
+        "s3:DeleteBucket",
+        "s3:GetObject",
+        "s3:GetObjectVersion",
+    ):
+        assert deletion not in actions, (
+            f"{deletion} was granted alongside s3:AbortMultipartUpload, which "
+            f"turns a cleanup permission into a way to destroy or read a backup"
+        )
+
+    # THE JUSTIFICATION HAS TO BE WHERE THE GRANT IS.
+    #
+    # Scoped to the statement's own comment block and to the runbook's IAM
+    # record -- not to a character window around them and not to the document
+    # as a whole. Both looser forms survived a mutation that deleted the
+    # justification outright, because the words "cleanup" and "failed" appear
+    # near this grant for other reasons: the lifecycle rule's own comment, and
+    # the summary table in section 12. A check that passes on a neighbour is
+    # not checking this.
+    template = read("infrastructure.yaml")
+    statement = template[
+        template.index("- Sid: WriteOwnBackups") : template.index(
+            "- Sid: ListOwnBackupPrefix"
+        )
+    ]
+    assert "s3:AbortMultipartUpload" in statement
+    assert re.search(r"\bcleanup\b", statement, re.IGNORECASE), (
+        "the WriteOwnBackups statement does not describe the abort action as "
+        "cleanup, so the next reviewer meets a delete-shaped verb with no reason "
+        "beside it"
+    )
+    assert re.search(
+        r"NOT DELETION|not a deletion|cannot.{0,40}delete|no effect", statement,
+        re.IGNORECASE,
+    ), (
+        "the WriteOwnBackups statement does not say the abort action cannot "
+        "reach a completed object"
+    )
+
+    record = _runbook_section("### 1b.")
+    justified = [
+        s
+        for s in _sentences(record)
+        if "AbortMultipartUpload" in s
+        and re.search(r"\b(cleanup|failed)\b", s, re.IGNORECASE)
+    ]
+    assert justified, (
+        "the runbook's IAM record does not state that s3:AbortMultipartUpload is "
+        "cleanup of a FAILED upload rather than deletion of a completed backup"
+    )
+    assert re.search(
+        r"(no effect|cannot|not deletion)", " ".join(justified), re.IGNORECASE
+    ) or any(
+        re.search(r"(no effect whatever|DeleteObject)", s, re.IGNORECASE)
+        for s in _sentences(record)
+        if "abort" in s.lower()
+    ), (
+        "the runbook's IAM record does not say the abort action cannot remove a "
+        "finished archive"
+    )
+
+
+# ------------------------------------------------------ the backup unit + timer
+
+
+def test_the_backup_unit_runs_as_the_backup_user_and_not_the_application() -> None:
+    """The OS boundary is what makes the IAM split worth anything.
+
+    If the internet-facing process could read the BYPASSRLS credential off the
+    disk it shares, an attacker would not bother with S3 at all -- they would
+    open a direct unscoped connection and take a LIVE copy rather than last
+    night's. Asserted on the unit's own directives, not on the runbook prose
+    that used to carry them.
+    """
+    unit = read("ramos-backup.service")
+    assert "\nUser=ramosbackup\n" in unit
+    assert "\nGroup=ramosbackup\n" in unit
+    assert "\nUser=ramos\n" not in unit, "the backup runs as the application user"
+    assert "\nExecStart=" in unit
+    exec_line = next(
+        line for line in unit.splitlines() if line.startswith("ExecStart=")
+    )
+    assert "/opt/ramos/deploy/aws/backup-logical.sh" in exec_line, (
+        f"the unit does not run the canonical script: {exec_line}"
+    )
+    assert "flock" in exec_line, (
+        "a hand-run drill during the scheduled run would dump twice and race on "
+        "the same directory"
+    )
+
+
+def test_the_backup_unit_refuses_to_run_without_valid_configuration() -> None:
+    """Two separate refusals, and the second is the one that matters.
+
+    `EnvironmentFile=` with no leading `-` makes systemd refuse to start the
+    unit when the file is absent -- that half is about a missing file. The
+    ExecStartPre guard is about a file that EXISTS and is readable by somebody
+    else: a backup.env left 0644 by an operator editing it as root is a
+    BYPASSRLS credential the ramos user can read, the backup would succeed every
+    night, and nothing else in the deployment would notice.
+    """
+    unit = read("ramos-backup.service")
+    assert "\nEnvironmentFile=/etc/ramos/backup.env\n" in unit
+    assert "EnvironmentFile=-" not in unit, (
+        "the leading `-` makes a missing credential file a silent default"
+    )
+    # The application's own environment files must not be here: this unit has no
+    # business holding RAMOS_SESSION_SECRET, DATABASE_URL or UW_API_KEY.
+    assert "/run/ramos/env" not in unit, (
+        "the backup unit loads the application's secrets, which it does not need"
+    )
+    assert "/etc/ramos/production.env" not in unit
+
+    pre = [line for line in unit.splitlines() if line.startswith("ExecStartPre=")]
+    assert pre, "nothing checks the credential file's permissions before using it"
+    guard = "\n".join(pre)
+    assert "/etc/ramos/backup.env" in guard
+    assert "exit 1" in guard, "the guard reports rather than refuses"
+
+    # THE COMPARISON, not the error message beside it. Mutating the test
+    # `= "600 ramosbackup ramosbackup"` to `= "644 root root"` left the guard
+    # accepting a world-readable BYPASSRLS credential -- and a substring check
+    # still passed, because the echo it prints on failure says "expected 600
+    # ramosbackup ramosbackup". The message is prose; this is the test.
+    compared = re.findall(r'=\s*"([0-7]{3} \w+ \w+)"', guard)
+    assert compared == ["600 ramosbackup ramosbackup"], (
+        f"the guard compares against {compared}, not 0600 ramosbackup:ramosbackup"
+    )
+
+
+def test_the_backup_unit_points_home_at_a_directory_it_can_read() -> None:
+    """The libpq EACCES trap, one unit over -- and it would have failed nightly.
+
+    libpq resolves its default CLIENT CERTIFICATE path from $HOME before every
+    connection and tolerates that file being absent but not unreadable: ENOENT
+    it carries on from, EACCES it refuses the connection. `ramosbackup` is
+    created with --no-create-home so its passwd home is /home/ramosbackup, which
+    does not exist, and ProtectHome=yes masks /home in any case -- so every
+    pg_dump would have died on an error naming a certificate nothing asks for,
+    reading as "the database is down". This is the same defect that killed the
+    first production start of ramos.service.
+
+    The ORDER is load-bearing: systemd applies Environment= and EnvironmentFile=
+    in written order, so a HOME= appearing in backup.env would win from above.
+    """
+    unit = read("ramos-backup.service")
+    assert "\nEnvironment=HOME=/var/lib/ramos-backups\n" in unit, (
+        "HOME is unset, so libpq will stat /home/ramosbackup/.postgresql/ under "
+        "ProtectHome=yes and get EACCES on every connection"
+    )
+    lines = unit.splitlines()
+    home = next(i for i, ln in enumerate(lines) if ln.startswith("Environment=HOME="))
+    envfile = next(
+        i for i, ln in enumerate(lines) if ln.startswith("EnvironmentFile=")
+    )
+    assert home > envfile, (
+        "Environment=HOME is written before EnvironmentFile=, so a HOME in "
+        "backup.env would silently win and put the defect back"
+    )
+    assert "\nProtectHome=yes\n" in unit, "hardening was dropped to fix HOME"
+    assert "\nReadWritePaths=/var/lib/ramos-backups\n" in unit
+    assert "ReadWritePaths=/opt/ramos" not in unit, (
+        "the unit could rewrite the script it runs"
+    )
+    assert "ReadWritePaths=/etc/ramos" not in unit, (
+        "the unit could rewrite the credential file it reads"
+    )
+
+
+def test_the_backup_unit_is_hardened_like_the_others() -> None:
+    """Not a new convention: the same directives ramos-secrets.service carries."""
+    unit = read("ramos-backup.service")
+    for directive in (
+        "NoNewPrivileges=yes",
+        "PrivateTmp=yes",
+        "ProtectSystem=strict",
+        "ProtectHome=yes",
+        "ProtectKernelTunables=yes",
+        "ProtectKernelModules=yes",
+        "ProtectControlGroups=yes",
+        "RestrictSUIDSGID=yes",
+        "RestrictNamespaces=yes",
+        "LockPersonality=yes",
+        "SystemCallArchitectures=native",
+        "CapabilityBoundingSet=",
+    ):
+        assert f"\n{directive}\n" in unit, f"ramos-backup.service is missing {directive}"
+
+
+def test_the_application_does_not_depend_on_its_backup_in_either_direction() -> None:
+    """A failed backup must never stop the application from starting, and the
+    application being down must never suppress a backup -- the database is on
+    RDS and is reachable either way."""
+    backup = read("ramos-backup.service")
+    app = read("ramos.service")
+    directives = [
+        line
+        for line in backup.splitlines()
+        if line.split("=", 1)[0]
+        in ("Requires", "Wants", "After", "Before", "BindsTo", "PartOf")
+    ]
+    joined = "\n".join(directives)
+    assert "ramos.service" not in joined, (
+        f"the backup is ordered against the application: {joined}"
+    )
+    for line in app.splitlines():
+        if line.split("=", 1)[0] in (
+            "Requires",
+            "Wants",
+            "After",
+            "Before",
+            "BindsTo",
+            "PartOf",
+            "OnFailure",
+        ):
+            assert "ramos-backup" not in line, (
+                f"ramos.service depends on the backup: {line}"
+            )
+
+
+def test_enabling_the_backup_enables_the_timer_and_not_a_boot_time_dump() -> None:
+    """A [Install] section on the service would attach a full database dump to
+    every boot, IN ADDITION to the timer's own Persistent= catch-up.
+
+    Read as PARSED SECTIONS, never as a substring: the unit's own closing
+    comment contains the literal text "[Install]" while explaining why there is
+    none, and a text search matches the explanation. That is the vacuous
+    assertion this module keeps re-learning -- assert on what runs, never on
+    what is written about it.
+    """
+    assert "Install" not in _unit_sections("ramos-backup.service"), (
+        "ramos-backup.service can be enabled, which would dump on every boot"
+    )
+    assert "Install" in _unit_sections("ramos-backup.timer"), (
+        "the timer has no [Install] section, so it cannot be enabled at all"
+    )
+    timer = read("ramos-backup.timer")
+    assert "\nWantedBy=timers.target\n" in timer
+
+
+def test_the_timer_is_nightly_persistent_and_clear_of_the_rds_windows(
+    template: dict,
+) -> None:
+    """A dump competing with the mechanism that IS the primary backup.
+
+    RDS declares both windows in infrastructure.yaml and this timer is in
+    another file, which is how the two come to overlap. Compared against the
+    template rather than against a remembered time, so moving either window
+    fails here.
+    """
+    timer = read("ramos-backup.timer")
+    calendars = [
+        line.split("=", 1)[1].strip()
+        for line in timer.splitlines()
+        if line.startswith("OnCalendar=")
+    ]
+    assert len(calendars) == 1, f"expected one OnCalendar, found {calendars}"
+    spec = calendars[0]
+    assert spec.startswith("*-*-*"), f"the timer is not daily: {spec}"
+    assert spec.endswith("UTC"), f"the timer's time is not pinned to UTC: {spec}"
+    assert "\nPersistent=true\n" in timer, (
+        "a missed occurrence is skipped rather than run after the next boot -- "
+        "and the occurrence most likely to be missed is the one after an incident"
+    )
+
+    hour, minute = (int(p) for p in spec.split()[1].split(":")[:2])
+    start = hour * 60 + minute
+    jitter = next(
+        (
+            int(line.split("=", 1)[1].strip().rstrip("s"))
+            for line in timer.splitlines()
+            if line.startswith("RandomizedDelaySec=")
+        ),
+        0,
+    )
+    latest = start + jitter // 60
+
+    db = template["Resources"]["Database"]["Properties"]
+    windows = [db["PreferredBackupWindow"], db["PreferredMaintenanceWindow"]]
+    for window in windows:
+        # "03:00-04:00" or "sun:04:30-sun:05:30"
+        opens, closes = window.split("-")
+        opens = opens.split(":", 1)[1] if opens.count(":") == 2 else opens
+        closes = closes.split(":", 1)[1] if closes.count(":") == 2 else closes
+        o_h, o_m = (int(p) for p in opens.split(":"))
+        c_h, c_m = (int(p) for p in closes.split(":"))
+        o, c = o_h * 60 + o_m, c_h * 60 + c_m
+        assert not (o <= start <= c or o <= latest <= c), (
+            f"the backup starts between {start // 60:02d}:{start % 60:02d} and "
+            f"{latest // 60:02d}:{latest % 60:02d} UTC, inside the RDS window "
+            f"{window}"
+        )
+
+
+# -------------------------------------------------------- the runbook's halves
+
+
+def test_the_runbook_separates_new_provisioning_from_existing_production() -> None:
+    """The two paths are different procedures and conflating them is how an
+    operator re-runs first-boot provisioning on a live instance.
+
+    bootstrap.sh installs the units on a FRESH host. An existing host gets the
+    two files copied and nothing else -- no package install, no virtualenv
+    rebuild, no production.env re-seed, no rsyslog restart.
+    """
+    readme = read("README.md")
+    sentences = _sentences(readme)
+
+    new_path = [
+        s
+        for s in sentences
+        if re.search(r"\b(new|fresh|replacement)\b", s, re.IGNORECASE)
+        and re.search(r"bootstrap\.sh", s)
+    ]
+    assert new_path, "the runbook never says bootstrap.sh is the new-host path"
+
+    # IN THE BACKUP SECTION, not merely somewhere in a 1,900-line document.
+    # A whole-file search passed after the warning was deleted from step 12,
+    # because step 11's monitoring rollout carries one of its own -- so the
+    # check was answering a question about a different procedure.
+    #
+    # AND NOT ONLY IN THE HEADING. Deleting the emphatic warning from the body
+    # of 12c left "#### 12c. ... and DO NOT rerun bootstrap" standing, and a
+    # section-wide sentence search passed on the heading alone. A heading is a
+    # label; the operator who is about to do the wrong thing is reading the
+    # paragraph.
+    backup_section = _runbook_section("### 12. Backups")
+    body = "\n".join(
+        line for line in backup_section.split("\n") if not line.startswith("#")
+    )
+    existing = [
+        s
+        for s in _sentences(body)
+        if re.search(r"\b(do not|must not|never)\b", s, re.IGNORECASE)
+        and re.search(r"\b(re-?run|re-?play|replay)\w*\b", s, re.IGNORECASE)
+        and re.search(r"bootstrap", s, re.IGNORECASE)
+    ]
+    assert existing, (
+        "the backup rollout procedure does not forbid replaying bootstrap.sh on "
+        "the existing production instance"
+    )
+
+    # And the targeted rollout has to actually be there, not merely promised.
+    assert "install -m 0644 /opt/ramos/deploy/aws/ramos-backup.service" in readme, (
+        "there is no targeted install procedure for an existing instance"
+    )
+    assert "install -m 0644 /opt/ramos/deploy/aws/ramos-backup.timer" in readme
+
+
+def test_the_runbook_covers_the_whole_backup_lifecycle() -> None:
+    """Each of these is a question an operator asks at 2am, and a runbook that
+    answers eight of nine sends them to improvise the ninth."""
+    readme = read("README.md").lower()
+    for topic, needle in (
+        ("enabling the timer", "systemctl enable --now ramos-backup.timer"),
+        ("a manual first run", "systemctl start ramos-backup.service"),
+        ("timer status", "systemctl list-timers"),
+        ("reading the journal", "journalctl -u ramos-backup"),
+        ("validating a local archive", "pg_restore --list"),
+        ("validating the remote object", "list-objects-v2"),
+        ("the restore drill", "--exit-on-error"),
+        ("dropping the drill database", "dropdb"),
+        ("destroying the drill dump", "shred"),
+        ("rollback", "systemctl disable --now ramos-backup.timer"),
+    ):
+        assert needle in readme, f"the runbook does not cover {topic} ({needle!r})"
+
+
+def test_the_runbook_names_the_operator_only_secret_step() -> None:
+    """The one thing source cannot do, and WHY -- because the why is what stops
+    somebody helpfully automating it into Parameter Store next quarter.
+
+    There is ONE instance role, shared by every OS user on the host, and its
+    grant covers parameter/ramos/production/*. Any parameter there is readable
+    by the ramos user with a single get-parameter call. IAM cannot distinguish
+    OS users, so SSM is structurally unable to keep this credential from the
+    application.
+    """
+    readme = read("README.md")
+    assert "/etc/ramos/backup.env" in readme
+    assert "install -m 0600 -o ramosbackup -g ramosbackup" in readme, (
+        "the runbook does not create the credential file with the mode the unit "
+        "requires"
+    )
+    assert "sslmode=verify-full" in readme
+    assert "sslrootcert=/etc/ramos/rds-ca.pem" in readme, (
+        "the backup DSN does not pin the RDS CA bootstrap.sh installs"
+    )
+
+    # BOTH halves of the reason, in the section that makes the decision.
+    # Requiring either alone let a mutation delete the structural fact -- one
+    # role, shared by every OS user -- while a sentence elsewhere kept the test
+    # green. The two together are the argument; one of them is a slogan.
+    #
+    # Every pattern is whitespace-tolerant: README.md is hard wrapped at ~79
+    # columns, so "IAM cannot distinguish" has a newline inside it on the page
+    # and `\s+` is the difference between this checking something and checking
+    # nothing.
+    secret_section = _runbook_section("#### 12a.")
+    assert re.search(r"one\s+instance\s+role", secret_section, re.IGNORECASE), (
+        "the runbook does not say there is ONE instance role shared by every OS "
+        "user, which is the whole reason this credential cannot live in SSM"
+    )
+    assert re.search(
+        r"IAM\s+cannot\s+distinguish\s+OS\s+users", secret_section, re.IGNORECASE
+    ), "the runbook does not say IAM cannot distinguish OS users"
+    assert re.search(r"parameter/ramos/production", secret_section), (
+        "the runbook does not name the prefix the ramos user could read it from"
+    )
+
+    # And the boundary is proved on the instance rather than asserted.
+    assert "sudo -u ramos cat /etc/ramos/backup.env" in readme
+
+
+def test_no_backup_credential_is_committed_anywhere() -> None:
+    """A password in any of these files would be in the artifact and in git."""
+    for name in (
+        "ramos-backup.service",
+        "ramos-backup.timer",
+        "backup-logical.sh",
+        "bootstrap.sh",
+        "production.env.example",
+        "infrastructure.yaml",
+        "README.md",
+    ):
+        text = read(name)
+        # EVERY DSN in the file, wherever it appears -- in a comment, in a
+        # runbook code block, in a usage line. One rule for all of them: the
+        # password half must be a placeholder, never a value.
+        #
+        # PLACEHOLDERS ARE ENUMERATED, not pattern-matched. `%s` is the printf
+        # substitution the runbook's own safe-write flow uses; the password is
+        # typed at a `read -rs` prompt and never appears in the document at all.
+        # `$PW` and `...` are the other two forms in use. Anything else is
+        # treated as a credential, which is the right default: a new spelling
+        # should have to be added here deliberately.
+        placeholders = {"...", "PASSWORD", "%s", "$PW", "${PW}", "<password>"}
+        for match in re.finditer(
+            r"postgresql://([\w$%{}]+):([^@\s'\"]+)@", text, re.IGNORECASE
+        ):
+            secret = match.group(2)
+            assert secret in placeholders or set(secret) <= set("."), (
+                f"{name} carries what looks like a real password in a DSN: "
+                f"role {match.group(1)!r}, password of {len(secret)} characters "
+                f"(the value is not printed)"
+            )
+
+    example = read("production.env.example")
+    assert "\nRAMOS_BACKUP_URL=\n" in example, (
+        "the application's own env file must leave RAMOS_BACKUP_URL empty -- it "
+        "names a BYPASSRLS role the application must never reach"
+    )
+
+
+def test_the_restore_drill_verifies_a_table_rls_actually_governs() -> None:
+    """The drill has to ask the same question the backup does.
+
+    `price_bar` is shared market-reference data and is NOT under FORCE ROW LEVEL
+    SECURITY, so an archive blanked by --enable-row-security carries every one
+    of its rows. A drill verifying it would pass on a dump with no client data
+    in it -- the exact failure backup-logical.sh selects its witness table to
+    catch, and the drill instructions used to name price_bar.
+
+    READ AS COMMANDS, NOT AS TEXT. Three mutations of this procedure survived a
+    whole-section substring check, because 13 explains each rule in prose
+    directly above the command that implements it: deleting `--exit-on-error`
+    from the pg_restore line left the words "--exit-on-error" in the paragraph
+    above, and a document that explains a step it no longer performs is
+    precisely what this is meant to catch.
+    """
+    commands = _commands(_runbook_section("### 13. Prove a restore"))
+    joined = "\n".join(commands)
+
+    assert any("--exit-on-error" in c for c in commands), (
+        f"the drill can report success on a half-finished restore: "
+        f"{[c for c in commands if 'pg_restore' in c]}"
+    )
+
+    counted = re.findall(r"count\(\*\)\s+FROM\s+([\w<>]+)", joined)
+    assert counted, "the drill counts nothing"
+    assert "price_bar" not in counted, (
+        "the drill verifies price_bar, which is not under FORCE RLS -- an "
+        "RLS-blanked dump would pass it"
+    )
+    assert "pg_policy" in counted, (
+        f"the drill never counts pg_policy, so it says nothing about whether "
+        f"tenant isolation came back; it counts {counted}"
+    )
+    assert "pg_class" in joined and "relforcerowsecurity" in joined, (
+        "the drill does not verify FORCE ROW LEVEL SECURITY survived"
+    )
+
+    assert any(c.startswith("shred") for c in commands), (
+        "the drill does not shred the dump -- it is every tenant's financial "
+        "data, RLS-bypassed and decrypted, in one flat file"
+    )
+    assert not any(re.match(r"rm\s", c) and "DUMP" in c for c in commands), (
+        "the drill removes the dump with rm rather than shred"
+    )
+
+    warned = [
+        s
+        for s in _sentences(_runbook_section("### 13. Prove a restore"))
+        if re.search(r"\b(never|do not|must not)\b", s, re.IGNORECASE)
+        and "REASSIGN OWNED" in s
+    ]
+    assert warned, "the drill does not warn against REASSIGN OWNED"
+
+
+def test_the_script_points_at_the_runbook_instead_of_half_a_procedure() -> None:
+    """ONE copy of the drill, and it is the runbook's.
+
+    `backup-logical.sh` used to print a runnable-looking drill of its own, with
+    `<rds-endpoint>` and `ramos_master:...` placeholders in it. That was worse
+    than printing nothing: a half-complete command is the kind a tired operator
+    fills in from memory at the wrong moment, and the two edits most likely to
+    be made to it are the two that matter -- dropping `--exit-on-error`, and
+    pointing `-d` at a database whose name is one word from `ramos`. It was also
+    a second statement of a procedure that already exists, which is how the two
+    come to disagree.
+
+    What the script prints now is the part the runbook CANNOT know -- this run's
+    archive key, local path and witness table -- plus the four rules as prose,
+    and a pointer to README 13.
+    """
+    script = read("backup-logical.sh")
+    footer = script[script.index("RESTORE DRILL") :]
+
+    assert "README.md" in footer and "13" in footer, (
+        "the script no longer points an operator at the canonical procedure"
+    )
+
+    # The run-specific facts the runbook cannot carry.
+    for fact in ("${BUCKET}", "${key}", "${witness}", "${live_rows}"):
+        assert fact in footer, f"the footer no longer reports {fact}"
+
+    # AND NO COPYABLE COMMAND.
+    #
+    # READ AS LINES THAT BEGIN WITH AN EXECUTABLE, not as a substring search
+    # over the whole footer -- because the footer now EXPLAINS that it used to
+    # print `ramos_master:...` placeholders, and a substring check matched its
+    # own explanation. That is the identical trap this module keeps re-learning,
+    # and it caught this test before the test caught anything.
+    executables = (
+        "psql", "pg_restore", "pg_dump", "createdb", "dropdb", "aws", "shred",
+        "sudo", "createuser",
+    )
+    command_lines = [
+        line.strip()
+        for line in footer.splitlines()
+        if line.strip().split(" ")[0].rstrip(":") in executables
+    ]
+    assert not command_lines, (
+        f"the footer prints runnable commands again; the procedure belongs in "
+        f"README 13 alone, and a half-filled command is what an operator "
+        f"completes from memory: {command_lines}"
+    )
+
+    # The four rules survive as PROSE, because a drill improvised without the
+    # runbook should at least be improvised against them.
+    lowered = footer.lower()
+    for rule in ("--exit-on-error", "isolated", "shred", "pg_policy",
+                 "relforcerowsecurity", "price_bar", "reassign owned",
+                 "migration runner"):
+        assert rule.lower() in lowered, f"the footer no longer states: {rule}"
+
+
+def test_the_drill_drops_only_the_database_it_named() -> None:
+    """`dropdb ramos` is one word away from `dropdb "$DRILL"`, and the drill runs
+    against the same RDS instance production is on."""
+    commands = _commands(_runbook_section("### 13. Prove a restore"))
+    drops = [c for c in commands if c.startswith("dropdb")]
+    assert drops, "the runbook never drops the drill database"
+    for line in drops:
+        assert "DRILL" in line, (
+            f"the runbook drops a literal database name rather than the variable "
+            f"it created: {line}"
+        )
+    joined = "\n".join(commands)
+    assert 'DRILL" != ramos' in joined, (
+        "the drill does not refuse to run against the production database name"
+    )
+
+
+def test_the_drill_never_runs_the_migration_runner() -> None:
+    """A drill that ends by MUTATING the thing it was verifying has verified
+    nothing -- and the migration runner would apply whatever the checked-out
+    source happens to have to a snapshot of production."""
+    for label, body in (
+        ("README 13", _runbook_section("### 13. Prove a restore")),
+        ("backup-logical.sh", read("backup-logical.sh")),
+    ):
+        commands = (
+            _commands(body)
+            if label.startswith("README")
+            else [
+                ln.strip()
+                for ln in body.splitlines()
+                if ln.strip() and not ln.strip().startswith("#")
+            ]
+        )
+        assert not [c for c in commands if "ramos.jobs.migrate" in c], (
+            f"{label} runs the migration runner against a restored database"
+        )
+        warned = [
+            s
+            for s in _sentences(body)
+            if re.search(r"\b(never|do not|must not)\b", s, re.IGNORECASE)
+            and re.search(r"migration runner", s, re.IGNORECASE)
+        ]
+        assert warned, f"{label} does not warn against the migration runner"
+
+
+def test_the_expiry_and_the_delete_marker_rules_are_separate() -> None:
+    """THIS ONE COULD NOT HAVE DEPLOYED, and no static check saw it.
+
+    S3 treats `Expiration.Days` and `Expiration.ExpiredObjectDeleteMarker` as
+    MUTUALLY EXCLUSIVE, and CloudFormation flattens `ExpirationInDays` and
+    `ExpiredObjectDeleteMarker` into exactly that one element. A rule carrying
+    both is refused by the S3 API at deploy time -- *after* the stack has begun
+    updating -- with "Found mutually exclusive parameters 'Days' and
+    'ExpiredObjectDeleteMarker'". The template parses, cfn-lint is silent, and
+    the first version of this file had both in one rule.
+    """
+    rules = _bucket()["LifecycleConfiguration"]["Rules"]
+    for rule in rules:
+        has_days = "ExpirationInDays" in rule or "ExpirationDate" in rule
+        has_marker = "ExpiredObjectDeleteMarker" in rule
+        assert not (has_days and has_marker), (
+            f"lifecycle rule {rule.get('Id')!r} sets both an expiration age and "
+            f"ExpiredObjectDeleteMarker; S3 refuses that combination at deploy "
+            f"time"
+        )
+
+    markers = [r for r in rules if r.get("ExpiredObjectDeleteMarker")]
+    assert len(markers) == 1, (
+        "versioning is on, so without an ExpiredObjectDeleteMarker rule the "
+        "bucket accumulates one zero-byte delete marker per backup, forever"
+    )
+    assert markers[0].get("Prefix", "").startswith("postgres"), (
+        "the delete-marker rule is not scoped to the backup prefix"
+    )
+
+
+def test_the_effective_destruction_age_is_stated_rather_than_implied() -> None:
+    """"90 days" is not when the data goes, and the difference is 30 days of
+    retained client financial data.
+
+    On a VERSIONED bucket `ExpirationInDays` deletes nothing: it writes a delete
+    marker and the object becomes noncurrent. The noncurrent clock then runs
+    from that day. So expiry 90 + noncurrent 30 means HIDDEN at 90 and DESTROYED
+    at 120 -- which is a defensible policy and an indefensible surprise, so the
+    template and the runbook both have to say the real number.
+    """
+    rule = next(
+        r
+        for r in _bucket()["LifecycleConfiguration"]["Rules"]
+        if r.get("Prefix", "").startswith("postgres") and "ExpirationInDays" in r
+    )
+    hidden = rule["ExpirationInDays"]
+    noncurrent = rule["NoncurrentVersionExpirationInDays"]
+    destroyed = hidden + noncurrent
+
+    assert _bucket()["VersioningConfiguration"]["Status"] == "Enabled", (
+        "this test's arithmetic only holds on a versioned bucket"
+    )
+
+    readme = read("README.md")
+    assert str(destroyed) in readme, (
+        f"the runbook never states the effective destruction age of {destroyed} "
+        f"days ({hidden} hidden + {noncurrent} noncurrent); an operator reading "
+        f"'{hidden} days' would believe the data is gone 30 days before it is"
+    )
+    template = read("infrastructure.yaml")
+    assert str(destroyed) in template, (
+        f"the template does not record that a backup is destroyed at "
+        f"{destroyed} days rather than {hidden}"
+    )
+
+    section = _runbook_section("### 12. Backups")
+    assert re.search(r"hidden at .?90", section, re.IGNORECASE), (
+        "the runbook does not say a backup is HIDDEN at 90 rather than deleted"
+    )
+    assert re.search(rf"destroyed at .?{destroyed}", section, re.IGNORECASE), (
+        f"the runbook does not say a backup is DESTROYED at {destroyed}"
+    )
+
+
+def test_the_operator_never_types_the_backup_password_where_it_can_be_read() -> None:
+    r"""Three places a password leaks, and a plausible-looking command for each.
+
+    `psql -c "ALTER ROLE ... PASSWORD '...'"` puts it in argv, where every user
+    on the box reads it with `ps`. Typing the same statement INTO psql puts it
+    in ~/.psql_history and, depending on log_statement, the RDS log. A here-doc
+    carrying it puts the body into the shell's history along with the command.
+
+    `\password` avoids all three at once -- it prompts with echo off, hashes
+    client-side, and sends the pre-hashed ALTER ROLE -- which is why the runbook
+    must use it rather than spelling the statement out.
+
+    SCANNED INSIDE FENCED BLOCKS ONLY. A whole-section scan failed on the
+    runbook's own blockquote WARNING against `ALTER ROLE ... PASSWORD '...'` --
+    the sentence telling an operator not to do it is character-for-character the
+    thing being looked for. Third time this module has been caught by that, and
+    the rule is the same every time: assert on what an operator would RUN.
+    """
+    section = _runbook_section("#### 12a.")
+    fenced = "\n".join(
+        re.findall(r"```[a-z]*\n(.*?)```", section, re.DOTALL)
+    ).splitlines()
+
+    assert r"\password ramos_backup" in section, (
+        r"the runbook does not use psql's \password, so the cleartext reaches "
+        r"~/.psql_history and possibly the server log"
+    )
+
+    # No statement that carries the password itself -- in the SQL an operator
+    # is told to type, not in the prose explaining why they should not, and not
+    # in the `--` comment inside the SQL block that explains the same thing a
+    # second time. A comment is documentation wherever it happens to sit.
+    for line in fenced:
+        stripped = line.strip()
+        if stripped.startswith(("--", "#")):
+            continue
+        if re.search(r"(CREATE|ALTER)\s+ROLE", stripped, re.IGNORECASE):
+            assert not re.search(r"PASSWORD\s+'", stripped, re.IGNORECASE), (
+                f"the runbook spells out a role statement carrying a literal "
+                f"password, which lands in ~/.psql_history: {stripped}"
+            )
+
+    # No password on any command line -- that is argv, and argv is public.
+    commands = _commands(section)
+    for command in commands:
+        if command.split(" ")[0] in ("psql", "createuser", "sudo"):
+            assert "PASSWORD" not in command.upper() or "read -rs" in command, (
+                f"a password reaches argv, where `ps` shows it: {command}"
+            )
+
+    # The prompt-based write, and the reason hex rather than base64.
+    assert any("read -rs" in c for c in commands), (
+        "the runbook does not read the password from a no-echo prompt"
+    )
+    assert "openssl rand -hex" in section, (
+        "the runbook generates a password with characters that must be "
+        "percent-encoded in a postgresql:// DSN -- base64 emits / and +, and a "
+        "DSN that parses wrongly can connect as something other than intended"
+    )
+    assert "openssl rand -base64" not in section, (
+        "base64 emits / and + , which are not DSN-safe in the password half"
+    )
+
+    # And no COMMAND may reach for the application's own secrets. Checked
+    # against the commands, not the section: rule 4 of the runbook's own preface
+    # is the sentence "Nothing here reads /run/ramos/env", and a section-wide
+    # substring search fails on the promise rather than on a breach of it.
+    for command in commands:
+        assert "/run/ramos/env" not in command, (
+            f"the backup credential procedure reads the application's secret "
+            f"file: {command}"
+        )
+
+
+def test_the_runbook_separates_creating_the_role_from_setting_its_password(
+) -> None:
+    """Production already HAS ramos_backup, and re-running CREATE ROLE there
+    fails while re-running the GRANTs is noise. The two situations are different
+    procedures and the runbook has to say which is which, or an operator follows
+    the wrong one against a live database."""
+    section = _runbook_section("#### 12a.")
+    assert re.search(r"Path A", section), "no fresh-environment path"
+    assert re.search(r"Path B", section), "no existing-role path"
+
+    fresh_at = section.index("Path A")
+    existing_at = section.index("Path B")
+    fresh = section[fresh_at:existing_at]
+    existing = section[existing_at:]
+
+    assert "CREATE ROLE ramos_backup" in fresh, (
+        "the fresh-environment path does not create the role"
+    )
+    assert "CREATE ROLE" not in existing, (
+        "the existing-production path tells the operator to CREATE a role that "
+        "is already there"
+    )
+    assert re.search(r"do not re-create it", existing, re.IGNORECASE), (
+        "the existing-production path does not say the role is already correct"
+    )
+    # And it verifies before it changes anything.
+    assert "rolbypassrls" in existing, (
+        "the existing-production path changes a role's password without first "
+        "confirming it is the role this deployment expects"
+    )
 
 
 # --------------------------------------------------------------- provenance

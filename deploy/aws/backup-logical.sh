@@ -266,28 +266,52 @@ log "confirmed ${remote} bytes in S3"
 find "$KEEP_LOCAL" -name 'ramos-*.dump' -mtime +7 -delete \
     || log "WARNING: could not prune old local dumps; the backup itself succeeded"
 log "done"
-
 cat <<EOF
 
-  RESTORE DRILL -- run this quarterly. A backup nobody has restored is a
-  hypothesis.
+  THIS RUN, IN THE THREE FACTS A RESTORE DRILL NEEDS
 
-    aws s3 cp s3://${BUCKET}/${key} /tmp/drill.dump
-    createdb -h <rds-endpoint> -U ramos_master ramos_drill
-    pg_restore --dbname='postgresql://ramos_master:...@<rds>/ramos_drill' \\
-               --no-owner --no-privileges --exit-on-error /tmp/drill.dump
-    psql ... -c 'SELECT count(*) FROM price_bar'    # compare against live
-    dropdb -h <rds-endpoint> -U ramos_master ramos_drill
-    shred -u /tmp/drill.dump          # NOT optional -- see below
+    archive     s3://${BUCKET}/${key}
+    local copy  ${dump}
+    witness     ${witness}  (${live_rows} rows live at dump time)
 
-  --exit-on-error matters: without it pg_restore reports every error and still
-  exits zero, so a restore that half-worked reads as a success.
+  RESTORE DRILL -- quarterly, and once before you trust any of this. A backup
+  nobody has restored is a hypothesis.
 
-  And DESTROY THE FILE AFTERWARDS. /tmp/drill.dump is every tenant's complete
-  financial data, RLS-bypassed and decrypted, in one flat file. The whole
-  point of this backup is that it restores anywhere -- so the drill machine
-  is realistically a laptop, and /tmp is not cleared on reboot everywhere.
-  Prefer running the drill on the application instance, which is hardened and
-  has no other users.
+  THE PROCEDURE IS deploy/aws/README.md SECTION 13, ON THE WORKSTATION. It is
+  deliberately NOT reproduced here.
+
+    This script used to print a runnable-looking drill with <rds-endpoint> and
+    ramos_master:... placeholders in it. That was worse than printing nothing.
+    A half-complete command is the kind a tired operator fills in from memory
+    at the wrong moment -- and the two edits most likely to be made to it are
+    the two that matter: dropping --exit-on-error, and pointing -d at a
+    database whose name is one word from 'ramos'. The runbook carries the
+    complete commands, the isolated-database guard and the cleanup; this
+    carries only what the runbook cannot know, which is the three lines above.
+
+  THE FOUR RULES, so that a drill improvised without the runbook is at least
+  improvised against them:
+
+    1. Restore into an ISOLATED database you name explicitly. Never into
+       'ramos'. pg_restore --clean drops every object in whatever database it
+       is pointed at.
+    2. Pass --exit-on-error. Without it pg_restore reports every error and
+       still EXITS ZERO, so a restore that half-worked reads as a success.
+    3. Verify rows for a table RLS governs -- ${witness} above, not price_bar,
+       which is shared market data and is not under FORCE RLS. Then verify the
+       POLICIES came back: pg_policy, and pg_class.relforcerowsecurity. Row
+       counts say the data arrived and nothing about whether tenant isolation
+       did, and a database that lost its policies looks completely healthy.
+    4. shred -u the dump afterwards, and drop only the database you named.
+
+  DO NOT run the Ramos migration runner against a restored database, and DO
+  NOT use REASSIGN OWNED. The first mutates the thing it was meant to verify;
+  the second moves every object owned by a role in one irreversible statement,
+  and the dump is --no-owner so there is nothing to reassign in the first place.
+
+  The dump is every tenant's complete financial data, RLS-bypassed and
+  decrypted, in one flat file. ${KEEP_LOCAL} is 0700 ramosbackup for that
+  reason. Prefer drilling on this instance, which is hardened and has no other
+  users, over a laptop.
 
 EOF

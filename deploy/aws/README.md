@@ -17,13 +17,12 @@ change set before you execute it.
 | Created its own `10.42.0.0/16` VPC | Deploys into the **existing** VPC — `VpcId` and `AppSubnetId` are required parameters |
 | Put RDS in subnets it created inside that VPC | Creates **two new database subnets** in the existing VPC, on a route table with **no routes at all** |
 | Created an IAM role and instance profile | **Creates them again** — see the note below the table. `ExistingInstanceProfileName` is gone |
-| Created an S3 backup bucket | **Deferred.** RDS automated backups and PITR are the phase-1 mechanism; the logical-backup scripts are kept for a later phase |
+| Created an S3 backup bucket | **Deferred, then restored.** RDS automated backups and PITR remain the primary mechanism and always were; the bucket is back for the *secondary*, portable `pg_dump` — with a lifecycle rule, versioning, TLS-only and a `PutObject`-only instance grant. §12 |
 | `us-west-2` throughout | **`us-east-2`** |
 | `InstanceType` and `UseArm` had to be changed together, with nothing enforcing it | `UseArm` is **gone**; the architecture is derived from `InstanceType` |
 | `AlarmEmail` optional; empty silently produced a stack with no alarms | **Required** |
 
-**Two of those were then revised again, on administrator approval, and both
-reversals are deliberate.**
+**Three of those were then revised again, and every reversal is deliberate.**
 
 **IAM is created by this stack once more.** The remediation removed the role and
 consumed an existing profile by name, because the operator had no IAM permission
@@ -60,7 +59,7 @@ still says why an inbound rule here is worse than it looks.
 
 | File | What it is |
 |---|---|
-| `infrastructure.yaml` | CloudFormation: two database subnets, their route table, security groups, KMS key, **IAM role and instance profile**, RDS instance, EC2 instance, log group, alarms. **No VPC and no S3** — see the table above. |
+| `infrastructure.yaml` | CloudFormation: two database subnets, their route table, security groups, KMS key, **IAM role and instance profile**, RDS instance, EC2 instance, log group, alarms, **the logical-backup bucket**. **No VPC** — see the table above. |
 | `bootstrap.sh` | First-boot provisioning of the instance. Idempotent; run it over SSM. |
 | `ramos-secrets.service` | Oneshot unit that fetches secrets into tmpfs before the app starts. |
 | `fetch-secrets.sh` | What that unit runs. SSM Parameter Store → `/run/ramos/env`. |
@@ -70,8 +69,10 @@ still says why an inbound rule here is worse than it looks.
 | `production.env.example` | The non-secret half of the configuration. |
 | `cloudwatch-agent.json` | Ships syslog; publishes disk and memory. Strict JSON with no comment keys — see below. |
 | `cloudwatch-agent.md` | Why that file is shaped as it is. It is a separate file because the reasoning used to live inside the JSON under a `"//"` key, and the CloudWatch agent rejected the configuration for it. Workstation reference; not shipped to the instance. |
-| `backup-logical.sh` | The **secondary** backup: `pg_dump` → S3, for portability. **Phase 2 — not used in this deployment.** Kept, not deleted; see §12. |
-| `verify-rls-backup.sh` | Proves a dump actually contains rows rather than an RLS-blanked shell. **Phase 2**, with the above. |
+| `backup-logical.sh` | The **secondary** backup: `pg_dump` → S3, for portability. What `ramos-backup.service` runs; see §12. |
+| `ramos-backup.service` | Oneshot unit that runs it, as `ramosbackup`, under `flock`. **No `[Install]` section** — enable the timer, never this. |
+| `ramos-backup.timer` | Nightly at 06:15 UTC, `Persistent=true`. Clear of both RDS windows; see the unit for why that time. |
+| `verify-rls-backup.sh` | Proves a dump actually contains rows rather than an RLS-blanked shell. Run once, before trusting any of it. |
 
 Two things are deliberately absent: there is no Docker image and no Terraform.
 The application is a single Python process that owns one directory on disk;
@@ -93,7 +94,9 @@ Administrative access does not tell you whether `172.31.252.0/23` is free, and
 this repository cannot ask. Steps 2–4 build infrastructure; 5–7 need credentials;
 **§11 is the first time anything serves and §11a is where you verify it — both
 BEFORE §8 and §9**, so that the tunnel is never pointed at an application nobody
-has checked. Step 12 is phase 2 and is not part of this deployment.
+has checked. **Step 12 is the secondary logical backup and it is live**, but it
+is last on purpose: RDS automated backups and PITR are on from the moment §2
+completes, so a deployment that stops at §11b is already backed up.
 
 The one ordering trap worth stating twice: **Access before the tunnel.** A
 tunnel created first is a public hostname in front of an application defended by
@@ -220,15 +223,23 @@ This is what makes Session Manager work with no SSH key, no open port and no
 bastion, and it is the only managed policy used. Writing an equivalent by hand
 is how a console session stops working after an AWS-side API change.
 
-**Be precise about what "no S3" means below.** This policy's contents are AWS's,
-they change without this template changing, and nothing here can read them — it
-is an ARN. AWS documents it as including scoped `s3:GetObject` on the
-**AWS-owned** buckets the SSM agent distributes itself and its patch baselines
-from. So the claim this repository can make, and the one the tests actually
-assert, is the narrower true one: **no inline policy grants any S3 action, and
-no bucket of this firm's is reachable by this role.**
+**Be precise about what the S3 grant below is and is not.** This managed
+policy's contents are AWS's, they change without this template changing, and
+nothing here can read them — it is an ARN. AWS documents it as including scoped
+`s3:GetObject` on the **AWS-owned** buckets the SSM agent distributes itself and
+its patch baselines from. So no statement in this repository can claim "this
+role touches no S3 anywhere".
 
-**Two inline policies**, reproduced here as the administrator's record. The
+The claim this repository *can* make, and the one the tests actually assert, is
+the narrower true one: **the inline policies grant exactly three S3/KMS actions
+against exactly one bucket of this firm's — `s3:PutObject` under one prefix,
+`s3:ListBucket` under that same prefix, and the KMS pair that encrypts the
+upload — and no other bucket of this firm's is reachable by this role.** The
+grant used to be "none at all"; §12 is now live and that is the half that
+changed. What did not change is that the role can neither read nor delete what
+it writes.
+
+**Three inline policies**, reproduced here as the administrator's record. The
 `${...}` values are resolved by CloudFormation at deploy time; the KMS ARN is
 this stack's own key, referenced with `!GetAtt` rather than pasted.
 
@@ -270,7 +281,88 @@ this stack's own key, referenced with `!GetAtt` rather than pasted.
 }
 ```
 
-**These two blocks are a record, not the source.** `infrastructure.yaml` is the
+`write-own-backups`:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    { "Sid": "WriteOwnBackups",
+      "Effect": "Allow",
+      "Action": ["s3:PutObject", "s3:AbortMultipartUpload"],
+      "Resource": "arn:aws:s3:::ramos-backups-<ACCOUNT_ID>-us-east-2/postgres/*" },
+    { "Sid": "ListOwnBackupPrefix",
+      "Effect": "Allow",
+      "Action": "s3:ListBucket",
+      "Resource": "arn:aws:s3:::ramos-backups-<ACCOUNT_ID>-us-east-2",
+      "Condition": { "StringLike": { "s3:prefix": "postgres/*" } } },
+    { "Sid": "EncryptBackupsWithTheStackKey",
+      "Effect": "Allow",
+      "Action": ["kms:GenerateDataKey", "kms:Decrypt"],
+      "Resource": "<the stack's KmsKeyArn output>",
+      "Condition": { "StringEquals": { "kms:ViaService": "s3.us-east-2.amazonaws.com" } } }
+  ]
+}
+```
+
+**Four actions against the backup bucket, traced from what
+`backup-logical.sh` and the AWS CLI actually call, rather than from what a
+backup normally needs.** The script makes two S3 calls of its own — `aws s3 cp`
+(PutObject) and `aws s3api list-objects-v2` (ListBucket) — plus whatever S3
+calls KMS for on the caller's behalf, plus the one call the CLI makes on its
+own account, below. There is no fifth.
+
+**`s3:AbortMultipartUpload` is cleanup of a FAILED upload, not deletion of a
+completed backup**, and the distinction is the whole reason it is safe to grant.
+It acts only on a multipart transfer that is still in progress: it discards the
+parts of an upload that never finished, and it **has no effect whatever on an
+object that exists**. Removing a finished archive needs `s3:DeleteObject` or
+`s3:DeleteObjectVersion`, and neither is granted anywhere in this deployment.
+
+It is needed because the dump is around 85 MB and `aws s3 cp` multiparts above
+8 MB, so every night's upload is multipart and s3transfer aborts a failed one.
+Without the action that abort is refused — and the cost is not a failed backup
+reported as a success (the `cp` has already failed, the script's own
+`die "upload failed"` still fires, and the local dump is kept). The cost is a
+**second `AccessDenied` in the journal**, for `AbortMultipartUpload`, sitting
+underneath the one that actually matters, sending an operator after the wrong
+permission at the worst moment.
+
+It is scoped to the **object** resource, `postgres/*`, beside `PutObject` —
+deliberately not added to the bucket-level `ListBucket` statement, where it
+would neither belong nor mean anything. The bucket's
+`AbortIncompleteMultipartUpload` lifecycle rule still removes orphaned parts
+after 7 days server-side, needing no permission at all; that remains the
+backstop, and this makes the cleanup immediate and the journal honest.
+
+**`s3:GetObject` is absent, and never belongs here, ever.** An instance that can
+read its own backups is an instance an attacker reads every tenant's rows from
+without touching the database. That is why the upload is confirmed by comparing
+the **size** `list-objects-v2` returns against the local file, and not with
+`head-object` — HeadObject has no IAM action of its own and is authorised by
+`s3:GetObject`, so verifying that way would have meant either a backup that
+reports failure every successful night, or granting that read access without
+anyone noticing the trade. `s3:DeleteObject` is absent for the same shape of
+reason one step further on: an instance that can delete its backups is a step
+from ransomware.
+
+**`kms:Decrypt` is in there and it is not a mistake.** `aws s3 cp` switches to
+multipart above 8 MB and the dump is around 85 MB, so every upload is
+multipart — and S3 SSE-KMS multipart requires the caller to hold `kms:Decrypt`
+as well as `kms:GenerateDataKey`, because the data key is decrypted when the
+parts are assembled. Granting only `GenerateDataKey` gives a backup that works
+while the database is small and starts failing with `AccessDenied` part way
+through an upload the night it is not.
+
+It does **not** give the instance read access to the backups. KMS decrypts a
+data key; it does not hand over an object. Reading a backup means first getting
+it from S3, and `s3:GetObject` is absent — so there is no S3 call this role can
+make that would produce ciphertext for this permission to act on. The
+`kms:ViaService` condition is what keeps it that way: the key is usable only as
+S3 acting for this role, never by this role directly, so it cannot be turned on
+an EBS volume's data key or an RDS snapshot's.
+
+**These three blocks are a record, not the source.** `infrastructure.yaml` is the
 source, and `test_aws_ec2_rds_candidate.py` compares the actions and the
 statement ids here against the actions and statement ids there — so a permission
 added to the template and not to this section fails a test rather than quietly
@@ -308,14 +400,21 @@ denied:**
 - **`AdministratorAccess`, IAM FullAccess, and any `iam:` or `sts:` action at
   all**, `iam:CreateRole`, `iam:CreatePolicy` and `iam:PassRole` included. The
   instance never calls IAM, and it cannot modify the role it runs under.
-- **Any S3 action.** S3 is deferred (§12). When the backup phase arrives it
-  needs `s3:PutObject` on `<bucket>/postgres/*`, `s3:ListBucket` and
-  `kms:GenerateDataKey` — added *then*, with the bucket, not now.
-- **`s3:GetObject`, ever, including in that later phase.** An instance that can
-  read its own backups is an instance an attacker reads every tenant's rows from
-  without touching the database. That is why `backup-logical.sh` verifies its
-  upload with `list-objects-v2` rather than `head-object`, which has no separate
-  IAM action and is authorised by `s3:GetObject`.
+- **Any S3 action beyond the four named in `write-own-backups`.** No `s3:*`,
+  no bucket-level configuration action, and no second bucket — in particular not
+  the transit bucket of §4b, which is created by hand, granted a temporary read,
+  and deleted in §4d.
+- **`s3:GetObject`, ever.** An instance that can read its own backups is an
+  instance an attacker reads every tenant's rows from without touching the
+  database. That is why `backup-logical.sh` verifies its upload with
+  `list-objects-v2` rather than `head-object`, which has no separate IAM action
+  and is authorised by `s3:GetObject`. Note that `kms:Decrypt` **is** granted,
+  scoped `kms:ViaService: s3...`, and does not undo this: it decrypts a data key
+  during a multipart upload, and with no `s3:GetObject` there is no S3 call this
+  role can make that would produce ciphertext for it to act on.
+- **`s3:DeleteObject` and `s3:DeleteObjectVersion`, ever.** An instance that can
+  delete its backups is a step from ransomware. Bucket versioning is the second
+  half of that, against the credentials that *can* delete.
 - **`secretsmanager:*`.** Secrets Manager is approved and is still not here. The
   one secret it holds is the RDS master password, and the instance never reads
   it — you do, once, from your own workstation, in step 5. Granting the runtime
@@ -504,6 +603,8 @@ git archive --format=tar.gz --prefix=ramos/ "$COMMIT" -- \
     deploy/aws/fetch-secrets.sh \
     deploy/aws/ramos.service \
     deploy/aws/ramos-secrets.service \
+    deploy/aws/ramos-backup.service \
+    deploy/aws/ramos-backup.timer \
     deploy/aws/cloudflared.service \
     deploy/aws/cloudflared-config.yml \
     deploy/aws/cloudwatch-agent.json \
@@ -644,7 +745,17 @@ aws iam list-role-policies --role-name ramos-instance
 
 The instance role is now back to exactly what `infrastructure.yaml` defines:
 `AmazonSSMManagedInstanceCore`, its own SSM parameters, `kms:Decrypt` through
-SSM, and its own log group and metric namespace. No S3, of anything.
+SSM, its own log group and metric namespace, and — since §12 — `s3:PutObject`,
+`s3:AbortMultipartUpload` and a prefix-scoped `s3:ListBucket` on the
+logical-backup bucket alone.
+
+**That last clause used to read "No S3, of anything", and it was true until the
+backup phase landed.** What has not changed, and is the part worth checking here,
+is that the transit grant is *temporary and different*: it was `s3:GetObject` on
+two named object ARNs in a throwaway bucket, and the standing role has no
+`GetObject` anywhere, on any bucket, including the backup one. `list-role-policies`
+above should show **nothing** — the standing permissions are inline on the role
+from the template, not attached by this step.
 
 ### 5. Database roles
 
@@ -1409,115 +1520,499 @@ strictly more accountability than an inbound rule would give.
 > front of the process is what the temporary rule changed. Use port forwarding,
 > which changes neither.
 
-### 12. Backups
+### 12. Backups — the secondary, portable one
 
 **RDS automated backups and point-in-time recovery are already on from step 2,
-and they are the whole of phase 1.** `BackupRetentionPeriod` is 14 days by
+and they are the primary mechanism.** `BackupRetentionPeriod` is 14 days by
 default, minimum 7 — the template will not deploy with backups off. They operate
 below the SQL layer, so `FORCE ROW LEVEL SECURITY` cannot affect them and no
-`BYPASSRLS` role is needed for them at all. Nothing below is required to have a
-backed-up deployment.
+`BYPASSRLS` role is needed for them at all. **Nothing in this section is
+required to have a backed-up deployment**, and if every step below is skipped
+the database is still recoverable to any second in the retention window.
 
-> #### The rest of this section is PHASE 2 and is not part of this deployment.
->
-> **There is no S3 bucket.** The template used to create one and no longer does
-> — it was a hazard in a first deployment (a `Retain` policy plus a
-> deterministic name meant any rollback orphaned it and the retry then failed on
-> "bucket already exists", against a stack in `ROLLBACK_COMPLETE`, which cannot
-> be updated), and nothing in phase 1 reads it.
->
-> `backup-logical.sh` and `verify-rls-backup.sh` are **kept, not deleted**. What
-> they buy is portability — the one thing a snapshot cannot give, since a
-> snapshot can only ever become another RDS instance in the same account — and
-> that is wanted, later, not now.
->
-> **Turning this on needs three things, and all three or none:**
->
-> 1. the bucket, its TLS-only policy, its lifecycle rule and its KMS grant, put
->    back in `infrastructure.yaml`;
-> 2. `s3:PutObject` on `<bucket>/postgres/*`, `s3:ListBucket` and
->    `kms:GenerateDataKey` added to the instance role the stack creates, §1b — and
->    **never `s3:GetObject`**;
-> 3. **`BYPASSRLS` confirmed grantable on RDS**, which is still unverified —
->    see the note in step 5. `pg_dump` as `ramos_owner` fails outright, because
->    `FORCE ROW LEVEL SECURITY` binds the table's owner too. If RDS will not
->    grant it, `aws rds start-export-task` is the storage-level substitute and
->    this script is not usable at all.
->
-> Two of one and none of the other gives a nightly job that fails on its first
-> run, or worse, one that appears to succeed. **`pg_dump --enable-row-security`
-> is the trap and it is never the answer**: it does not grant access, it dumps
-> only the rows the connecting role can currently see — with no tenant scope
-> set, none of them — and it exits zero. An archive of the right shape, the
-> right table of contents, and no client data, discovered at restore time.
->
-> The rest of this section is the phase-2 procedure, recorded so it is not
-> rebuilt from memory. `<BackupBucketName>` below is a bucket that does not
-> exist yet.
+What this section adds is the one thing a snapshot cannot give: **a file
+restorable anywhere** — a laptop, another account, another cloud, Postgres on
+bare metal. An RDS snapshot can only ever become another RDS instance in the
+same account.
 
-**The unit runs as `ramosbackup`, not `ramos`.** `RAMOS_BACKUP_URL` names a
-`BYPASSRLS` role — a credential that reads every tenant's rows unscoped, which
-is strictly more than the application itself can do. If the internet-facing
-process could read it off disk, the S3 split (PutObject but never GetObject)
-would be worth nothing: a compromise would skip the backups entirely and take a
-live copy. `bootstrap.sh` creates the account and the 0700 directory.
+#### What this deployment now has
+
+| | |
+|---|---|
+| Bucket | `ramos-backups-<ACCOUNT_ID>-us-east-2`, created by the stack. Read it from the `BackupBucketName` output. |
+| Encryption | SSE-KMS with the stack's own CMK, bucket keys on. A bucket policy **denies** any PutObject naming a different key. |
+| Public access | All four Block Public Access settings on. |
+| Versioning | Enabled — a delete writes a marker over a version that is still there. |
+| Lifecycle | `postgres/` **hidden at 90 days, destroyed at 120** — see below. Incomplete multipart uploads aborted at 7. |
+| Transport | Bucket policy denies anything that is not TLS. |
+| Instance may | `s3:PutObject` and `s3:AbortMultipartUpload` under `postgres/*` (the second discards a *failed* upload's parts and cannot touch a completed object), `s3:ListBucket` scoped to that prefix, `kms:GenerateDataKey` + `kms:Decrypt` via S3 only. |
+| Instance may **not** | `s3:GetObject`. `s3:DeleteObject`. Anything on any other bucket. |
+
+**This is not the transit bucket of §4b and must never be.** That one is created
+by hand as `ramos-transit-<epoch>`, is granted a temporary read for the length
+of one file transfer, and is **deleted** in §4d. Writing backups there would put
+every tenant's rows in a bucket whose entire design is that it is thrown away.
+
+##### What "90 days" actually means on a versioned bucket
+
+**A backup is hidden at 90 days and destroyed at 120.** Stated plainly because
+the number alone does not say so, and the difference is thirty days of retained
+client financial data:
+
+| Day | What happens |
+|---|---|
+| 0 | Written. It is the current version, and the only one. |
+| 90 | `ExpirationInDays` fires. On a versioned bucket this **deletes nothing** — S3 writes a delete marker and the object becomes *noncurrent*. It leaves `aws s3 ls` and is still stored, and still billed. |
+| 120 | `NoncurrentVersionExpirationInDays` (30, counted from the day it became noncurrent) **permanently deletes the data**. |
+| 120+ | The `RemoveExpiredDeleteMarkers` rule tidies the marker away. |
+
+That is deliberate, not a miscalculation. The two numbers answer different
+questions and no pair makes both exactly 90: **90 is the retention policy** —
+how far back a restore can reach — and **30 is the recovery window for a backup
+somebody deletes by accident**, which is the entire reason versioning is on.
+Shortening the second to make the arithmetic tidy would spend real protection to
+fix a label.
+
+To see a "deleted" backup that is still recoverable, list versions rather than
+objects — `aws s3api list-object-versions` shows the noncurrent copies and the
+delete markers that `aws s3 ls` hides.
+
+---
+
+#### 12a. THE OPERATOR-ONLY STEP: the backup credential
+
+**This cannot be automated from source and the reason is structural.** Read it
+before deciding it is bureaucracy.
+
+The other three secrets reach the instance through SSM Parameter Store, fetched
+by `fetch-secrets.sh`. **That mechanism cannot be used here.** There is one
+instance role, shared by every OS user on the host, and its grant is on
+`parameter/ramos/production/*` — so any parameter under that prefix is readable
+by the `ramos` user with a single `aws ssm get-parameter` call over IMDS. IAM
+cannot distinguish OS users. Putting `RAMOS_BACKUP_URL` in Parameter Store would
+hand the internet-facing process a `BYPASSRLS` credential that reads every
+tenant's rows unscoped, which is exactly the boundary the `ramosbackup` account
+exists to draw.
+
+So the credential lives in one file, written once, by a person.
+
+> **Four rules for every command below, and each one has a way of being broken
+> by a perfectly reasonable-looking shortcut:**
+>
+> 1. **The password never becomes a command-line argument.** Anything in `argv`
+>    is visible to every user on the box through `ps`, for as long as the
+>    command runs. That rules out `psql -c "ALTER ROLE ... PASSWORD '...'"`.
+> 2. **The password never reaches a history file.** `bash` records a here-doc's
+>    *body* along with the command, and `psql` records every statement in
+>    `~/.psql_history`. That rules out pasting it into either.
+> 3. **It is a new secret.** Not the RDS master password, not `ramos_app`'s,
+>    not `ramos_owner`'s. `ramos_backup` is `BYPASSRLS`; sharing its password
+>    with a role that is not would silently upgrade that role's blast radius.
+> 4. **Nothing here reads `/run/ramos/env`.** That file is the application's
+>    and is owned by `ramos`. No step below sources it, prints it, or needs it.
+
+##### Generate it — on your workstation, not on the instance
 
 ```bash
-sudo tee /etc/systemd/system/ramos-backup.service >/dev/null <<'EOF'
-[Unit]
-Description=Ramos logical backup to S3
-After=network-online.target
-[Service]
-Type=oneshot
-User=ramosbackup
-Group=ramosbackup
-Environment=RAMOS_BACKUP_BUCKET=<BackupBucketName>
-EnvironmentFile=/etc/ramos/backup.env
-# flock: two overlapping runs would dump the same database twice and race on
-# the same local directory. systemd will not start a second instance of this
-# unit, but a hand-run invocation during a scheduled one is not covered by that.
-ExecStart=/usr/bin/flock -n /var/lib/ramos-backups/.lock /opt/ramos/deploy/aws/backup-logical.sh
-# The default is 90 seconds. A dump of an 85 MB database is far inside that
-# today; it will not be forever, and the failure mode is a SIGTERM part way
-# through with nothing to distinguish it from any other error.
-TimeoutStartSec=1800
-EOF
+# HEX, not base64, and that is not a style preference. This value goes into a
+# postgresql:// URI, where `/` `+` `=` `@` `?` `#` and `:` in the password half
+# all have to be percent-encoded or the DSN parses wrongly -- and `openssl rand
+# -base64` emits `/` and `+` freely. A hex password needs no encoding at all
+# and cannot produce a DSN that silently connects as something else.
+openssl rand -hex 24
+```
 
-sudo tee /etc/systemd/system/ramos-backup.timer >/dev/null <<'EOF'
-[Unit]
-Description=Nightly Ramos logical backup
-[Timer]
-OnCalendar=*-*-* 02:30:00 UTC
-Persistent=true
-RandomizedDelaySec=600
-[Install]
-WantedBy=timers.target
-EOF
+Keep it in your password manager. It is written down in exactly two places: the
+manager, and `/etc/ramos/backup.env` on the instance.
+
+##### Path A — a FRESH environment, where the role does not exist yet
+
+```bash
+# Connect WITHOUT the password in the URI: omit it and libpq prompts, with echo
+# off. A master password pasted into a connection string is rule 2 broken
+# before you have even started.
+psql "postgresql://ramos_master@<rds-endpoint>:5432/ramos?sslmode=verify-full&sslrootcert=/etc/ramos/rds-ca.pem"
+```
+
+```sql
+-- Create it with NO password, then set the password with \password below.
+-- `CREATE ROLE ... PASSWORD '...'` typed here lands in ~/.psql_history in
+-- cleartext and, depending on log_statement, in the RDS log as well.
+CREATE ROLE ramos_backup LOGIN BYPASSRLS;
+GRANT CONNECT ON DATABASE ramos TO ramos_backup;
+GRANT USAGE ON SCHEMA public TO ramos_backup;
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO ramos_backup;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO ramos_backup;
+\password ramos_backup
+```
+
+##### Path B — THIS PRODUCTION DEPLOYMENT, where the role already exists
+
+`ramos_backup` was created in §5 as
+`LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE BYPASSRLS`. **Do not re-create it and
+do not re-run the `GRANT`s** — it is already correct. The only thing missing is
+a password you know.
+
+```bash
+psql "postgresql://ramos_master@<rds-endpoint>:5432/ramos?sslmode=verify-full&sslrootcert=/etc/ramos/rds-ca.pem"
+```
+
+```sql
+-- Confirm the role is what this expects before changing anything about it.
+SELECT rolname, rolcanlogin, rolbypassrls, rolsuper, rolcreatedb, rolcreaterole
+  FROM pg_roles WHERE rolname = 'ramos_backup';
+-- expect: ramos_backup | t | t | f | f | f
+
+\password ramos_backup
+```
+
+**`\password` is the whole point of both paths.** It prompts twice with echo
+off, hashes the password *client-side*, and sends `ALTER ROLE ... PASSWORD
+'SCRAM-SHA-256$...'` — so the cleartext never enters `~/.psql_history`, never
+enters the server log, and never appears in `ps`. Typing the `ALTER ROLE`
+yourself defeats all three at once.
+
+**Setting a password on an existing role does not disturb anything else about
+it**: not `BYPASSRLS`, not its grants, not the tables it can read. It also does
+not affect `ramos_app`, `ramos_owner` or the master user.
+
+##### Write the file
+
+```bash
+# On the instance, over SSM.
 
 sudo install -m 0600 -o ramosbackup -g ramosbackup /dev/null /etc/ramos/backup.env
-# put RAMOS_BACKUP_URL (the ramos_backup role) in it
+
+# The bucket name is not secret, so it goes in plainly. Read it from the stack
+# output rather than retyping the account id.
+BUCKET=$(aws cloudformation describe-stacks --stack-name ramos-production \
+  --query "Stacks[0].Outputs[?OutputKey=='BackupBucketName'].OutputValue" --output text)
+printf 'RAMOS_BACKUP_BUCKET=%s\n' "$BUCKET" | sudo tee /etc/ramos/backup.env >/dev/null
+
+# The DSN is secret. `read -rs` echoes nothing, and the value never becomes an
+# argv: `printf` is a shell BUILTIN, so no process is created for `ps` to show.
+# The `read` line itself is what lands in history -- not what you typed into it.
+ENDPOINT=<rds-endpoint>
+read -rsp 'ramos_backup password: ' PW && echo
+printf 'RAMOS_BACKUP_URL=postgresql://ramos_backup:%s@%s:5432/ramos?sslmode=verify-full&sslrootcert=/etc/ramos/rds-ca.pem\n' \
+  "$PW" "$ENDPOINT" | sudo tee -a /etc/ramos/backup.env >/dev/null
+unset PW
+
+# And clear the current shell's history for good measure -- the password was
+# never in it, but the endpoint and the bucket were.
+history -c
+```
+
+`sslmode=verify-full` with the CA `bootstrap.sh` installed, exactly as
+`DATABASE_URL` uses. `rds.force_ssl` on the parameter group refuses a plaintext
+connection at the server; `verify-full` is the half that checks the certificate.
+Both are needed — either alone is bypassable by the other end.
+
+**Prove the boundary, every time this file is touched:**
+
+```bash
+sudo -u ramos cat /etc/ramos/backup.env        # MUST be: Permission denied
+sudo -u ramos ls /var/lib/ramos-backups        # MUST be: Permission denied
+stat -c '%a %U %G' /etc/ramos/backup.env       # MUST be: 600 ramosbackup ramosbackup
+```
+
+**Rotation is Path B again**, in full: `\password ramos_backup` as
+`ramos_master`, then rewrite the file with the same `read -rs` flow. Nothing
+caches it — `ramos-backup.service` reads the file at each start, so the next
+run picks it up with no restart of anything.
+
+---
+
+#### 12b. NEW or REPLACEMENT EC2 — nothing extra to do
+
+`bootstrap.sh` step 8 installs `ramos-backup.service` and `ramos-backup.timer`
+alongside the other three units, on a first provisioning. It **installs and does
+not enable them**, like everything else in that step, and it does not create
+`/etc/ramos/backup.env`.
+
+So on a fresh host: run `bootstrap.sh` as normal, then do **12a** and **12d**.
+There is no separate deployment of the units.
+
+---
+
+#### 12c. EXISTING PRODUCTION EC2 — targeted install, and DO NOT rerun bootstrap
+
+> **`bootstrap.sh` IS NOT A MAINTENANCE TOOL AND MUST NOT BE REPLAYED ON THE
+> RUNNING PRODUCTION INSTANCE.** It is first-provisioning for a fresh or
+> replacement host. The header of that file says so and it is not a formality:
+> a replay re-downloads packages, rebuilds the virtual environment, re-seeds
+> `/etc/ramos/production.env` and restarts rsyslog under a live application.
+> The two files this change adds are the *only* thing that needs to reach an
+> existing host, and copying two units is not a reason to re-run provisioning.
+
+The instance holds no git remote and pulls nothing, so the units arrive the same
+way the application does — inside the artifact, from §4. Once `/opt/ramos` is at
+a commit that contains them:
+
+```bash
+# On the instance, over SSM.
+
+# 0. ROLLBACK POINT FIRST. There is nothing to go back to without it.
+ls /etc/systemd/system/ramos-backup.*          # expect: no such file (first time)
+
+# 1. Confirm the artifact actually carried them. If this fails, /opt/ramos
+#    predates the change and the answer is a new transfer, NOT bootstrap.sh.
+test -f /opt/ramos/deploy/aws/ramos-backup.service || echo "ARTIFACT TOO OLD"
+test -f /opt/ramos/deploy/aws/ramos-backup.timer   || echo "ARTIFACT TOO OLD"
+
+# 2. The two units. This is the whole of the rollout.
+sudo install -m 0644 /opt/ramos/deploy/aws/ramos-backup.service /etc/systemd/system/
+sudo install -m 0644 /opt/ramos/deploy/aws/ramos-backup.timer   /etc/systemd/system/
+sudo systemctl daemon-reload
+
+# 3. The account and the directory bootstrap.sh would have made. Already
+#    present on this instance -- verify rather than assume, and create only
+#    what is missing.
+id ramosbackup
+stat -c '%a %U %G' /var/lib/ramos-backups      # expect: 700 ramosbackup ramosbackup
+
+# 4. THE CLOUDFORMATION HALF -- from CloudShell, NOT the instance.
+#    Re-run the deploy command of step 2 UNCHANGED. It is written out in
+#    exactly one place in this file, on purpose: a second copy is how the two
+#    come to pass different parameters. Do not retype it from memory here.
+```
+
+Then read the bucket name the stack created, from CloudShell:
+
+```bash
+aws cloudformation describe-stacks --stack-name ramos-production \
+  --query "Stacks[0].Outputs[?OutputKey=='BackupBucketName'].OutputValue" \
+  --output text
+```
+
+**Nothing here touches `ramos.service`, `ramos-secrets.service`,
+`cloudflared.service`, the virtual environment, `production.env`, rsyslog, the
+CloudWatch agent or the application.** If a step above asks you to, stop: it is
+the wrong procedure.
+
+**The stack update in step 4 is the half people forget**, and skipping it gives
+a nightly job that fails on its first upload with `AccessDenied` — the bucket
+and the IAM grant are one change and go together.
+
+---
+
+#### 12d. Enable the timer, and fire one run by hand
+
+```bash
+# The TIMER, never the service. ramos-backup.service has no [Install] section
+# precisely so that enabling it fails rather than attaching a full database
+# dump to every boot.
 sudo systemctl enable --now ramos-backup.timer
 
 # `;` not `&&` -- if the start fails, the log tail is the one thing you need,
 # and && would skip it.
-sudo systemctl start ramos-backup.service ; sudo journalctl -u ramos-backup -n 40 --no-pager
+sudo systemctl start ramos-backup.service ; sudo journalctl -u ramos-backup -n 60 --no-pager
 ```
 
-Confirm the boundary holds:
+**A timer nobody has fired is a hypothesis.** The hand-run above is what turns
+it into a fact, and it is the only way to find a wrong password, a missing
+`postgresql-client-17`, a bucket name typo or a KMS refusal before 06:15.
+
+Expect, in the journal: a witness line naming a `FORCE`-RLS table and its live
+row count, `dumped N bytes`, `verified: N/N rows of <table> are in the archive`,
+`uploading s3://...`, `confirmed N bytes in S3`, `done`.
+
+---
+
+#### 12e. Inspecting it afterwards
 
 ```bash
-sudo -u ramos cat /etc/ramos/backup.env      # must be Permission denied
+# When it next runs, and when it last did.
+systemctl list-timers ramos-backup.timer --all
+systemctl status ramos-backup.timer
+
+# The last run's outcome. A oneshot shows inactive (dead) when it SUCCEEDED;
+# `failed` is the word to look for, not `inactive`.
+systemctl status ramos-backup.service
+journalctl -u ramos-backup --since '-2 days' --no-pager
+
+# The local copies. backup-logical.sh keeps a week.
+sudo ls -lh /var/lib/ramos-backups/
+
+# The remote object. From CloudShell or a workstation -- NOT from the
+# instance, which has no s3:ListBucket outside postgres/ and no GetObject.
+aws s3 ls "s3://ramos-backups-<ACCOUNT_ID>-us-east-2/postgres/$(date -u +%Y/%m)/"
 ```
 
-`Persistent=true` runs a missed occurrence after a reboot; cron would simply
-skip it. Run the service once by hand — a timer nobody has fired is a
-hypothesis.
+**Validate a local archive without restoring it:**
 
-### 13. Prove a restore
+```bash
+# Readable at all, and what is in it.
+sudo -u ramosbackup pg_restore --list /var/lib/ramos-backups/ramos-<stamp>.dump | head
 
-Quarterly, and once before you trust any of this. The commands are printed by
-`backup-logical.sh` at the end of every run. **Do not say "backups work" until
-a restore has produced matching row counts.**
+# ROWS, for a table RLS governs. THIS is the check; the table-of-contents
+# above is not. pg_dump writes a TABLE DATA entry for an EMPTY table, so an
+# archive blanked by --enable-row-security lists all 50 tables and holds
+# nothing. Substitute the witness table the run's own journal line named.
+sudo -u ramosbackup pg_restore --data-only --table=<witness> -f - \
+     /var/lib/ramos-backups/ramos-<stamp>.dump | grep -c '^'
+```
+
+**Validate the remote object:** compare its size against the local file. That
+is what the script itself does, with `list-objects-v2` and never `head-object` —
+HeadObject has no IAM action of its own and is authorised by `s3:GetObject`.
+
+```bash
+aws s3api list-objects-v2 --bucket ramos-backups-<ACCOUNT_ID>-us-east-2 \
+    --prefix postgres/ --query 'reverse(sort_by(Contents,&LastModified))[:5].[Key,Size,LastModified]' \
+    --output table
+```
+
+---
+
+#### 12f. When a backup fails
+
+The unit is `Type=oneshot` and the timer will try again the next night, so a
+single failure is not an outage. **A second consecutive failure is.**
+
+```bash
+journalctl -u ramos-backup -n 100 --no-pager
+```
+
+| What the journal says | What it means |
+|---|---|
+| `/etc/ramos/backup.env is 644 root root, expected 600 ramosbackup ramosbackup` | The `ExecStartPre` guard. Somebody edited the file as root. Fix the mode and owner — do **not** relax the guard. |
+| `Failed to load environment files` / unit refuses to start | `/etc/ramos/backup.env` does not exist. §12a. |
+| `RAMOS_BACKUP_URL is not set` | The file exists and is empty or misspells the name. |
+| `pg_dump was refused by row-level security` | The URL names `ramos_app` or `ramos_owner`. **Do not add `--enable-row-security`** — see below. |
+| `pg_dump is v16 and the server is v17` | `postgresql-client-17` was downgraded by an unrelated `apt` operation. Reinstall it from PGDG. |
+| `the dump contains 0 rows of <table>` | The archive is RLS-blanked. The local dump is kept. This is the failure the whole design exists to catch. |
+| `AccessDenied` on the upload | The stack update of §12c step 4 was not applied, or `RAMOS_BACKUP_PREFIX` was changed without changing the IAM resource. |
+| `uploaded object is N bytes but the local dump is M` | A partial multipart upload. Re-run by hand; if it repeats, check the KMS grant. |
+| Nothing at all at 06:15 | `RandomizedDelaySec=900` — it starts between 06:15 and 06:30. Check `systemctl list-timers` before concluding anything. |
+
+**`pg_dump --enable-row-security` is NEVER the answer, and it is the one thing
+in this section that can destroy a backup while reporting success.** It does not
+grant access. It dumps only the rows the connecting role can currently *see* —
+and with no tenant scope set, that is none of them — and it **exits zero**. You
+get an archive of the right shape, with the right table of contents, containing
+no client data, and you find out at restore time. `FORCE ROW LEVEL SECURITY`
+binds the table's owner too; the answer is the `BYPASSRLS` role, never the flag.
+
+**Rollback**, if the units themselves are the problem:
+
+```bash
+sudo systemctl disable --now ramos-backup.timer
+sudo rm -f /etc/systemd/system/ramos-backup.service /etc/systemd/system/ramos-backup.timer
+sudo systemctl daemon-reload
+# /etc/ramos/backup.env and /var/lib/ramos-backups can stay -- neither is read
+# by anything else, and deleting the directory deletes the local dumps.
+```
+
+The application is untouched by all of it: nothing in `ramos.service` names this
+unit, and nothing here names `ramos.service`.
+
+**Rolling the CloudFormation half back** is a separate and much larger decision.
+The bucket is `DeletionPolicy: Retain`, so removing it from the template leaves
+it in the account holding every backup taken so far — which is the intended
+behaviour and not a leak to clean up in a hurry. If a stack update ever rolls
+back and the retry then fails with *"bucket already exists"*, the recovery is to
+confirm the bucket is **empty** and `aws s3api delete-bucket` it, or to import
+it into the stack. Never delete a bucket with objects in it to unblock a deploy.
+
+### 13. Prove a restore — the quarterly drill
+
+**Quarterly, and once before you trust any of this.** Ninety days is the bucket
+lifecycle too, so a quarterly cadence means every archive is covered by at least
+one drill while it still exists. **Do not say "backups work" until a restore has
+produced matching row counts and the policies came back with them.**
+
+`backup-logical.sh` prints this procedure at the end of every run, with the
+witness table and bucket key of that run filled in. What follows is the same
+thing with the reasoning.
+
+#### The four rules
+
+1. **Restore into an isolated database that you name explicitly. Never into
+   `ramos`.** `pg_restore --clean` would drop every object in whatever database
+   it is pointed at, and the `-d` argument is one word away from production.
+2. **`--exit-on-error`, always.** Without it `pg_restore` reports every error
+   and still exits **zero**, so a restore that half-worked reads as a success.
+3. **Verify rows for a table row-level security actually governs** — and the
+   policies alongside them.
+4. **Destroy the file afterwards.** It is every tenant's complete financial
+   data, RLS-bypassed and decrypted, in one flat file.
+
+#### The drill
+
+```bash
+# Prefer running this ON the application instance: it is hardened, it has no
+# other users, and /var/lib/ramos-backups is already 0700 ramosbackup. A laptop
+# is the realistic alternative and is exactly where a forgotten dump survives.
+sudo -u ramosbackup -H bash
+
+DRILL="ramos_drill_$(date -u +%Y%m%d)"
+[ "$DRILL" != ramos ] || { echo "refusing"; exit 1; }
+DUMP=/var/lib/ramos-backups/drill.dump
+
+# 1. The archive. Re-use last night's local copy if it is still there; pulling
+#    from S3 needs s3:GetObject, which the INSTANCE ROLE deliberately does not
+#    have -- so an S3 pull is done from CloudShell with your own credentials
+#    and the file moved in, or simply drill the local copy.
+ls -lh /var/lib/ramos-backups/
+
+# 2. An isolated database on the same RDS instance. Isolated at the database
+#    level: a separate instance would be better still and costs a restore of a
+#    snapshot, which is a bigger drill than this one.
+createdb -h <rds-endpoint> -U ramos_master "$DRILL"
+
+# 3. Restore. --exit-on-error is rule 2.
+pg_restore --dbname="postgresql://ramos_master:...@<rds>/$DRILL" \
+           --no-owner --no-privileges --exit-on-error "$DUMP"
+
+# 4. ROWS, for a table RLS governs. Use the witness table named in that run's
+#    own journal line -- NOT price_bar, which is shared market-reference data
+#    and is not under FORCE RLS, so an RLS-blanked dump would carry every one
+#    of its rows and the drill would pass on an archive with no client data.
+psql "postgresql://ramos_master:...@<rds>/$DRILL" -c \
+     'SELECT count(*) FROM <witness>'
+
+# 5. AND THE POLICIES. Row counts say the data arrived; they say nothing about
+#    whether tenant isolation did. A restore that loses pg_policy rows is a
+#    database that serves every tenant's data to every tenant, and it looks
+#    completely healthy. Compare BOTH numbers against live.
+psql "postgresql://ramos_master:...@<rds>/$DRILL" -tAc \
+     'SELECT count(*) FROM pg_policy'
+psql "postgresql://ramos_master:...@<rds>/$DRILL" -tAc \
+     'SELECT count(*) FROM pg_class WHERE relforcerowsecurity'
+```
+
+#### Cleanup — only after 4 and 5 both passed
+
+```bash
+# Drop ONLY the database named above. Type the variable, never a literal.
+dropdb -h <rds-endpoint> -U ramos_master "$DRILL"
+
+# And destroy the archive. shred, not rm.
+shred -u "$DUMP"
+
+# Confirm both.
+psql "postgresql://ramos_master:...@<rds>/postgres" -tAc \
+     "SELECT datname FROM pg_database WHERE datname LIKE 'ramos_drill%'"   # expect empty
+ls /var/lib/ramos-backups/drill.dump 2>/dev/null && echo "STILL THERE"
+```
+
+#### Three things the drill must not do
+
+- **Never run the Ramos migration runner against a restored database.** It is
+  not a repair tool. It would apply whatever migrations the checked-out source
+  happens to have to a snapshot of production, and a drill that ends by
+  *mutating* the thing it was verifying has verified nothing.
+- **Never use `REASSIGN OWNED`.** The dump is `--no-owner`, so there is nothing
+  to reassign; running it moves every object owned by the named role in one
+  irreversible statement, and on the wrong connection that role is production's.
+- **Never pass `--enable-row-security` to anything**, at any point, for any
+  reason. See §12f.
+
+**A failed drill is a real finding, not a chore that went wrong.** Row counts
+short of live, a missing `pg_policy` count, or a non-zero `pg_restore` exit all
+mean the archives taken since the last good drill are suspect. RDS PITR is
+unaffected and remains the primary recovery path while it is investigated.
 
 ---
 

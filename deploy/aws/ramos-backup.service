@@ -1,0 +1,139 @@
+# The SECONDARY backup: one logical pg_dump to S3, run by ramos-backup.timer.
+#
+# THIS IS NOT THE PRIMARY BACKUP AND NOTHING DEPENDS ON IT. RDS automated
+# snapshots and point-in-time recovery are the primary mechanism; they operate
+# below the SQL layer, are unaffected by FORCE ROW LEVEL SECURITY, and are on
+# from the moment the stack completes. What this adds is the one thing a
+# snapshot cannot give: a file restorable ANYWHERE, since a snapshot can only
+# ever become another RDS instance in the same account.
+#
+# WHY ramos.service DOES NOT DEPEND ON THIS, IN EITHER DIRECTION.
+#   There is no Wants=, Requires=, Before= or After= naming ramos.service here,
+#   and none naming this unit there. A failed backup must never stop the
+#   application from starting or keep it from restarting, and the application
+#   being down must never suppress a backup -- the database is on RDS and is
+#   reachable whether or not uvicorn is running. Ordering is against
+#   network-online only.
+#
+# WHY IT RUNS AS ramosbackup AND NOT AS ramos.
+#   RAMOS_BACKUP_URL names ramos_backup, a BYPASSRLS database role. That
+#   credential reads every tenant's rows unscoped -- strictly more than the
+#   application itself can do, since ramos_app is NOBYPASSRLS and sees only what
+#   the connection's tenant scope allows.
+#
+#   The S3 permission split is what makes that containable: the instance role
+#   can PutObject and deliberately cannot GetObject or DeleteObject. But that
+#   split is worth nothing if the internet-facing process can read the database
+#   credential off the disk it shares -- a compromise would not bother with S3
+#   at all, it would open a direct unscoped connection and take a LIVE copy
+#   rather than last night's. So the boundary is an OS one:
+#   /etc/ramos/backup.env is 0600 ramosbackup:ramosbackup and
+#   /var/lib/ramos-backups is 0700 ramosbackup. bootstrap.sh creates both and
+#   PROVES the ramos user cannot read either.
+
+[Unit]
+Description=Ramos logical backup to S3 (secondary, portable)
+# No Documentation= -- it would point at file:///opt/ramos/deploy/aws/README.md,
+# which the EC2 artifact deliberately does not ship. Same reason as ramos.service.
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=ramosbackup
+Group=ramosbackup
+
+# NO LEADING `-`, DELIBERATELY. Without the dash systemd refuses to start the
+# unit at all when the file is missing, which is the required behaviour: a
+# backup that runs with no configuration would reach backup-logical.sh's own
+# "RAMOS_BACKUP_URL is not set" refusal, which is also fine, but failing before
+# the process starts leaves an unambiguous journal line naming the file.
+#
+# This file carries BOTH variables the script needs -- RAMOS_BACKUP_URL and
+# RAMOS_BACKUP_BUCKET. The bucket name embeds the account id, so it cannot be
+# baked into a committed unit; putting it beside the credential keeps the whole
+# of this unit's configuration in one operator-written file with one set of
+# permissions, rather than half here and half there.
+EnvironmentFile=/etc/ramos/backup.env
+
+# HOME, and it is the same sandbox repair ramos.service carries. libpq resolves
+# its DEFAULT CLIENT CERTIFICATE path from $HOME before every connection and
+# tolerates that file being ABSENT but not UNREADABLE -- ENOENT it carries on
+# from, EACCES it fails the connection outright. ramosbackup is created with
+# --no-create-home, so its passwd home is /home/ramosbackup, which does not
+# exist; ProtectHome=yes below masks /home in any case. The stat would return
+# EACCES and EVERY pg_dump would fail with an error naming a certificate nobody
+# asked for, reading as "the database is down".
+#
+# /var/lib/ramos-backups is 0700 ramosbackup, is already the one path in
+# ReadWritePaths below, and is where the AWS CLI's own cache wants to go too.
+#
+# AFTER the EnvironmentFile= line on purpose: systemd applies Environment= and
+# EnvironmentFile= in written order, so a HOME= that ever appeared in
+# backup.env would silently win from above and put the defect straight back.
+Environment=HOME=/var/lib/ramos-backups
+
+# FAIL CLOSED ON A CREDENTIAL FILE ANYONE ELSE CAN READ.
+#
+# systemd's EnvironmentFile= check answers "does it exist", which is a weaker
+# question than the one that matters. A backup.env left 0644 by an operator
+# editing it as root is a BYPASSRLS credential readable by the ramos user, and
+# nothing else in this deployment would notice: the backup would succeed every
+# night and the boundary this unit exists to hold would simply be gone.
+ExecStartPre=/bin/sh -c 'm=$$(stat -c "%%a %%U %%G" /etc/ramos/backup.env); [ "$$m" = "600 ramosbackup ramosbackup" ] || { echo "/etc/ramos/backup.env is $$m, expected 600 ramosbackup ramosbackup -- refusing to run with a credential others can read" >&2; exit 1; }'
+
+# flock: two overlapping runs would dump the same database twice and race on
+# the same local directory. systemd will not start a second instance of this
+# unit, but a hand-run invocation during a scheduled one is not covered by
+# that, and the drill procedure in README.md step 13 asks for exactly that.
+# -n: fail immediately rather than queue behind a 20-minute dump.
+ExecStart=/usr/bin/flock -n /var/lib/ramos-backups/.lock /opt/ramos/deploy/aws/backup-logical.sh
+
+# The default is 90 seconds. A dump of an 85 MB database is far inside that
+# today; it will not be forever, and the failure mode is a SIGTERM part way
+# through with nothing in the journal to distinguish it from any other error.
+TimeoutStartSec=1800
+
+# --- hardening -------------------------------------------------------------
+#
+# This process reads the database over TLS, writes one directory, and talks to
+# S3 and SSM. Everything below is a capability it does not need.
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+# The ONLY path this unit may write. ProtectSystem=strict makes the rest of the
+# filesystem read-only, /opt/ramos and /etc/ramos included -- so this unit
+# cannot rewrite the script it runs or the credential file it reads.
+ReadWritePaths=/var/lib/ramos-backups
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+# `MemoryDenyWriteExecute` is deliberately NOT set, for the same reason
+# ramos.service omits it: the AWS CLI is CPython, whose allocator maps
+# writable-executable pages, and the flag turns that into a crash at import
+# rather than a security property.
+
+# --- logging ---------------------------------------------------------------
+# journald, which the CloudWatch agent reads through the rsyslog rule
+# bootstrap.sh installs -- that rule matches on programname, so this identifier
+# is what puts a failed backup into /ramos/app alongside the application.
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=ramos-backup
+
+# No [Install] section, deliberately. This unit is started BY ramos-backup.timer
+# and must not be enabled on its own: an `enable` would attach it to
+# multi-user.target and run a full dump on every boot, in addition to the
+# timer's own Persistent= catch-up. Enable the TIMER.
