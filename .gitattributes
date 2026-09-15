@@ -41,7 +41,6 @@ deploy/aws/*.service               text eol=lf
 deploy/aws/*.timer                 text eol=lf
 
 # Configuration installed verbatim onto the host.
-deploy/aws/cloudflared-config.yml  text eol=lf
 deploy/aws/cloudwatch-agent.json   text eol=lf
 deploy/aws/production.env.example  text eol=lf
 

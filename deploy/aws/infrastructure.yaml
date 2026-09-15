@@ -34,9 +34,11 @@ Description: >-
 #   - IT CREATES NO S3 BUCKET. Logical backups are deferred to a later phase;
 #     RDS automated backups and PITR are the primary and are configured below.
 #     `backup-logical.sh` is kept, not deleted -- see the S3 section.
-#   - It creates no Cloudflare resources. The tunnel, its credential and the DNS
-#     record are made with the `cloudflared` CLI against your Cloudflare
-#     account; there is no AWS API for them, and approval is still pending.
+#   - It creates no Cloudflare resources. The tunnel is REMOTELY MANAGED: it,
+#     its connector token and its DNS route are created in the Cloudflare
+#     dashboard, and there is no AWS API for any of them. The token reaches the
+#     instance as a host-provisioned file, /etc/cloudflared/tunnel-token, which
+#     is in no template, no artifact and no parameter store -- README.md step 9.
 #   - It does not put the database password in the template or its outputs.
 #     RDS generates it into a Secrets Manager secret it manages
 #     (ManageMasterUserPassword), and the application's own DATABASE_URL is a

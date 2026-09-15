@@ -307,7 +307,8 @@ is `m7g.large`, not a bigger burstable.
 |---|---|---|---|---|
 | `/var/lib/ramos/data` | **The Bloomberg master workbooks** | yes | **yes — irreplaceable operator work** | 52 KB |
 | `/opt/ramos` | Code and the venv | yes | no — redeployable from git | ~400 MB |
-| `/etc/ramos`, `/etc/cloudflared` | Non-secret config, tunnel credential | yes | recreatable | tiny |
+| `/etc/ramos` | Non-secret config | yes | recreatable | tiny |
+| `/etc/cloudflared/tunnel-token` | **The tunnel connector's bearer token** | yes | **not recreatable from this repository** — re-copied from the Cloudflare dashboard, or the tunnel is rebuilt | tiny |
 | `/run/ramos/env` | **Secrets, tmpfs** | **no, by design** | no | tiny |
 | RDS volume | The database | yes | yes | 85 MB in 20 GB |
 
@@ -635,7 +636,7 @@ copies out of a `pg_dump` invocation.
 | `scripts/set-hostname.ps1` | **Deprecated for production** | Replaced by a `sed` on `/etc/ramos/production.env`. Harmless; still edits the Windows tunnel config. |
 | `scripts/backup.ps1` | **Retain — Bloomberg workstation** / **deprecated for production** | The workstation still holds the master workbooks, which are irreplaceable and not in RDS. Its `pg_dump` half becomes moot once the database is RDS. |
 | `scripts/deploy-elevated.ps1` | **Deprecated for production** | Every step is Windows-specific. **Do not run it.** Retain as the record of what the role split and the ACLs were for — its SQL is still the correct role model. |
-| `cloudflared/config.yml` | **Retain — local dev** | Windows paths. `deploy/aws/cloudflared-config.yml` is the Linux one. |
+| `cloudflared/config.yml` | **Retain — local dev** | Windows paths, and the locally-managed tunnel model. Production no longer uses that model: the EC2 connector is remotely managed and reads `--token-file /etc/cloudflared/tunnel-token`, so the Linux ingress file that used to sit beside it under `deploy/aws/` was deleted rather than maintained. This file is workstation-only and is not a template for the Linux side. |
 | `scripts/README.md` | **Retain** | The PS 5.1 BOM/ANSI rules still apply to the `.ps1` files that remain. |
 | `logs/README.md` | **Deprecated for production** | NSSM wrote those files; systemd uses journald. |
 | `docs/deployment.md` | **Retain — workstation guide** | §§10, 15 and the Norton section still apply to the Bloomberg PC. |

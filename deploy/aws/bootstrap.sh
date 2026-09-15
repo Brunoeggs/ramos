@@ -64,7 +64,15 @@ PY="${RAMOS_PYTHON:-python3.12}"
 
 step() { printf '\n\033[36m[%s]\033[0m %s\n' "$1" "$2"; }
 ok()   { printf '      \033[32m%s\033[0m\n' "$*"; }
+# A third level between ok() and die(). The Cloudflare token is legitimately
+# absent on a fresh host -- an operator provisions it in step 9 -- so reporting
+# that has to be louder than ok() and must not exit like die().
+warn() { printf '      \033[33m%s\033[0m\n' "$*" >&2; }
 die()  { printf '      \033[31m%s\033[0m\n' "$*" >&2; exit 1; }
+
+#: The Cloudflare connector's bearer token. THIS SCRIPT NEVER WRITES IT -- see
+#: step 3, where the directory is created, and step 7, where its state is read.
+TUNNEL_TOKEN=/etc/cloudflared/tunnel-token
 
 run() {
     # Run a command, DIE if it fails, and echo its first line of output.
@@ -167,6 +175,20 @@ step 3 "Directories and permissions"
 install -d -o ramos -g ramos -m 0700 /var/lib/ramos
 install -d -o ramos -g ramos -m 0700 "$DATA_DIR"
 install -d -o root  -g root  -m 0755 /etc/ramos
+# 0750 root:cloudflared. THE DIRECTORY IS CREATED HERE; THE TOKEN INSIDE IT IS
+# NOT, and that is deliberate rather than unfinished.
+#
+# The Cloudflare tunnel is remotely managed: the connector authenticates with a
+# bearer token an operator copies out of the Cloudflare dashboard into
+# /etc/cloudflared/tunnel-token, 0640 root:cloudflared. That token can serve
+# traffic on the public hostname. There is nowhere on a fresh instance for this
+# script to obtain one, and inventing a source -- a file in the repository, an
+# SSM parameter, a generated value -- would either put a bearer credential in
+# Git or distribute one through a channel nobody authorised. Same refusal, and
+# the same reason, as /etc/ramos/backup.env in step 8.
+#
+# Root owns the token so the connector cannot rewrite its own credential; the
+# cloudflared group reads it. README.md step 9.
 install -d -o root  -g cloudflared -m 0750 /etc/cloudflared
 
 # The backup user's own tree. 0700 and NOT under /var/lib/ramos: a dump written
@@ -293,6 +315,33 @@ if ! command -v cloudflared >/dev/null 2>&1; then
     rm -f /tmp/cloudflared.deb
 fi
 ok "$(run cloudflared --version)"
+
+# ------------------------------------------------------ the tunnel token
+#
+# REPORTED, NEVER WRITTEN. This script must not create, fetch, overwrite or
+# repair $TUNNEL_TOKEN. It reads the state and says what it found, so a first
+# provisioning ends knowing whether the tunnel can start -- rather than an
+# operator enabling cloudflared and reading a connector error that looks like a
+# network fault.
+#
+# NOT a die(). cloudflared is installed but NOT enabled by this script, and the
+# token is legitimately absent on a fresh host until step 9. Failing here would
+# turn a prerequisite into an ordering trap.
+if [ -e "$TUNNEL_TOKEN" ]; then
+    # Permissions are READ BACK, never set. A token this script did not create
+    # is one it does not own, and silently re-moding another process's
+    # credential is how a repair becomes an incident.
+    tmode=$(stat -c '%a %U %G' "$TUNNEL_TOKEN")
+    if [ "$tmode" = "640 root cloudflared" ]; then
+        ok "$TUNNEL_TOKEN present, 0640 root:cloudflared"
+    else
+        warn "$TUNNEL_TOKEN is '$tmode', expected '640 root cloudflared'. Fix it by hand -- this script will not re-mode a credential it did not create."
+    fi
+    sudo -u cloudflared test -r "$TUNNEL_TOKEN" \
+        || warn "the cloudflared user cannot read $TUNNEL_TOKEN; the tunnel will not start"
+else
+    warn "$TUNNEL_TOKEN is absent -- the tunnel cannot start until it is provisioned (README.md step 9). This script does NOT create it: it is a bearer credential for the public hostname and there is no source for it here."
+fi
 
 # ---------------------------------------------------------------- units
 step 8 "systemd units"
@@ -532,7 +581,11 @@ The instance CANNOT serve yet, deliberately. Four things need a human:
                                         the RDS master user: the tables must
                                         not end up owned by the master.
 
-  4. The Cloudflare tunnel           -- README.md step 8.
+  4. The Cloudflare tunnel           -- README.md step 9. The connector
+                                        reads /etc/cloudflared/tunnel-token,
+                                        0640 root:cloudflared, copied from the
+                                        Cloudflare dashboard. It is NOT in the
+                                        artifact and is NOT created above.
 
 Then:  systemctl enable --now ramos-secrets ramos cloudflared
 Check: curl -sS localhost:8000/api/health     (expect {"status":"ok"})

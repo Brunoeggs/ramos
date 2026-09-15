@@ -64,8 +64,7 @@ still says why an inbound rule here is worse than it looks.
 | `ramos-secrets.service` | Oneshot unit that fetches secrets into tmpfs before the app starts. |
 | `fetch-secrets.sh` | What that unit runs. SSM Parameter Store → `/run/ramos/env`. |
 | `ramos.service` | The application, under systemd. Replaces the NSSM install. |
-| `cloudflared.service` | The tunnel, under systemd, as an unprivileged user. |
-| `cloudflared-config.yml` | Tunnel ingress. No credentials in it. |
+| `cloudflared.service` | The tunnel connector, under systemd, as an unprivileged user. Remotely-managed tunnel: `--token-file /etc/cloudflared/tunnel-token`. |
 | `production.env.example` | The non-secret half of the configuration. |
 | `cloudwatch-agent.json` | Ships syslog; publishes disk and memory. Strict JSON with no comment keys — see below. |
 | `cloudwatch-agent.md` | Why that file is shaped as it is. It is a separate file because the reasoning used to live inside the JSON under a `"//"` key, and the CloudWatch agent rejected the configuration for it. Workstation reference; not shipped to the instance. |
@@ -606,7 +605,6 @@ git archive --format=tar.gz --prefix=ramos/ "$COMMIT" -- \
     deploy/aws/ramos-backup.service \
     deploy/aws/ramos-backup.timer \
     deploy/aws/cloudflared.service \
-    deploy/aws/cloudflared-config.yml \
     deploy/aws/cloudwatch-agent.json \
     deploy/aws/production.env.example \
     deploy/aws/backup-logical.sh \
@@ -1188,20 +1186,65 @@ which it stops being optional.
 > application reachable by anyone who resolves the name, behind nothing but
 > Ramos's own login, which has no MFA. Approval removed the wait, not the order.
 
+**This is a REMOTELY-MANAGED tunnel.** Cloudflare holds the tunnel's ingress
+rules and its DNS route in the dashboard; this host runs a connector and
+nothing else. There is no `/etc/cloudflared/config.yml`, no `credentials-file`,
+no tunnel UUID and no `<uuid>.json` on the instance, and none of them is in
+this repository.
+
+> **This replaced a locally-managed model, and the two are one flag apart.**
+> The repository previously shipped `deploy/aws/cloudflared-config.yml` with a
+> `credentials-file:` line and a unit reading
+> `--config /etc/cloudflared/config.yml tunnel run`. Production was corrected
+> to the token model during deployment and the repository was not, so for
+> several releases the artifact carried a unit that contradicted the running
+> one. Both halves are reconciled now. If you find a `config.yml` or a
+> `<uuid>.json` under `/etc/cloudflared` on any host, it is a leftover of the
+> old model — **do not restore it, and do not point the unit back at it.**
+
+#### 9a. Create the tunnel in the dashboard
+
+In **Zero Trust → Networks → Tunnels**, create a tunnel, then add a public
+hostname routing `rcgplatform.com` to `http://localhost:8000`. Cloudflare
+creates the DNS record itself. Copy the connector token it shows you.
+
+#### 9b. Provision the token on the instance — THE ONE MANUAL SECRET
+
 ```bash
-cloudflared tunnel login
-cloudflared tunnel create ramos-production          # note the UUID
-sudo install -o root -g cloudflared -m 0640 \
-  ~/.cloudflared/<uuid>.json /etc/cloudflared/<uuid>.json
-sudo install -m 0640 -o root -g cloudflared \
-  /opt/ramos/deploy/aws/cloudflared-config.yml /etc/cloudflared/config.yml
-sudo sed -i "s/RAMOS_TUNNEL_UUID/<uuid>/g;s/RAMOS_PUBLIC_HOSTNAME/ramos.yourfirm.com/" \
-  /etc/cloudflared/config.yml
-cloudflared tunnel route dns ramos-production ramos.yourfirm.com
+# On the instance, over SSM. bootstrap.sh created /etc/cloudflared as
+# 0750 root:cloudflared and deliberately did NOT create this file.
+sudo install -m 0640 -o root -g cloudflared /dev/null /etc/cloudflared/tunnel-token
+
+# Paste it at a no-echo prompt. `read -rs` keeps it out of the shell history --
+# only the `read` line is recorded, not what you type into it -- and `printf` is
+# a shell builtin, so the value never becomes an argv for `ps` to show.
+read -rsp 'Cloudflare tunnel token: ' TOKEN && echo
+printf '%s' "$TOKEN" | sudo tee /etc/cloudflared/tunnel-token >/dev/null
+unset TOKEN
+history -c
+
+# Read the state back rather than trusting the commands above.
+stat -c '%a %U %G' /etc/cloudflared/tunnel-token   # MUST be: 640 root cloudflared
+sudo -u cloudflared test -r /etc/cloudflared/tunnel-token && echo "connector can read it"
+sudo -u ramos cat /etc/cloudflared/tunnel-token    # MUST be: Permission denied
 ```
 
-The credentials file is a bearer credential for the tunnel. It is gitignored
-and must stay that way.
+**The token is a bearer credential for the public hostname.** Anything holding
+it can serve traffic for `rcgplatform.com`.
+
+| | |
+|---|---|
+| In Git | **No.** Never. Not in any branch, not in any example file. |
+| In a release artifact | **No.** `git archive` ships tracked files and this is not one. |
+| In SSM Parameter Store | **No.** One instance role is shared by every OS user, so anything under `/ramos/production/*` is readable by the `ramos` user — see §12a for the same argument about the backup credential. |
+| Created by `bootstrap.sh` | **No.** It reports the file's state and refuses to write it. |
+| Owner / mode | `root:cloudflared`, `0640`. Root owns it so the connector cannot rewrite its own credential. |
+| Survives an app update | **Yes, and it must.** Extracting a release over `/opt/ramos` does not reach `/etc/cloudflared`. Nothing in §"Updating" touches it. **Never add a step that does.** |
+| Rotation | Revoke in the dashboard, then repeat 9b and `systemctl restart cloudflared`. |
+
+**Reinstalling `cloudflared.service` requires the token to already be there.**
+The unit has no fallback: there is no `config.yml` path to degrade to, and
+adding one would be restoring the architecture this replaced.
 
 **In the Cloudflare dashboard, turn off Rocket Loader, Auto Minify (HTML) and
 Email Obfuscation for this hostname.** All three rewrite HTML between the

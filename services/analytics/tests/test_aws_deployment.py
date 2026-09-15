@@ -1716,15 +1716,173 @@ def test_the_committed_environment_file_holds_no_secret() -> None:
     assert "RAMOS_ALLOWED_HOSTS=" in env
 
 
-def test_the_tunnel_config_carries_no_credential_and_no_host_override() -> None:
-    cfg = read("cloudflared-config.yml")
-    assert "http://127.0.0.1:8000" in cfg
-    # Overriding the Host header makes every request fail RAMOS_ALLOWED_HOSTS
-    # with a 421 that reads like a tunnel fault. Absent, not empty.
-    assert not re.search(r"^\s*httpHostHeader:", cfg, re.M)
-    # The catch-all must refuse rather than proxy.
-    assert "http_status:404" in cfg
-    assert "BEGIN " not in cfg and "TunnelSecret" not in cfg
+# ------------------------------------------------- the Cloudflare tunnel model
+#
+# `test_the_tunnel_config_carries_no_credential_and_no_host_override` WAS HERE.
+# It read `cloudflared-config.yml` -- the locally-managed model's ingress file --
+# and is gone with it, deliberately rather than relaxed.
+#
+# THE DRIFT THESE REPLACE IS THE REASON THEY EXIST. Production was corrected to
+# a remotely-managed tunnel during deployment and the repository was not, so for
+# several releases every artifact shipped a `cloudflared.service` that
+# contradicted the running one -- and nothing here noticed, because no test
+# asserted anything about the ExecStart. An operator following the runbook's own
+# "install the unit from /opt/ramos" pattern would have taken the tunnel down.
+
+
+def _cloudflared_exec() -> str:
+    """The ExecStart line systemd would actually run, continuations folded."""
+    unit = read("cloudflared.service")
+    lines, buf = [], ""
+    for raw in unit.splitlines():
+        buf = (buf + " " + raw.strip()) if buf else raw
+        if buf.rstrip().endswith(chr(92)):
+            buf = buf.rstrip()[:-1].rstrip()
+        else:
+            lines.append(buf)
+            buf = ""
+    execs = [ln for ln in lines if ln.startswith("ExecStart=")]
+    assert len(execs) == 1, f"expected one ExecStart, found {execs}"
+    return execs[0]
+
+
+def test_the_tunnel_connector_reads_a_token_file() -> None:
+    """The exact command production runs, pinned.
+
+    Read from the DIRECTIVE, not from the file as a whole: this unit's header
+    quotes the old `--config /etc/cloudflared/config.yml tunnel run` form while
+    explaining what replaced it, so a substring search over the file finds the
+    thing it is meant to forbid.
+    """
+    exec_line = _cloudflared_exec()
+    assert exec_line == (
+        "ExecStart=/usr/bin/cloudflared --no-autoupdate tunnel run "
+        "--token-file /etc/cloudflared/tunnel-token"
+    ), f"the connector command drifted: {exec_line}"
+
+
+def test_the_obsolete_locally_managed_tunnel_cannot_come_back() -> None:
+    """Stated as a prohibition, because the two models are one flag apart.
+
+    A `--config` flag, a `credentials-file`, or a tunnel UUID reaching the unit
+    would silently return this deployment to the model production moved off.
+    """
+    exec_line = _cloudflared_exec()
+    for forbidden in ("--config", "config.yml", "credentials-file",
+                      "RAMOS_TUNNEL_UUID", "--token "):
+        assert forbidden not in exec_line, (
+            f"the connector command carries {forbidden!r}, which is the "
+            f"locally-managed model this deployment replaced: {exec_line}"
+        )
+    # `--token` on the command line is visible in `ps` to every user on the box.
+    assert "--token-file" in exec_line
+
+    assert not (DEPLOY / "cloudflared-config.yml").is_file(), (
+        "deploy/aws/cloudflared-config.yml is back. The tunnel is remotely "
+        "managed; its ingress lives in the Cloudflare dashboard."
+    )
+
+
+def test_the_tunnel_token_is_never_packaged_or_committed() -> None:
+    """It is a bearer credential for the public hostname.
+
+    Checked against the ARTIFACT ALLOW-LIST rather than against the working
+    tree: what ships is what the README's `git archive` command names, and a
+    file could exist on a workstation without ever being packaged -- or be
+    added to the list without existing yet.
+    """
+    readme = read("README.md")
+    start = readme.index("git archive --format=tar.gz")
+    listed = readme[start : readme.index(chr(62) + ' "$ARTIFACT"', start)]
+
+    for forbidden in ("tunnel-token", "cloudflared-config.yml", "cert.pem",
+                      ".cloudflared", "credentials"):
+        assert forbidden not in listed, (
+            f"the artifact allow-list names {forbidden!r}"
+        )
+
+    # And nothing anywhere in deploy/aws may carry a token value.
+    for path in sorted(DEPLOY.iterdir()):
+        if not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        assert not re.search(r"eyJ[A-Za-z0-9_-]{40,}", text), (
+            f"{path.name} contains something shaped like a Cloudflare tunnel "
+            f"token (value not printed)"
+        )
+        assert "TunnelSecret" not in text, f"{path.name} names a TunnelSecret"
+        assert "-----BEGIN " not in text or path.name == "bootstrap.sh", (
+            f"{path.name} carries a PEM block"
+        )
+
+
+def test_bootstrap_prepares_the_token_directory_but_never_writes_the_token() -> None:
+    """The one manual secret, and the refusal that keeps it manual.
+
+    There is nowhere on a fresh instance for bootstrap to obtain a tunnel token
+    from. Inventing a source -- a file in the repository, an SSM parameter, a
+    generated value -- would either put a bearer credential in Git or
+    distribute one through a channel nobody authorised. Same refusal, and the
+    same reason, as /etc/ramos/backup.env.
+    """
+    boot = read("bootstrap.sh")
+    code = "\n".join(
+        ln for ln in boot.splitlines() if not ln.strip().startswith("#")
+    )
+
+    assert "install -d -o root  -g cloudflared -m 0750 /etc/cloudflared" in code, (
+        "bootstrap no longer creates /etc/cloudflared 0750 root:cloudflared"
+    )
+
+    # It may READ the token's state. It may never write, move or re-mode it.
+    token_lines = [ln for ln in code.splitlines() if "TUNNEL_TOKEN" in ln]
+    assert token_lines, "bootstrap says nothing about the tunnel token"
+    for line in token_lines:
+        first = line.strip().split(" ")[0].lstrip("|&(")
+        assert first not in ("install", "cp", "mv", "chown", "chmod", "tee",
+                             "echo", "printf", "curl", "aws", "openssl"), (
+            f"bootstrap writes or re-modes the tunnel token: {line.strip()}"
+        )
+    assert not re.search(r"(>|>>)\s*\$?\{?TUNNEL_TOKEN", code), (
+        "bootstrap redirects output into the tunnel token"
+    )
+    # And it must not reach for a secret store to fill it.
+    assert not re.search(r"ssm .*get-parameter.*[Tt]unnel", code)
+
+
+def test_the_runbook_states_the_token_credential_boundary() -> None:
+    """A future operator has to learn this from the runbook, not from an outage."""
+    section = _runbook_section("### 9. The tunnel")
+    lowered = section.lower()
+
+    for phrase, why in (
+        ("remotely-managed", "that the tunnel model is remote"),
+        ("/etc/cloudflared/tunnel-token", "where the token lives"),
+        ("640 root cloudflared", "the required ownership and mode"),
+        ("bearer credential", "what the token actually is"),
+    ):
+        assert phrase.lower() in lowered, f"the runbook does not state {why}"
+
+    # The three "never"s, as co-occurrence within one sentence rather than as
+    # bare tokens -- a document that merely mentions Git near a token is not a
+    # document that says the token is not in Git.
+    # THE GIT ROW ITSELF, not any sentence pairing "git" with a negative.
+    # A section-wide search passed after that row was gutted, because the
+    # neighbouring artifact row says "`git archive` ships tracked files and
+    # this is not one" -- true, and about a different question.
+    assert re.search(r"\|\s*In Git\s*\|\s*\*\*No\.\*\*", section), (
+        "the runbook's credential table no longer states that the token is "
+        "never in Git"
+    )
+    assert "artifact" in lowered and "**no" in lowered, (
+        "the runbook does not say the token is not in a release artifact"
+    )
+    assert re.search(r"update", lowered) and re.search(
+        r"(must not|never|does not).{0,60}(touch|overwrite|reach)", lowered
+    ), "the runbook does not say an application update must not touch the token"
+
+    # No token value, ever.
+    assert not re.search(r"eyJ[A-Za-z0-9_-]{40,}", section)
 
 
 # ------------------------------ what the first real deployment actually broke
@@ -1764,8 +1922,9 @@ def test_no_linux_bound_deployment_file_carries_crlf() -> None:
     on_the_host = sorted(
         [p for p in DEPLOY.glob("*.sh")]
         + [p for p in DEPLOY.glob("*.service")]
-        + [DEPLOY / "cloudflared-config.yml",
-           DEPLOY / "cloudwatch-agent.json",
+        # cloudflared-config.yml was here and is deleted: the tunnel is
+        # remotely managed and ships no local ingress file.
+        + [DEPLOY / "cloudwatch-agent.json",
            DEPLOY / "production.env.example"]
     )
     assert len(on_the_host) >= 8, f"the file set collapsed to {on_the_host}"

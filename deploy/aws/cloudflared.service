@@ -6,9 +6,43 @@
 # generated unit runs as root, which a process whose whole job is to relay
 # loopback HTTP does not need.
 #
-# The credentials file is NOT in this repository and must never be. It is
-# written by `cloudflared tunnel create` and is a bearer credential for the
-# tunnel. Keep it 0600, owned by the cloudflared user, under /etc/cloudflared.
+# THE TUNNEL IS REMOTELY MANAGED, AND THAT IS WHAT THIS UNIT ENCODES.
+#
+# Cloudflare holds the tunnel's configuration -- its ingress rules and its DNS
+# route -- in the dashboard. This host runs a connector and nothing else, so
+# there is no local `config.yml`, no `credentials-file`, and no tunnel UUID in
+# this repository. The connector authenticates with one bearer token and reads
+# its own routing from Cloudflare after it connects.
+#
+# THIS REPLACED A LOCALLY-MANAGED MODEL and the difference matters, because the
+# two are one flag apart and the wrong one fails in a way that reads like a
+# network fault:
+#
+#     was   --config /etc/cloudflared/config.yml tunnel run
+#           + /etc/cloudflared/config.yml        (ingress + tunnel UUID)
+#           + /etc/cloudflared/<uuid>.json       (the credentials file)
+#     now   tunnel run --token-file /etc/cloudflared/tunnel-token
+#
+# THE TOKEN IS A HOST-PROVISIONED SECRET AND IS NOT IN GIT.
+#
+#   It is a bearer credential for the tunnel: anything holding it can serve
+#   traffic for the hostname. It is provisioned separately, once, by an
+#   operator who copies it out of the Cloudflare dashboard -- `bootstrap.sh`
+#   does not create it, no release artifact carries it, and nothing fetches it
+#   from SSM or from this repository. See README.md section 9.
+#
+#   /etc/cloudflared/tunnel-token must be 0640 root:cloudflared, inside
+#   /etc/cloudflared which bootstrap.sh creates 0750 root:cloudflared. Root
+#   owns it so the connector cannot rewrite its own credential; the cloudflared
+#   group can read it, which is all `User=cloudflared` below needs.
+#
+#   `--token-file` rather than `--token` or `TUNNEL_TOKEN=`: a token on the
+#   command line is visible in `ps` to every user on the box, and one in the
+#   unit's environment is visible in `systemctl show`. The file path is neither.
+#
+# AN APPLICATION UPDATE MUST NEVER TOUCH IT. Extracting a release over
+# /opt/ramos does not reach /etc/cloudflared, and nothing in the update
+# procedure should be made to.
 
 [Unit]
 Description=Cloudflare Tunnel for Ramos
@@ -27,14 +61,14 @@ Type=notify
 User=cloudflared
 Group=cloudflared
 
-ExecStart=/usr/bin/cloudflared --no-autoupdate --config /etc/cloudflared/config.yml tunnel run
+ExecStart=/usr/bin/cloudflared --no-autoupdate tunnel run --token-file /etc/cloudflared/tunnel-token
 
 Restart=on-failure
 RestartSec=5s
 
 # --- hardening -------------------------------------------------------------
-# Reads one config file and one credentials file; opens outbound connections to
-# Cloudflare and to 127.0.0.1:8000. Nothing else.
+# Reads one token file; opens outbound connections to Cloudflare and to
+# 127.0.0.1:8000. Nothing else.
 NoNewPrivileges=yes
 PrivateTmp=yes
 PrivateDevices=yes
