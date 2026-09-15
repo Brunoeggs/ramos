@@ -683,7 +683,14 @@ def test_the_sign_in_page_keeps_the_selectors_its_browser_checks_drive():
 
     # Every class the stylesheet is written against is actually emitted.
     for cls in (
-        "signin", "signin-id", "signin-lockup", "signin-mark", "signin-name",
+        # `signin-mark` and `signin-name` were the placeholder lockup --
+        # the initials "RA" on an inked plate beside the word "Ramos". Both
+        # the markup and their stylesheet rules are gone, replaced by the
+        # real artwork in `signin-logo`. Listed here because this tuple is
+        # the contract between the two files: a class in the stylesheet and
+        # not in the markup is dead CSS, and the reverse is an unstyled
+        # element.
+        "signin", "signin-id", "signin-lockup", "signin-logo",
         "signin-def", "signin-task", "signin-form", "signin-submit",
         "signin-go", "signin-notice",
     ):

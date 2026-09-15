@@ -98,7 +98,8 @@ def test_static_files_are_mounted_from_a_real_directory():
         "css/screens.css",
         "js/app.js",
         "js/builder.js",
-        "favicon.svg",
+        "images/logo.png",
+        "images/compact.png",
     ]:
         assert (d.STATIC_DIR / expected).is_file(), f"missing static asset {expected}"
 

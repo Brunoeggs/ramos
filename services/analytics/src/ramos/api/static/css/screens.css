@@ -1167,33 +1167,29 @@ tr.sub > td {
   gap: var(--s-3);
 }
 
-/* An inked square, not a coloured one. --accent is reserved for interaction
-   throughout this product, and a mark that borrowed it would be the one
-   non-interactive thing on the screen wearing the interaction colour. --ink on
-   --chrome inverts correctly in the dark theme without a second declaration. */
-.signin-mark {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: var(--ctl);
-  height: var(--ctl);
-  border-radius: var(--r-sm);
-  background: var(--ink);
-  color: var(--ground);
-  font-family: var(--mono);
-  font-size: var(--t-micro);
-  font-weight: 700;
-  letter-spacing: var(--tr-label);
-  /* Tracking is applied after the last glyph too, which pushes the pair left of
-     centre inside the plate. Indenting by the same amount puts it back. */
-  text-indent: var(--tr-label);
-}
+/* The sign-in lockup. This replaced `.signin-mark` (the initials "RA" on an
+   inked plate) and `.signin-name` (the word "Ramos" beside it) — a placeholder
+   pair, now that there is real artwork.
 
-.signin-name {
-  color: var(--ink);
-  font-size: var(--t-title);
-  font-weight: 600;
-  letter-spacing: var(--tr-tight);
+   BIGGER HERE THAN IN THE RAIL, ON PURPOSE. The identity column is the only
+   thing on this screen besides the form, and it is the first impression of the
+   product; the rail's 26px is a persistent chrome element and a different job.
+   `clamp` scales it through the middle range and pins it at both ends, matching
+   how the column itself is sized — so the lockup and the column it sits in grow
+   and stop together, rather than the logo overflowing a column that stopped. */
+.signin-logo {
+  display: block;
+  height: clamp(44px, 6vw, 64px);
+  width: auto;
+  /* The identity column is clamp(19rem, 30%, 27rem) with --s-7 padding on both
+     sides. Height governs at every size this reaches, so this bound is the
+     guard rather than the mechanism -- but without it a future taller logo
+     would push into the padding instead of stopping at it. */
+  max-width: 100%;
+  object-fit: contain;
+  /* The artwork is opaque -- see the note beside `.rail-logo` in shell.css for
+     the measurement and for why this is a corner rather than a colour fix. */
+  border-radius: var(--r-sm);
 }
 
 .signin-def {
@@ -1389,12 +1385,14 @@ tr.sub > td {
   }
 }
 
-/* Windows high contrast strips the plate's background colour but keeps its
-   text, which would leave two letters floating on the frame. A border survives
-   the mode and keeps the plate a plate. */
-@media (forced-colors: active) {
-  .signin-mark { border: var(--hair) solid CanvasText; }
-}
+/* The plate this rule defended is gone — `.signin-mark` was two letters on an
+   inked square, and Windows high contrast stripped the square's fill and left
+   the letters floating, so it needed a border to stay a plate.
+
+   A raster logo has no such failure mode: forced-colors leaves images alone,
+   and `forced-color-adjust` is deliberately NOT set here. Forcing the artwork
+   to keep its own colours in a mode somebody turned on for legibility is a
+   decision for the person using it, not for this stylesheet. */
 
 /* ---------------------------------------------------------------- narrow */
 

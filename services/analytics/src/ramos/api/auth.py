@@ -130,8 +130,8 @@ def _login_page(*, error: str = "", email: str = "", nxt: str = "/", note: str =
 <div class="signin">
   <div class="signin-id">
     <div class="signin-lockup">
-      <span class="signin-mark" aria-hidden="true">RA</span>
-      <span class="signin-name">Ramos</span>
+      <img class="signin-logo" src="{d.asset("images/logo.png")}"
+           width="259" height="135" alt="{esc(d.BRAND_NAME)}" decoding="async">
     </div>
     <p class="signin-def">Portfolio construction and risk analytics.</p>
   </div>

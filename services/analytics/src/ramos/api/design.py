@@ -48,6 +48,15 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 APP_NAME = "Ramos"
 APP_TAGLINE = "Portfolio platform"
 
+#: The brand as it is spoken, which is not the same string as `APP_NAME`.
+#:
+#: `APP_NAME` is the product's short internal name -- it is in every page title,
+#: in `<title>Sign in / Ramos</title>`, and in a dozen tests. This is the legal
+#: entity the logo depicts, and it exists so that the logo's `alt` text says
+#: what a sighted reader sees rather than what the tab says. Changing one must
+#: not silently change the other.
+BRAND_NAME = "Ramos Wealth Management"
+
 
 # ============================================================== assets
 
@@ -71,6 +80,36 @@ def asset(path: str) -> str:
     except OSError:
         return f"/static/{path}"
     return f"/static/{path}?v={stamp}"
+
+
+#: The browser-tab icon, declared once and interpolated into both document
+#: shells below.
+#:
+#: ONE `rel="icon"`, not several. The previous shell declared `favicon.svg` and
+#: nothing else; competing declarations are how a browser picks the one you did
+#: not mean and how an old icon survives a rebrand. `compact.png` is the supplied
+#: artwork, unmodified, served from this origin -- which is what the CSP's
+#: `img-src 'self' data:` requires, and why no CDN appears here.
+#:
+#: FAVICONS ARE CACHED HARDER THAN ANYTHING ELSE A BROWSER FETCHES, and some
+#: browsers keep one keyed on the ORIGIN rather than on the URL. `asset()` stamps
+#: `?v=<mtime>`, so the href changes the moment the file does and the edge and
+#: the browser both see a new URL. That is the mechanism this application already
+#: uses for CSS and JS; there is no second one, and none is invented here.
+#:
+#: `apple-touch-icon` uses the same file rather than a manufactured 180x180:
+#: iOS scales it, and inventing an asset the brand did not supply is worse than
+#: a scaled one.
+#: A FUNCTION, not a module constant. `asset()` stamps the file's mtime, and
+#: a constant would capture it once at import -- so a replaced logo would not
+#: show up until the process restarted, which is exactly the stale-asset trap
+#: `asset()`'s own docstring exists to avoid.
+def _icon_links() -> str:
+    href = asset("images/compact.png")
+    return (
+        f'<link rel="icon" type="image/png" href="{href}">'
+        f'<link rel="apple-touch-icon" href="{href}">'
+    )
 
 
 # ================================================================ icons
@@ -1434,8 +1473,10 @@ def _rail(active: str) -> str:
     return f"""
 <aside class="rail" id="rail">
   <div class="rail-head">
-    <span class="mark" aria-hidden="true">RA</span>
-    <span class="wordmark">{APP_NAME}<span>{esc(APP_TAGLINE)}</span></span>
+    <img class="rail-logo" src="{asset("images/logo.png")}"
+         width="259" height="135" alt="{esc(BRAND_NAME)}" decoding="async">
+    <img class="rail-logo-compact" src="{asset("images/compact.png")}"
+         width="133" height="133" alt="" aria-hidden="true" decoding="async">
   </div>
   <nav class="rail-body" aria-label="Sections">{_nav_html(active)}</nav>
   {_workspace_html()}
@@ -1794,7 +1835,7 @@ def page(
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <title>{esc(title)}</title>
-<link rel="icon" href="{asset("favicon.svg")}" type="image/svg+xml">
+{_icon_links()}
 <link rel="stylesheet" href="{asset("css/tokens.css")}">
 <link rel="stylesheet" href="{asset("css/base.css")}">
 <link rel="stylesheet" href="{asset("css/components.css")}">
@@ -1819,7 +1860,7 @@ def page(
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <title>{esc(title)}</title>
-<link rel="icon" href="{asset("favicon.svg")}" type="image/svg+xml">
+{_icon_links()}
 <link rel="stylesheet" href="{asset("css/tokens.css")}">
 <link rel="stylesheet" href="{asset("css/base.css")}">
 <link rel="stylesheet" href="{asset("css/shell.css")}">

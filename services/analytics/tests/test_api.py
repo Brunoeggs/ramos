@@ -167,7 +167,11 @@ def test_frontend_is_served_as_real_files_not_inlined(client):
         ("/static/css/screens.css", "text/css"),
         ("/static/js/app.js", "javascript"),
         ("/static/js/builder.js", "javascript"),
-        ("/static/favicon.svg", "image/svg+xml"),
+        # The brand artwork. Served from this origin because the CSP is
+        # `img-src 'self' data:` -- a CDN reference would be blocked, and
+        # the failure would be an invisible logo rather than an error.
+        ("/static/images/logo.png", "image/png"),
+        ("/static/images/compact.png", "image/png"),
     ]:
         resp = client.get(path)
         assert resp.status_code == 200, f"{path} is linked but not served"

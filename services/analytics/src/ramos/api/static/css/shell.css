@@ -54,43 +54,70 @@
   flex: 0 0 auto;
 }
 
-/* The mark: initials in a hairline square. Not a logo, and honest about it —
-   a placeholder graphic pretending to be a brand is worse than a wordmark. */
-.mark {
-  display: grid;
-  place-items: center;
+/* The brand lockup. This replaced `.mark` (the initials "RA" in a hairline
+   square) and `.wordmark` (the product name over its tagline), whose own comment
+   called them a placeholder and was right to: there is real artwork now.
+
+   TWO IMAGES, ONE VISIBLE AT A TIME, and that is what the collapsed rail needs.
+   The full logo is 259x135 — a 1.92:1 landscape lockup that cannot survive a
+   52px column — so the compact mark takes over there. That is the only place in
+   this application where the compact artwork stands in for the full logo, and
+   it is a legitimate one: the alternative is a clipped logo or a rail that
+   cannot collapse.
+
+   HEIGHT IS THE CONSTRAINT, NEVER WIDTH. `.rail-head` is exactly `--topbar`
+   (46px) so the rail's head and the top bar share one horizontal rule across the
+   whole shell; a logo that grew that box would break the alignment on every
+   screen. `height` is set and `width: auto` follows from the intrinsic ratio, so
+   the artwork is never stretched. The `width`/`height` ATTRIBUTES on the element
+   carry the intrinsic 259x135, which gives the browser the aspect ratio before
+   the image arrives and is what keeps the rail from reflowing as it loads. */
+/* THE SUPPLIED ARTWORK IS OPAQUE, AND THAT IS A FACT ABOUT THE FILES RATHER
+   THAN A CHOICE MADE HERE. Both PNGs are RGBA, but every one of their 34,965
+   and 17,689 pixels is fully opaque: the alpha channel carries no transparency.
+   The background is a flat #E8E8E8 covering ~97% of each outer edge, and the
+   compact mark's device is #3C74CC on it.
+
+   So the logo is a light plate, not a floating lockup, and it sits on surfaces
+   that invert between the themes:
+
+       light theme   --chrome #E4E9EE / --chrome-deep #D9E0E7   plate ~= surface
+       dark  theme   --chrome #080C10 / --chrome-deep #05080B   plate is bright
+
+   On the light theme the plate is within a point or two of the surface
+   luminance and reads as part of it. On the dark theme it reads as a light
+   card. Both are legible and neither is broken -- and NEITHER IS FIXED BY THIS
+   STYLESHEET, because fixing it means altering the artwork, which this change
+   was told not to do. What is done here is the one honest presentational step:
+   the plate gets the same corner radius as every other surface in this system,
+   so it reads as a deliberate element instead of a raw rectangle.
+
+   If a floating lockup is wanted on the dark theme, the answer is a second
+   asset with a real alpha channel -- not a CSS filter, which would recolour the
+   brand. */
+.rail-logo {
   flex: 0 0 auto;
-  width: 22px;
-  height: 22px;
-  border: var(--hair) solid var(--accent-line);
+  /* 28px inside a 46px head (--topbar), leaving 9px of air above and below the
+     rule the head shares with the top bar. The head's height is NOT raised to
+     suit the logo: it is what aligns the rail's bottom edge with the top bar's
+     across the whole shell, and a taller head would break that on every
+     screen. */
+  height: 28px;
+  width: auto;
+  /* Belt to the braces above: even if the intrinsic ratio ever changed, the
+     logo can never push the rail wider than the rail. */
+  max-width: 100%;
+  object-fit: contain;
   border-radius: var(--r-sm);
-  background: var(--accent-soft);
-  color: var(--accent-ink);
-  font-family: var(--mono);
-  font-size: var(--t-micro);
-  font-weight: 700;
-  letter-spacing: 0.02em;
 }
 
-.wordmark {
-  min-width: 0;
-  font-size: var(--t-lead);
-  font-weight: 640;
-  letter-spacing: var(--tr-tight);
-  white-space: nowrap;
-}
-
-.wordmark span {
-  display: block;
-  font-family: var(--mono);
-  /* --t-micro, not 10px. 11px is the scale's floor for functional text and this
-     is functional: it names the product. Undercutting the scale for one label is
-     how a type system stops being one. */
-  font-size: var(--t-micro);
-  font-weight: 500;
-  letter-spacing: var(--tr-label);
-  text-transform: uppercase;
-  color: var(--faint);
+.rail-logo-compact {
+  display: none;
+  flex: 0 0 auto;
+  height: 24px;
+  width: auto;
+  object-fit: contain;
+  border-radius: var(--r-sm);
 }
 
 .rail-body {
@@ -298,7 +325,14 @@
    accessibility tree and out of the tab order while they are unreadable. */
 :root[data-rail="collapsed"] .rail { width: var(--rail-collapsed); }
 
-:root[data-rail="collapsed"] .wordmark,
+/* The swap. `display` rather than the visibility/opacity fade the labels use:
+   a fade leaves the element in the layout, and two lockups occupying a 52px
+   column at once is the one thing this must not do. It also takes the hidden
+   image out of the accessibility tree, so the brand is announced once rather
+   than twice. */
+:root[data-rail="collapsed"] .rail-logo { display: none; }
+:root[data-rail="collapsed"] .rail-logo-compact { display: block; }
+
 :root[data-rail="collapsed"] .nav-group > .u-label,
 :root[data-rail="collapsed"] .nav-item .label,
 :root[data-rail="collapsed"] .nav-item .soon,
@@ -458,7 +492,13 @@
   /* Collapse is a desktop affordance; at this width the drawer already answers
      the question the collapse was asking. */
   :root[data-rail="collapsed"] .rail { width: min(84vw, 300px); }
-  :root[data-rail="collapsed"] .wordmark,
+  /* On a narrow viewport the rail is a drawer, not a column: it opens at
+     min(84vw, 300px) even in the "collapsed" state, so there is room for the
+     full lockup and the compact stand-in would be a downgrade. Both rules are
+     reversed together. */
+  :root[data-rail="collapsed"] .rail-logo { display: block; }
+  :root[data-rail="collapsed"] .rail-logo-compact { display: none; }
+
   :root[data-rail="collapsed"] .nav-group > .u-label,
   :root[data-rail="collapsed"] .nav-item .label,
   :root[data-rail="collapsed"] .nav-item .soon,

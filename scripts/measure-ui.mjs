@@ -22,7 +22,7 @@ const r = await page.evaluate(() => {
     return `${sel}: ${b.width.toFixed(1)}x${b.height.toFixed(1)} @${b.left.toFixed(1)},${b.top.toFixed(1)} display=${cs.display} pos=${cs.position} width=${cs.width} overflow=${cs.overflow}`;
   };
   const out = [];
-  ['.app', '.rail', '.rail-head', '.wordmark', '.nav-item', '.main', '.topbar', '.content',
+  ['.app', '.rail', '.rail-head', '.rail-logo', '.nav-item', '.main', '.topbar', '.content',
    '.timeline', '.tl-row', '.tl-track', '.tl-window', '.tl-span', '.figures', '.figure.lead',
    'th[data-sort]', 'th[data-sort] button', '.sort-mark'].forEach((s) => out.push(box(s)));
 
