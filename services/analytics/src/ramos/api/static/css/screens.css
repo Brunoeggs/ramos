@@ -1394,6 +1394,35 @@ tr.sub > td {
    to keep its own colours in a mode somebody turned on for legibility is a
    decision for the person using it, not for this stylesheet. */
 
+
+/* --- bulk selection on the people screen ---------------------------------- */
+
+/* A control bar above the table it acts on. `flex-wrap` rather than a media
+   query: the three things in it are a checkbox, a count and a button, and they
+   reflow onto two lines on a narrow screen without needing a breakpoint of
+   their own. */
+.bulk-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s-3);
+  margin-bottom: var(--s-3);
+}
+
+.bulk-all {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+}
+
+/* The count sits between the toggle and the button and should not be squeezed
+   out when the row wraps. */
+.bulk-bar .muted { margin-right: auto; }
+
+/* The selection column. Narrow, and the checkbox is centred in it so a column
+   of thirty does not read as a ragged edge. */
+.bulk-select { margin: 0; }
+
 /* ---------------------------------------------------------------- narrow */
 
 /* One column, and the notice moves below the form rather than above it: the

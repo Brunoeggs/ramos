@@ -313,6 +313,45 @@ def upsert_membership(
 # -------------------------------------------------------------------- sessions
 
 
+def remove_membership(conn: Any, *, tenant_id: str, user_id: str) -> bool:
+    """Take one person out of one workspace. The IDENTITY IS NOT TOUCHED.
+
+    This deletes a `tenant_membership` row and nothing else. It is not a user
+    deletion and must never become one, because the two are different operations
+    with very different blast radii:
+
+        DELETE FROM app_user  ->  CASCADE into activity_event, transition_plan
+                                  and goal_plan. A workspace's history and two
+                                  kinds of deliverable, gone, to remove somebody
+                                  from one workspace they might not even be the
+                                  only member of.
+
+        DELETE FROM tenant_membership  ->  they leave this workspace. Their
+                                  identity, their memberships elsewhere, every
+                                  audit row, every activity row and every
+                                  deliverable stay exactly as they were.
+
+    `audit_event.user_id` deliberately carries NO foreign key, which is what lets
+    the trail outlive the membership -- the row recording this removal still
+    names the person who was removed after they are gone.
+
+    THE TENANT PREDICATE IS ON THE DELETE, not checked beforehand. A user id from
+    another workspace matches no row here and reports that it changed nothing,
+    which is the same shape `revoke_api_key` uses and the reason a cross-tenant
+    id cannot be made to do damage by racing the check.
+
+    Returns whether a row was actually removed, so a caller can tell "gone" from
+    "was never here" rather than assuming.
+    """
+    return (
+        conn.execute(
+            "DELETE FROM tenant_membership WHERE tenant_id = %s AND user_id = %s",
+            (tenant_id, user_id),
+        ).rowcount
+        > 0
+    )
+
+
 def create_session(
     conn: Any,
     *,
@@ -389,6 +428,34 @@ def revoke_user_sessions(conn: Any, user_id: str, *, keep: str | None = None) ->
            AND (%s::uuid IS NULL OR id <> %s::uuid)
         """,
         (user_id, keep, keep),
+    ).rowcount
+
+
+def revoke_user_sessions_in_tenant(conn: Any, *, user_id: str, tenant_id: str) -> int:
+    """This person's live sessions BOUND TO THIS WORKSPACE, and no others.
+
+    `revoke_user_sessions` is deliberately global -- it is used on password
+    change and on disabling an account, where every session everywhere must die.
+    Removing somebody from one workspace is narrower: a person who also belongs
+    to another workspace must not be signed out of it because an administrator
+    here tidied up.
+
+    `user_session.tenant_id` is what makes that distinction possible. A session
+    with a NULL tenant is not bound to this workspace and is left alone.
+
+    THIS IS HYGIENE RATHER THAN THE SECURITY BOUNDARY, and the distinction is
+    worth stating so nobody later treats it as load-bearing. Membership, role and
+    enabled-ness are read fresh from the database on every authenticated request
+    -- nothing is cached in a session -- so the removal itself already denies the
+    next request. Revoking is what makes that visible immediately instead of on
+    the next page load, and it matches what suspension already does.
+    """
+    return conn.execute(
+        """
+        UPDATE user_session SET revoked_at = now()
+         WHERE user_id = %s AND tenant_id = %s AND revoked_at IS NULL
+        """,
+        (user_id, tenant_id),
     ).rowcount
 
 
@@ -699,6 +766,33 @@ def revoke_api_key(conn: Any, *, key_id: str, tenant_id: str) -> bool:
         ).rowcount
         > 0
     )
+
+
+def revoke_user_api_keys(conn: Any, *, user_id: str, tenant_id: str) -> int:
+    """Revoke every live key this person holds IN THIS WORKSPACE.
+
+    An API key's authority is its scopes intersected with its owner's role, so a
+    key outliving the membership it was issued under would be a credential whose
+    authorising role no longer exists. `publicapi._guard` re-reads the
+    membership, so such a key is already refused -- but leaving a row marked live
+    that can never authenticate is the kind of state that reads as a working
+    credential to whoever inventories it next.
+
+    REVOKED, NOT DELETED. `revoke_api_key` sets `revoked_at` rather than removing
+    the row, and this follows it: the key's audit trail in `audit_event` refers
+    to the key id, and deleting the row would leave those rows pointing at
+    nothing. Same reason the membership is deleted but the user is not.
+
+    Tenant-scoped on the UPDATE, so a key belonging to the same person in another
+    workspace is untouched.
+    """
+    return conn.execute(
+        """
+        UPDATE api_key SET revoked_at = now()
+         WHERE user_id = %s AND tenant_id = %s AND revoked_at IS NULL
+        """,
+        (user_id, tenant_id),
+    ).rowcount
 
 
 # ----------------------------------------------------------------- rate limits

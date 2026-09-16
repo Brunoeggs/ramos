@@ -385,6 +385,21 @@ ACCESS: Mapping[tuple[str, str], RouteAccess] = MappingProxyType(
         ("POST", "/admin/users"): _perm(P.USER_MANAGE, csrf=True),
         ("POST", "/admin/users/role"): _perm(P.USER_MANAGE, csrf=True),
         ("POST", "/admin/users/status"): _perm(P.USER_MANAGE, csrf=True),
+        # Removal takes away a MEMBERSHIP, not an identity -- the handler
+        # deletes one tenant_membership row and leaves app_user alone,
+        # because app_user is the parent of three ON DELETE CASCADE keys
+        # into activity_event, transition_plan and goal_plan. Same
+        # permission as every other action on that screen: an admin who
+        # could remove somebody they cannot suspend would have found a
+        # cheaper way to do the same damage.
+        ("POST", "/admin/users/remove"): _perm(P.USER_MANAGE, csrf=True),
+        # The bulk form posts here twice -- once to render the
+        # confirmation, once with confirm=yes to perform it. Both are
+        # POSTs and both carry the token; the confirmation step changes
+        # nothing, so the first post is safe to repeat.
+        ("POST", "/admin/users/remove-selected"): _perm(
+            P.USER_MANAGE, csrf=True
+        ),
         # The closed system's only recovery path. Same permission as every other
         # account action, and `policy.can_reset_password` adds the guard that
         # matters: `outranks`, because a reset is a complete takeover and an

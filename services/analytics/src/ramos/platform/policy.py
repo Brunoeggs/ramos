@@ -349,3 +349,65 @@ def can_reset_password(
             f"user {actor.user_id} attempted to reset their own password",
         )
     return ALLOW
+
+
+def can_remove_member(
+    actor: Principal,
+    target_user_id: str,
+    *,
+    current_role: Role,
+    owners_remaining: int,
+) -> Decision:
+    """May this person remove that person from the workspace?
+
+    **Removal takes away a membership, not an identity**, and the guards are the
+    same four every other membership action carries -- deliberately, because the
+    thing an attacker wants from a delete button is exactly what they want from a
+    demotion, and a new verb must not come with a weaker gate.
+
+    * `USER_MANAGE`, like every action on this screen.
+    * `outranks`, so an admin cannot reach an owner. Without it removal would be
+      the cheapest escalation in the application: an admin who cannot demote an
+      owner but *can* remove one has the same power with one fewer step, and the
+      audit row would say "removed" rather than "escalated".
+    * Never yourself. `can_change_status` refuses self-suspension for the same
+      reason, and removal is worse: suspension is reversible by anybody with the
+      permission, while removing your own membership takes away the permission
+      that would let you undo it. A lone owner doing it by accident locks the
+      workspace permanently.
+    * Never the last owner. A workspace with no owner has nobody who can appoint
+      one, and unlike a demotion there is not even a role left to restore.
+
+    **An owner MAY remove another owner while one remains**, which mirrors
+    `can_change_status` exactly rather than inventing a stricter rule for this
+    verb. `owners_remaining` is the count EXCLUDING the target, so the caller
+    asks "who would be left", and the guard reads as the invariant it protects.
+
+    There is no automatic ownership transfer here and there must not be: handing
+    somebody else's role away as a side effect of a delete button is a promotion
+    nobody asked for, performed by a person who may not be entitled to grant it.
+
+    `SELF_DEMOTION` is reused rather than a new code being minted. The existing
+    code already means "you attempted to act on yourself in a way the workspace
+    cannot allow", `can_change_status` uses it for self-suspension, and a second
+    code for the same shape of refusal would make the audit trail harder to read
+    rather than more precise.
+    """
+    if not actor.can(Permission.USER_MANAGE):
+        return _deny(
+            DenialCode.MISSING_PERMISSION,
+            f"role {actor.role.value} lacks {Permission.USER_MANAGE.value}",
+        )
+    reach = outranks(actor, current_role)
+    if not reach.allowed:
+        return reach
+    if target_user_id == actor.user_id:
+        return _deny(
+            DenialCode.SELF_DEMOTION,
+            f"user {actor.user_id} attempted to remove their own membership",
+        )
+    if current_role is Role.OWNER and owners_remaining <= 0:
+        return _deny(
+            DenialCode.LAST_OWNER, "removal would leave the workspace with no owner"
+        )
+    return ALLOW

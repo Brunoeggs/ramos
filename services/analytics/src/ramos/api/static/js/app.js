@@ -687,4 +687,40 @@
     });
     timeline.dataset.revealed = '';
   }
+
+  /* ======================================================================== */
+  /* Bulk selection on the people screen                                      */
+  /* ======================================================================== */
+
+  /* SELECT-ALL IS AN ENHANCEMENT, AND THE MARKUP SAYS SO. The control ships
+     `hidden` and is revealed here, so a browser with scripting off never shows
+     a checkbox that would do nothing when clicked. The per-row checkboxes are
+     ordinary form controls and work either way; this only saves an operator
+     three hundred clicks.
+
+     It selects the rows the SERVER decided were removable -- it cannot invent a
+     target, because it only ticks boxes that were rendered. Every id is
+     revalidated server-side on submit regardless, so this is convenience and
+     never a control. */
+  const bulkAll = document.querySelector('[data-bulk-all]');
+  const bulkToggle = document.querySelector('[data-bulk-toggle]');
+  if (bulkAll && bulkToggle) {
+    const boxes = () => document.querySelectorAll('[data-bulk-select]');
+    bulkAll.hidden = false;
+    bulkToggle.addEventListener('change', () => {
+      boxes().forEach((box) => {
+        box.checked = bulkToggle.checked;
+      });
+    });
+    /* Unticking one row must untick "all", or the control claims a state the
+       form does not have. `indeterminate` is the honest third state for a
+       partial selection and costs one line. */
+    document.addEventListener('change', (e) => {
+      if (!e.target.matches('[data-bulk-select]')) return;
+      const all = Array.from(boxes());
+      const checked = all.filter((b) => b.checked).length;
+      bulkToggle.checked = checked === all.length && all.length > 0;
+      bulkToggle.indeterminate = checked > 0 && checked < all.length;
+    });
+  }
 })();

@@ -15,6 +15,7 @@ leaked database into leaked credentials.
 from __future__ import annotations
 
 import logging
+import uuid
 from urllib.parse import quote
 
 from fastapi import APIRouter, Form, Request
@@ -31,6 +32,7 @@ from ramos.platform.policy import (
     can_change_membership,
     can_change_status,
     can_grant_role,
+    can_remove_member,
     can_reset_password,
     outranks,
 )
@@ -111,13 +113,18 @@ def users_screen(
         )
 
     rows = []
+    removable = 0
     # `member_role`, not `role`: the query parameter of that name carries what the
     # person had selected when the form was refused, and a loop variable sharing it
     # would hand the last member's role back to the form instead.
     for user, member_role, status in members:
         is_self = user.id == who.user_id
+        may_remove = _removable(who, user, member_role, is_self)
+        if may_remove:
+            removable += 1
         rows.append(
             [
+                _select_cell(user, may_remove),
                 (
                     f'<b>{esc(user.display)}</b>'
                     + (' <span class="chip bare">you</span>' if is_self else "")
@@ -132,7 +139,16 @@ def users_screen(
         )
 
     table = _grid(
-        ["Person", "Role", "Status", "Last signed in", "Actions"],
+        [
+            # The column header is a real label for the checkboxes beneath it,
+            # visually hidden because a word here would crowd a 3ch column.
+            '<span class="sr-only">Select</span>',
+            "Person",
+            "Role",
+            "Status",
+            "Last signed in",
+            "Actions",
+        ],
         rows,
         caption=f"People in {esc(who.tenant.name)}",
     )
@@ -146,7 +162,14 @@ def users_screen(
         ),
     )
     body += _banner(error, done)
-    body += d.section(table, heading="Members")
+    # ONE FORM AROUND THE TABLE. The per-row controls are their own forms inside
+    # the cells and HTML forms cannot nest, so the checkboxes are associated with
+    # this one by the `form=` attribute instead -- standard HTML, no script, and
+    # it keeps the existing row actions exactly as they were.
+    body += d.section(
+        _bulk_form(request, removable) + table,
+        heading="Members",
+    )
     body += d.section(
         # The refusal is echoed back onto the field it names, and everything typed
         # comes back with it. A form that empties itself on a validation failure
@@ -163,6 +186,53 @@ def users_screen(
     return HTMLResponse(
         d.page(body, title="People · Ramos", section="settings", crumb="People")
     )
+
+
+def _select_cell(user, may_remove: bool) -> str:
+    """The checkbox, or nothing at all for a row that cannot be removed.
+
+    `form="bulk-remove"` binds the control to the form rendered above the table
+    without nesting it inside the per-row forms, which HTML forbids. The label is
+    screen-reader-only and names the person, so a checkbox column does not
+    announce itself thirty times as "checkbox".
+    """
+    if not may_remove:
+        return ""
+    return (
+        f'<input type="checkbox" form="bulk-remove" name="user" '
+        f'value="{esc(user.id)}" id="sel-{esc(user.id)}" '
+        f'class="bulk-select" data-bulk-select>'
+        f'<label class="sr-only" for="sel-{esc(user.id)}">'
+        f"Select {esc(user.display)} for removal</label>"
+    )
+
+
+def _bulk_form(request: Request, removable: int) -> str:
+    """Select-all and the submit, above the table they act on.
+
+    NO SELECTION IS PRE-TICKED and there is no "remove everyone" control: the
+    button submits whatever is checked, the server revalidates every id, and an
+    empty selection is refused rather than treated as "all".
+
+    `Select all removable users` is a progressive enhancement -- `app.js` binds
+    it, and with scripting off it simply is not drawn, leaving the individual
+    checkboxes working. The count beside it comes from the server's own tally of
+    rows it rendered a checkbox for.
+    """
+    if not removable:
+        return ""
+    return f"""
+<form method="post" action="/admin/users/remove-selected" id="bulk-remove"
+      class="bulk-bar">
+  {_hidden_csrf(request)}
+  <div class="bulk-all" data-bulk-all hidden>
+    <input type="checkbox" id="bulk-select-all" data-bulk-toggle>
+    <label for="bulk-select-all">Select all removable users</label>
+  </div>
+  <span class="muted">{removable} of the people below can be removed by you.</span>
+  <button class="btn danger" type="submit">Remove selected users</button>
+</form>
+"""
 
 
 def _status_pill(enabled: bool, status: MembershipStatus) -> str:
@@ -225,8 +295,30 @@ def _row_actions(
            minlength="{credentials.MINIMUM_PASSWORD_LENGTH}" required>
     <button class="btn ghost" type="submit">Reset password</button>
   </form>
+  <form method="post" action="/admin/users/remove" class="inline-form">
+    {_hidden_csrf(request)}
+    <input type="hidden" name="user" value="{esc(user.id)}">
+    <button class="btn danger" type="submit">Remove</button>
+  </form>
 </div>
 """
+
+
+def _removable(who: Principal, user, role: Role, is_self: bool) -> bool:
+    """Whether this row may be selected for removal.
+
+    THE SAME TWO CONDITIONS `_row_actions` ALREADY USES, and deliberately not a
+    third opinion: never yourself, never somebody senior to you. Reading them
+    from one helper is what keeps the checkbox column and the per-row controls
+    from drifting apart and telling an operator two different stories.
+
+    THIS IS PRESENTATION, NOT PROTECTION. `can_remove_member` is consulted again
+    on the server for every submitted id, so an unticked box is a courtesy and a
+    forged one is refused (section 31). The last-owner guard is not repeated
+    here on purpose -- it depends on how many owners remain after a selection,
+    which is a question only the server can answer about the whole list.
+    """
+    return not is_self and outranks(who, role).allowed
 
 
 def _invite_form(
@@ -578,6 +670,296 @@ def set_status(request: Request, user: str = Form(""), action: str = Form("")) -
         "Access suspended and open sessions signed out."
         if suspending
         else "Access restored.",
+    )
+
+
+# --------------------------------------------------------------- removal
+#
+# REMOVAL TAKES AWAY A MEMBERSHIP, NOT AN IDENTITY, and the whole design follows
+# from one fact about the schema: `app_user` is the parent of three ON DELETE
+# CASCADE foreign keys that have nothing to do with access control --
+# `activity_event`, `transition_plan` and `goal_plan`. Deleting the user row to
+# tidy a member list would take a workspace's history and two kinds of
+# deliverable with it, silently, and `portfolio` does not reference a user at
+# all so nothing would be gained even in the case people expect.
+#
+# So `remove_membership` deletes one `tenant_membership` row. The person keeps
+# their identity, their memberships in other workspaces, and every audit row,
+# activity row and deliverable they ever produced. `audit_event.user_id`
+# carries no foreign key precisely so the trail outlives the membership.
+
+
+def _removal_targets(
+    conn, who: Principal, ids: list[str]
+) -> tuple[list[tuple[str, str, Role]], str]:
+    """Validate every requested target. Returns (targets, refusal).
+
+    ALL-OR-NOTHING, AND VALIDATED BEFORE ANYTHING IS WRITTEN. The caller runs
+    this first and only mutates if the refusal is empty, so an invalid or
+    protected id in a list of three hundred stops the operation rather than
+    leaving a partially-removed workspace. No write has happened at the point a
+    refusal is returned, so there is nothing to undo -- atomicity here is by
+    construction rather than by rolling back work already done.
+    """
+    seen: set[str] = set()
+    targets: list[tuple[str, str, Role]] = []
+    for raw_id in ids:
+        target = raw_id.strip()
+        if not target:
+            continue
+        # DUPLICATES COLLAPSE. A repeated id is not an error -- a browser can
+        # submit one by accident -- but it must not be processed twice, or the
+        # count shown to the operator disagrees with what happened.
+        if target in seen:
+            continue
+        seen.add(target)
+
+        # SHAPE FIRST, DATABASE SECOND. These columns are `uuid`, so handing
+        # Postgres "not-a-uuid" raises rather than returning no rows -- and the
+        # request then surfaces as a generic 404 from the error handler, which
+        # tells the operator nothing and looks like a missing route. Parsing the
+        # id here turns a malformed submission into the same ordinary refusal as
+        # an unknown one, and keeps a bad entry in a list of three hundred from
+        # aborting the transaction mid-validation.
+        try:
+            uuid.UUID(target)
+        except ValueError:
+            return [], "One of the selected people is not in this workspace."
+
+        # The membership row IS the tenant check. `store.membership` takes the
+        # tenant explicitly, so an id from another workspace returns None here
+        # and is refused as "not in this workspace" -- it never reaches a write.
+        # FOR UPDATE, like every other mutating path on this screen: without it
+        # a concurrent promotion could land between this read and the delete.
+        current = store.membership(conn, target, who.tenant_id, for_update=True)
+        if current is None:
+            return [], "One of the selected people is not in this workspace."
+
+        verdict = can_remove_member(
+            who,
+            target,
+            current_role=current.role,
+            owners_remaining=store.owner_count(
+                conn, who.tenant_id, excluding_user=target
+            ),
+        )
+        if not verdict.allowed:
+            return [], verdict.public
+
+        user = store.user_by_id(conn, target)
+        targets.append((target, user.display if user else target, current.role))
+    return targets, ""
+
+
+def _remove_one(conn, who: Principal, request: Request, target: str) -> dict:
+    """Delete the membership and clean up what must not survive it."""
+    sessions = store.revoke_user_sessions_in_tenant(
+        conn, user_id=target, tenant_id=who.tenant_id
+    )
+    keys = store.revoke_user_api_keys(
+        conn, user_id=target, tenant_id=who.tenant_id
+    )
+    removed = store.remove_membership(conn, tenant_id=who.tenant_id, user_id=target)
+    return {"removed": removed, "sessions_revoked": sessions, "keys_revoked": keys}
+
+
+@router.post("/admin/users/remove")
+def remove_member(request: Request, user: str = Form("")) -> Response:
+    """Remove one person from this workspace."""
+    who = require_principal(request)
+    try:
+        with unscoped_session() as conn:
+            targets, refusal = _removal_targets(conn, who, [user])
+            if refusal or not targets:
+                store.record_audit(
+                    conn,
+                    action="user.remove",
+                    result="denied",
+                    tenant_id=who.tenant_id,
+                    user_id=who.user_id,
+                    resource_type="user",
+                    resource_id=user or "(none)",
+                    client_ip=client_ip_of(request),
+                    request_id=request_id_of(request),
+                    detail={"why": refusal or "no target"},
+                )
+                return _back(
+                    "/admin/users", refusal or "Not found.", ok=False
+                )
+
+            target, display, role = targets[0]
+            counts = _remove_one(conn, who, request, target)
+            store.record_audit(
+                conn,
+                action="user.remove",
+                result="allowed",
+                tenant_id=who.tenant_id,
+                user_id=who.user_id,
+                resource_type="user",
+                resource_id=target,
+                client_ip=client_ip_of(request),
+                request_id=request_id_of(request),
+                detail={"target_role": role.value, **counts},
+            )
+    except DatabaseNotConfigured:
+        return _back("/admin/users", "The database is unreachable.", ok=False)
+
+    return _back(
+        "/admin/users",
+        f"{display} was removed from this workspace. Their account and history "
+        f"are unchanged.",
+    )
+
+
+@router.post("/admin/users/remove-selected")
+async def remove_selected(request: Request) -> Response:
+    """Remove several people at once, behind an explicit confirmation.
+
+    TWO POSTS, NOT ONE. The first renders a confirmation naming the exact count;
+    the second, carrying `confirm=yes`, performs the removal. The pattern is
+    server-rendered rather than a scripted dialog for two reasons: this
+    application's pages must work with JavaScript off, and a confirmation the
+    server draws is one the server has already validated -- the count an operator
+    reads is the count `_removal_targets` accepted, not the number of boxes a
+    browser thinks are ticked.
+
+    EVERY ID IS REVALIDATED ON THE SECOND POST. The hidden fields on the
+    confirmation are input like any other; nothing is remembered between the two
+    requests, and a tampered confirmation form is refused exactly as a tampered
+    first submission would be.
+    """
+    who = require_principal(request)
+    form = await request.form()
+    ids = [str(v) for v in form.getlist("user")]
+    confirm = str(form.get("confirm", ""))
+
+    if not ids:
+        return _back("/admin/users", "Nobody was selected.", ok=False)
+
+    try:
+        with unscoped_session() as conn:
+            targets, refusal = _removal_targets(conn, who, ids)
+            if refusal:
+                store.record_audit(
+                    conn,
+                    action="user.remove.bulk",
+                    result="denied",
+                    tenant_id=who.tenant_id,
+                    user_id=who.user_id,
+                    resource_type="user",
+                    resource_id=f"{len(ids)} selected",
+                    client_ip=client_ip_of(request),
+                    request_id=request_id_of(request),
+                    detail={"why": refusal, "submitted": len(ids)},
+                )
+                return _back("/admin/users", refusal, ok=False)
+            if not targets:
+                return _back("/admin/users", "Nobody was selected.", ok=False)
+
+            if confirm != "yes":
+                # Nothing has been written. The connection commits an empty
+                # transaction on the way out and the operator gets a page.
+                return HTMLResponse(_confirm_page(request, who, targets))
+
+            counts = {"sessions_revoked": 0, "keys_revoked": 0, "removed": 0}
+            for target, _display, _role in targets:
+                one = _remove_one(conn, who, request, target)
+                counts["sessions_revoked"] += one["sessions_revoked"]
+                counts["keys_revoked"] += one["keys_revoked"]
+                counts["removed"] += 1 if one["removed"] else 0
+
+            # ONE audit row for the operation, plus one per person. The summary
+            # is what an auditor reads; the per-target rows are what makes each
+            # removal individually attributable, which a count alone cannot do.
+            for target, _display, role in targets:
+                store.record_audit(
+                    conn,
+                    action="user.remove",
+                    result="allowed",
+                    tenant_id=who.tenant_id,
+                    user_id=who.user_id,
+                    resource_type="user",
+                    resource_id=target,
+                    client_ip=client_ip_of(request),
+                    request_id=request_id_of(request),
+                    detail={"target_role": role.value, "bulk": True},
+                )
+            store.record_audit(
+                conn,
+                action="user.remove.bulk",
+                result="allowed",
+                tenant_id=who.tenant_id,
+                user_id=who.user_id,
+                resource_type="user",
+                resource_id=f"{len(targets)} removed",
+                client_ip=client_ip_of(request),
+                request_id=request_id_of(request),
+                detail={"submitted": len(ids), **counts},
+            )
+    except DatabaseNotConfigured:
+        return _back("/admin/users", "The database is unreachable.", ok=False)
+
+    return _back(
+        "/admin/users",
+        f"{len(targets)} people were removed from this workspace. Their accounts "
+        f"and history are unchanged.",
+    )
+
+
+def _confirm_page(request: Request, who: Principal, targets: list) -> str:
+    """The confirmation. Server-rendered, so it needs no script to be safe."""
+    rows = "".join(
+        f"<tr><td>{esc(display)}</td>"
+        f'<td><span class="chip bare role-{esc(role.value)}">'
+        f"{esc(role.label)}</span></td></tr>"
+        for _id, display, role in targets
+    )
+    hidden = "".join(
+        f'<input type="hidden" name="user" value="{esc(tid)}">'
+        for tid, _d, _r in targets
+    )
+    body = d.page_head(
+        "Remove selected people",
+        sub=(
+            f"This removes {len(targets)} "
+            f"{'person' if len(targets) == 1 else 'people'} from "
+            f"{esc(who.tenant.name)}."
+        ),
+    )
+    body += d.callout(
+        f"Remove {len(targets)} selected "
+        f"{'user' if len(targets) == 1 else 'users'} from this workspace? "
+        "This cannot be undone from here \u2014 anyone removed would have to be "
+        "invited again. Their sign-in accounts, their audit history and anything "
+        "they created are kept.",
+        tone="crit",
+        icon_name="alert",
+        alert=True,
+    )
+    body += d.section(
+        d.table(
+            "<tr><th>Person</th><th>Role</th></tr>",
+            rows,
+            caption=f"To be removed from {esc(who.tenant.name)}",
+        ),
+        heading="Who this affects",
+    )
+    body += d.section(
+        f"""
+<form method="post" action="/admin/users/remove-selected" class="inline-form">
+  {_hidden_csrf(request)}
+  {hidden}
+  <input type="hidden" name="confirm" value="yes">
+  <button class="btn danger" type="submit">
+    Remove {len(targets)} {"user" if len(targets) == 1 else "users"}
+  </button>
+  <a class="btn ghost" href="/admin/users">Cancel</a>
+</form>
+""",
+        heading="Confirm",
+    )
+    return d.page(
+        body, title="Remove people \u00b7 Ramos", section="settings", crumb="People"
     )
 
 
