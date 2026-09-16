@@ -768,6 +768,70 @@ def revoke_api_key(conn: Any, *, key_id: str, tenant_id: str) -> bool:
     )
 
 
+def remove_memberships(conn: Any, *, tenant_id: str, user_ids: list[str]) -> int:
+    """`remove_membership` for a set, in one statement.
+
+    THE SAME PREDICATE, NOT A LOOSER ONE. `tenant_id = %s` is still on the
+    DELETE, so an id belonging to another workspace matches nothing here exactly
+    as it matches nothing there -- the set form widens the target list and not
+    the scope. The `::uuid[]` cast is explicit because an empty Python list
+    would otherwise reach Postgres as an untyped array and raise rather than
+    match zero rows.
+
+    Written set-based because the bulk path exists for workspaces with more
+    members than a per-row loop should touch: a thousand removals is one
+    statement here and three thousand round trips otherwise.
+    """
+    if not user_ids:
+        return 0
+    return conn.execute(
+        """
+        DELETE FROM tenant_membership
+         WHERE tenant_id = %s AND user_id = ANY(%s::uuid[])
+        """,
+        (tenant_id, list(user_ids)),
+    ).rowcount
+
+
+def revoke_sessions_for_users_in_tenant(
+    conn: Any, *, tenant_id: str, user_ids: list[str]
+) -> int:
+    """Revoke, never delete, and only in THIS tenant.
+
+    The set form of `revoke_user_sessions_in_tenant`, carrying both of that
+    function's load-bearing details: `tenant_id` is in the WHERE clause, so a
+    session bound to another workspace is untouched and the person stays signed
+    in there; and it is an UPDATE setting `revoked_at`, so the row survives for
+    the audit trail.
+    """
+    if not user_ids:
+        return 0
+    return conn.execute(
+        """
+        UPDATE user_session SET revoked_at = now()
+         WHERE tenant_id = %s AND user_id = ANY(%s::uuid[])
+           AND revoked_at IS NULL
+        """,
+        (tenant_id, list(user_ids)),
+    ).rowcount
+
+
+def revoke_api_keys_for_users_in_tenant(
+    conn: Any, *, tenant_id: str, user_ids: list[str]
+) -> int:
+    """The set form of `revoke_user_api_keys`. Revoked, not deleted."""
+    if not user_ids:
+        return 0
+    return conn.execute(
+        """
+        UPDATE api_key SET revoked_at = now()
+         WHERE tenant_id = %s AND user_id = ANY(%s::uuid[])
+           AND revoked_at IS NULL
+        """,
+        (tenant_id, list(user_ids)),
+    ).rowcount
+
+
 def revoke_user_api_keys(conn: Any, *, user_id: str, tenant_id: str) -> int:
     """Revoke every live key this person holds IN THIS WORKSPACE.
 

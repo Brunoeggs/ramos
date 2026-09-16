@@ -207,30 +207,74 @@ def _select_cell(user, may_remove: bool) -> str:
     )
 
 
-def _bulk_form(request: Request, removable: int) -> str:
-    """Select-all and the submit, above the table they act on.
+#: How many people one explicit checkbox submission may name.
+#:
+#: THIS EXISTS BECAUSE OF A REAL PRODUCTION FAILURE, and the number is chosen
+#: against a limit in Starlette rather than against a taste about list length.
+#: A urlencoded body is parsed by `FormParser`, whose `max_fields` is 1000 and
+#: whose `on_field_end` raises `MultiPartException` on the 1001st field; the
+#: request then becomes `{"detail": "Too many fields. Maximum number of fields
+#: is 1000."}` before this module's handler runs at all. One checkbox per member
+#: means the request grows with the workspace, so a tenant with a thousand test
+#: accounts could not use the very feature built to clean it up.
+#:
+#: THAT LIMIT IS DELIBERATE DoS HARDENING AND IS NOT RAISED. The answer is that
+#: "remove everybody eligible" stops being a list: `mode=all` sends three fields
+#: whatever the tenant's size, and the server derives the set. An explicit
+#: selection stays a list -- it has to, since it names particular people -- and
+#: is bounded well under the parser's ceiling so it can never approach it.
+MAX_SELECTED = 200
 
-    NO SELECTION IS PRE-TICKED and there is no "remove everyone" control: the
-    button submits whatever is checked, the server revalidates every id, and an
-    empty selection is refused rather than treated as "all".
+
+def _bulk_form(request: Request, removable: int) -> str:
+    """Two submits, and they are two different operations rather than two doses.
+
+    `Remove selected users` posts the ticked boxes: one field each, bounded by
+    MAX_SELECTED, for naming particular people.
+
+    `Remove all N eligible users` posts `mode=all` and NOTHING ELSE that grows
+    -- three fields at any tenant size. The server recomputes the set from the
+    authenticated tenant, so the browser never states who "all" is and cannot
+    widen it by editing the page.
+
+    NO SELECTION IS PRE-TICKED and neither button is a bare "delete everything":
+    both land on a server-rendered confirmation first, and the all-form's
+    confirmation names a count the server computed for itself.
 
     `Select all removable users` is a progressive enhancement -- `app.js` binds
     it, and with scripting off it simply is not drawn, leaving the individual
-    checkboxes working. The count beside it comes from the server's own tally of
-    rows it rendered a checkbox for.
+    checkboxes working and the all-form, which needs no script at all, as the
+    way to act on more people than anybody would tick by hand.
     """
     if not removable:
         return ""
+    capped = (
+        f'<span class="muted">Ticking boxes is for up to {MAX_SELECTED} people; '
+        f"use the button on the right for all {removable}.</span>"
+        if removable > MAX_SELECTED
+        else ""
+    )
     return f"""
 <form method="post" action="/admin/users/remove-selected" id="bulk-remove"
       class="bulk-bar">
   {_hidden_csrf(request)}
+  <input type="hidden" name="mode" value="selected">
   <div class="bulk-all" data-bulk-all hidden>
-    <input type="checkbox" id="bulk-select-all" data-bulk-toggle>
+    <input type="checkbox" id="bulk-select-all" data-bulk-toggle
+           data-bulk-max="{MAX_SELECTED}">
     <label for="bulk-select-all">Select all removable users</label>
   </div>
   <span class="muted">{removable} of the people below can be removed by you.</span>
+  {capped}
   <button class="btn danger" type="submit">Remove selected users</button>
+</form>
+<form method="post" action="/admin/users/remove-selected" class="bulk-bar">
+  {_hidden_csrf(request)}
+  <input type="hidden" name="mode" value="all">
+  <span class="muted">Or remove everyone you are allowed to remove, in one
+    step \u2014 this request stays the same size whatever the workspace
+    holds.</span>
+  <button class="btn danger" type="submit">Remove all {removable} eligible users</button>
 </form>
 """
 
@@ -751,6 +795,86 @@ def _removal_targets(
     return targets, ""
 
 
+def _eligible_for_all(conn, who: Principal) -> list[tuple[str, str, Role]]:
+    """Every membership this actor may remove, computed FROM THE DATABASE.
+
+    THE CLIENT NEVER SAYS WHO "ALL" IS. The tenant comes from `who`, which the
+    middleware resolved from the session -- not from a form field, not from a
+    header, not from a list the page rendered. A request that says `mode=all`
+    expresses an operation; it does not carry its own operands, so there is
+    nothing in it to tamper with.
+
+    RECOMPUTED EVERY TIME, on the preview post and again on the executing post,
+    inside the executing transaction. The two posts are separate requests
+    against a live workspace: somebody can be promoted above the actor, or
+    become the last owner, in the seconds between them. The count an operator
+    confirms is therefore a statement about the moment they read it, and the set
+    that is removed is decided again at the moment of removal.
+
+    SKIPPING, NOT REFUSING, and only here. `_removal_targets` is all-or-nothing
+    because the operator named specific people and a silent omission would be a
+    lie about what was asked. This path asks for "everybody eligible", so a
+    person who stopped being eligible is simply not eligible -- refusing the
+    whole operation because one of a thousand rows changed would make the
+    feature unusable on exactly the busy workspace it is for. The difference is
+    visible in the result: the summary reports what was removed, recounted.
+    """
+    eligible: list[tuple[str, str, Role]] = []
+    for user, role, _status in store.members_of(conn, who.tenant_id):
+        if user.id == who.user_id:
+            # THE ACTOR IS EXCLUDED BEFORE POLICY IS EVEN ASKED. `outranks` lets
+            # peers manage peers, so an owner running this would otherwise reach
+            # every other owner AND themselves; can_remove_member does refuse
+            # self-removal, but relying on that here would make "all" mean
+            # something the operator would have to read the policy to predict.
+            continue
+        verdict = can_remove_member(
+            who,
+            user.id,
+            current_role=role,
+            owners_remaining=store.owner_count(
+                conn, who.tenant_id, excluding_user=user.id
+            ),
+        )
+        if verdict.allowed:
+            eligible.append((user.id, user.display, role))
+    return eligible
+
+
+def _lock_targets(conn, who: Principal, targets: list[tuple[str, str, Role]]) -> None:
+    """Take the same row locks the per-id path takes, for the set.
+
+    `_removal_targets` reads each membership `FOR UPDATE` so a concurrent
+    promotion cannot land between the check and the delete. The all-path must
+    not be weaker for being larger, so it locks too -- after eligibility is
+    decided, over the rows it decided on.
+    """
+    for target, _display, _role in targets:
+        store.membership(conn, target, who.tenant_id, for_update=True)
+
+
+def _remove_many(conn, who: Principal, targets: list[tuple[str, str, Role]]) -> dict:
+    """The set form of `_remove_one`: same three effects, three statements.
+
+    Order matters and is the same as the single path: revoke what must not
+    outlive the membership, then delete the membership. Every statement carries
+    `tenant_id`, so nothing here can reach another workspace's rows.
+    """
+    ids = [t for t, _d, _r in targets]
+    if not ids:
+        return {"removed": 0, "sessions_revoked": 0, "keys_revoked": 0}
+    sessions = store.revoke_sessions_for_users_in_tenant(
+        conn, tenant_id=who.tenant_id, user_ids=ids
+    )
+    keys = store.revoke_api_keys_for_users_in_tenant(
+        conn, tenant_id=who.tenant_id, user_ids=ids
+    )
+    removed = store.remove_memberships(
+        conn, tenant_id=who.tenant_id, user_ids=ids
+    )
+    return {"removed": removed, "sessions_revoked": sessions, "keys_revoked": keys}
+
+
 def _remove_one(conn, who: Principal, request: Request, target: str) -> dict:
     """Delete the membership and clean up what must not survive it."""
     sessions = store.revoke_user_sessions_in_tenant(
@@ -830,15 +954,44 @@ async def remove_selected(request: Request) -> Response:
     """
     who = require_principal(request)
     form = await request.form()
-    ids = [str(v) for v in form.getlist("user")]
+    mode = (str(form.get("mode", "selected")).strip() or "selected").lower()
     confirm = str(form.get("confirm", ""))
 
-    if not ids:
-        return _back("/admin/users", "Nobody was selected.", ok=False)
+    if mode not in ("selected", "all"):
+        return _back("/admin/users", "That is not a removal I understand.", ok=False)
+
+    ids: list[str] = []
+    if mode == "selected":
+        ids = [str(v) for v in form.getlist("user")]
+        if not ids:
+            return _back("/admin/users", "Nobody was selected.", ok=False)
+        # BOUNDED, AND REFUSED RATHER THAN TRUNCATED. Silently dropping the
+        # surplus would remove a different set from the one the operator ticked
+        # and report success. The ceiling is this module's, well under the form
+        # parser's 1000, so a supported selection can never reach the parser.
+        if len(ids) > MAX_SELECTED:
+            return _back(
+                "/admin/users",
+                f"Too many people selected at once ({len(ids)}). Select up to "
+                f"{MAX_SELECTED}, or use \u201cRemove all eligible users\u201d, "
+                f"which needs no selection.",
+                ok=False,
+            )
 
     try:
         with unscoped_session() as conn:
-            targets, refusal = _removal_targets(conn, who, ids)
+            if mode == "all":
+                # Derived here, inside the transaction that will do the work --
+                # on the preview post and again on the executing post.
+                targets = _eligible_for_all(conn, who)
+                refusal = ""
+                if targets:
+                    _lock_targets(conn, who, targets)
+                    # Decided again under the locks: a promotion could have
+                    # committed between the read above and the lock.
+                    targets = _eligible_for_all(conn, who)
+            else:
+                targets, refusal = _removal_targets(conn, who, ids)
             if refusal:
                 store.record_audit(
                     conn,
@@ -850,23 +1003,28 @@ async def remove_selected(request: Request) -> Response:
                     resource_id=f"{len(ids)} selected",
                     client_ip=client_ip_of(request),
                     request_id=request_id_of(request),
-                    detail={"why": refusal, "submitted": len(ids)},
+                    detail={"why": refusal, "submitted": len(ids), "mode": mode},
                 )
                 return _back("/admin/users", refusal, ok=False)
             if not targets:
-                return _back("/admin/users", "Nobody was selected.", ok=False)
+                # For `all` this is not an empty selection but an empty ELIGIBLE
+                # SET -- a workspace where the only member the actor could act on
+                # is themselves. Saying "nobody was selected" there would be
+                # false; nothing was selected because nothing is selectable.
+                return _back(
+                    "/admin/users",
+                    "There is nobody here you can remove."
+                    if mode == "all"
+                    else "Nobody was selected.",
+                    ok=False,
+                )
 
             if confirm != "yes":
                 # Nothing has been written. The connection commits an empty
                 # transaction on the way out and the operator gets a page.
-                return HTMLResponse(_confirm_page(request, who, targets))
+                return HTMLResponse(_confirm_page(request, who, targets, mode=mode))
 
-            counts = {"sessions_revoked": 0, "keys_revoked": 0, "removed": 0}
-            for target, _display, _role in targets:
-                one = _remove_one(conn, who, request, target)
-                counts["sessions_revoked"] += one["sessions_revoked"]
-                counts["keys_revoked"] += one["keys_revoked"]
-                counts["removed"] += 1 if one["removed"] else 0
+            counts = _remove_many(conn, who, targets)
 
             # ONE audit row for the operation, plus one per person. The summary
             # is what an auditor reads; the per-target rows are what makes each
@@ -894,7 +1052,7 @@ async def remove_selected(request: Request) -> Response:
                 resource_id=f"{len(targets)} removed",
                 client_ip=client_ip_of(request),
                 request_id=request_id_of(request),
-                detail={"submitted": len(ids), **counts},
+                detail={"submitted": len(ids), "mode": mode, **counts},
             )
     except DatabaseNotConfigured:
         return _back("/admin/users", "The database is unreachable.", ok=False)
@@ -906,18 +1064,47 @@ async def remove_selected(request: Request) -> Response:
     )
 
 
-def _confirm_page(request: Request, who: Principal, targets: list) -> str:
-    """The confirmation. Server-rendered, so it needs no script to be safe."""
+#: How many people the confirmation lists by name before it stops.
+#:
+#: A thousand-row confirmation is not a confirmation: nobody reads it, and it is
+#: the page an operator is meant to check the COUNT on. The count is always
+#: exact and always the server's own.
+CONFIRM_PREVIEW_ROWS = 50
+
+
+def _confirm_page(
+    request: Request, who: Principal, targets: list, *, mode: str = "selected"
+) -> str:
+    """The confirmation. Server-rendered, so it needs no script to be safe.
+
+    THE `all` FORM CARRIES NO IDS. That is the whole point of the second post
+    being constant-size as well as the first: re-sending a thousand hidden
+    fields to confirm would hit the form parser on the confirming request
+    instead of the confirming one, which is the same bug one step later. It
+    re-sends `mode=all`, and the server works the set out again.
+
+    The `selected` form still carries its ids, because those ARE the operation
+    -- and it is bounded by MAX_SELECTED, so it cannot approach the parser's
+    ceiling either.
+    """
+    shown = targets[:CONFIRM_PREVIEW_ROWS]
     rows = "".join(
         f"<tr><td>{esc(display)}</td>"
         f'<td><span class="chip bare role-{esc(role.value)}">'
         f"{esc(role.label)}</span></td></tr>"
-        for _id, display, role in targets
+        for _id, display, role in shown
     )
-    hidden = "".join(
-        f'<input type="hidden" name="user" value="{esc(tid)}">'
-        for tid, _d, _r in targets
-    )
+    if len(targets) > len(shown):
+        rows += (
+            f'<tr><td colspan="2" class="muted">'
+            f"and {len(targets) - len(shown)} more</td></tr>"
+        )
+    hidden = f'<input type="hidden" name="mode" value="{esc(mode)}">'
+    if mode == "selected":
+        hidden += "".join(
+            f'<input type="hidden" name="user" value="{esc(tid)}">'
+            for tid, _d, _r in targets
+        )
     body = d.page_head(
         "Remove selected people",
         sub=(

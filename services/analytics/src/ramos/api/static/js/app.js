@@ -706,11 +706,28 @@
   const bulkToggle = document.querySelector('[data-bulk-toggle]');
   if (bulkAll && bulkToggle) {
     const boxes = () => document.querySelectorAll('[data-bulk-select]');
+    /* The server refuses a selection larger than this, so ticking past it would
+       build a submission it has already said it will not accept. The number
+       comes from the server rather than being repeated here -- and if the
+       attribute is ever missing, the fallback is the cap, not "unlimited",
+       because an unbounded select-all is the defect this whole change fixes:
+       one field per member is what reached Starlette's 1000-field parser limit
+       and returned "Too many fields" before the handler ran.
+
+       This is convenience, never enforcement. `remove_selected` checks the
+       length itself, so a hand-built form is refused whatever the page did. */
+    const cap = Number(bulkToggle.dataset.bulkMax) || 200;
     bulkAll.hidden = false;
     bulkToggle.addEventListener('change', () => {
+      let ticked = 0;
       boxes().forEach((box) => {
-        box.checked = bulkToggle.checked;
+        box.checked = bulkToggle.checked && ticked < cap;
+        if (box.checked) ticked += 1;
       });
+      /* Say so rather than silently ticking fewer than the label promised. */
+      if (bulkToggle.checked && boxes().length > cap) {
+        bulkToggle.indeterminate = true;
+      }
     });
     /* Unticking one row must untick "all", or the control claims a state the
        form does not have. `indeterminate` is the honest third state for a
