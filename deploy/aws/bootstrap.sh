@@ -215,8 +215,42 @@ ok "verified: the application user cannot read the backup directory"
 chown -R root:root "$REPO"
 find "$REPO" -type d -exec chmod 755 {} +
 find "$REPO" -type f -exec chmod 644 {} +
-chmod 755 "$REPO"/deploy/aws/*.sh
-ok "$REPO is root-owned and world-readable"
+
+# THE 0644 SWEEP ABOVE STRIPS +x FROM EVERYTHING, so the entry points have to be
+# put back -- and they are named rather than globbed. `chmod 755 */*.sh` was the
+# previous form and it is wrong in both directions: it would mark a future
+# helper or library .sh executable without anyone deciding that, and it silently
+# does nothing at all if a script is ever renamed or moved out of this directory.
+#
+# These four are the scripts something EXECUTES. The first two are the ones that
+# must be executable or a unit fails outright, because systemd runs them with no
+# interpreter in front:
+#
+#     ramos-backup.service   ExecStart=... /opt/ramos/deploy/aws/backup-logical.sh
+#     ramos-secrets.service  ExecStart=/opt/ramos/deploy/aws/fetch-secrets.sh
+#
+# verify-rls-backup.sh is invoked directly in its own USAGE block, and
+# bootstrap.sh is documented as `bash bootstrap.sh` but carries a shebang and is
+# the tree's top-level entry point -- relying on a README spelling the
+# interpreter is not a permission model.
+ENTRY_POINTS="backup-logical.sh fetch-secrets.sh verify-rls-backup.sh bootstrap.sh"
+for _s in $ENTRY_POINTS; do
+    [ -f "$REPO/deploy/aws/$_s" ] \
+        || die "$REPO/deploy/aws/$_s is missing from this artifact"
+    chmod 755 "$REPO/deploy/aws/$_s"
+done
+
+# And verified, not assumed. This is the exact defect that reached production:
+# the artifact carried backup-logical.sh at 0644 because it was committed 0644,
+# `tar xzf` faithfully reproduced that over /opt/ramos on an update, and
+# ramos-backup.service then failed every night on a permission fault that read
+# like a missing file. A chmod whose result nobody checks is how it stayed
+# invisible; `test -x` is the check.
+for _s in $ENTRY_POINTS; do
+    [ -x "$REPO/deploy/aws/$_s" ] \
+        || die "$REPO/deploy/aws/$_s is not executable after chmod -- refusing to continue"
+done
+ok "$REPO is root-owned and world-readable; entry points are executable"
 
 # ---------------------------------------------------------------- python env
 step 4 "Virtual environment and dependencies"

@@ -95,14 +95,106 @@ command -v aws >/dev/null     || die "the AWS CLI is not installed"
 # would make this script fail every night from the first one. Checked here
 # rather than trusted from bootstrap.sh, because the package can be downgraded
 # by an unrelated apt operation months later.
-client_major=$(pg_dump --version | sed -E 's/.*[^0-9]([0-9]+)\.[0-9]+.*/\1/')
-server_major=$(psql "$URL" -tAc 'SHOW server_version_num') \
+#
+# BOTH SIDES OF THIS COMPARISON WERE WRONG IN PRODUCTION, and each was wrong in
+# a way that still produced a confident number, which is why it read as a real
+# refusal rather than as a parsing fault:
+#
+#   client: `sed -E 's/.*[^0-9]([0-9]+)\.[0-9]+.*/\1/'` -- the leading `.*` is
+#     GREEDY, so on
+#         pg_dump (PostgreSQL) 17.11 (Ubuntu 17.11-1.pgdg24.04+2)
+#     it ran to the far right and matched the LAST `<non-digit><digits>.<digits>`
+#     in the line, which is the Ubuntu packaging suffix `pgdg24.04`. It reported
+#     the client as **v24**. Any distribution whose package string ends in
+#     something version-shaped could move that number, and none of it has
+#     anything to do with PostgreSQL.
+#
+#   server: `SHOW server_version_num` returns 170011 for 17.11, and `${x%??}`
+#     chops two CHARACTERS off the end, giving **1700**. That happens to be
+#     right for no release at all: the modern encoding is major*10000 + minor,
+#     so the major is the quotient by 10000, not the string minus two digits.
+#
+#   Together they produced "pg_dump is v24 and the server is v1700", a guard
+#   firing on two numbers that were never versions, every night.
+#
+# The two conversions below are therefore anchored and arithmetic rather than
+# greedy and textual, and they are FUNCTIONS so the suite can run them against
+# the real strings instead of asserting on the text of this comment.
+
+# --- pg version helpers (regression-tested; see test_backup_versions.py) -----
+
+# A single comparable integer for a PostgreSQL version, correct across the 10.0
+# encoding change:  >=10 -> major*100  (17 -> 1700);  <10 -> major*100 + minor
+# (9.6 -> 906). One scale, so 906 < 1000 < 1700 orders correctly and a pre-10
+# client is never accidentally read as newer than a modern server.
+pg_version_key() {
+    _major=$1
+    _minor=${2:-0}
+    if [ "$_major" -ge 10 ]; then
+        printf '%s\n' "$(( _major * 100 ))"
+    else
+        printf '%s\n' "$(( _major * 100 + _minor ))"
+    fi
+}
+
+# `pg_dump --version` prints exactly: "pg_dump (PostgreSQL) <version>[ ...]".
+# ANCHORED AT THE START and at the literal "(PostgreSQL) ", so everything after
+# the version -- the Ubuntu/PGDG suffix included -- is structurally incapable of
+# reaching the capture. Returns the comparable key, or empty on anything that
+# does not match, so a malformed string fails closed instead of yielding a digit
+# it happened to find.
+pg_client_key() {
+    _v=$(printf '%s\n' "$1" \
+        | sed -n -E 's/^pg_dump \(PostgreSQL\) ([0-9]+)(\.([0-9]+))?.*$/\1 \3/p')
+    [ -n "$_v" ] || return 0
+    # shellcheck disable=SC2086
+    set -- $_v
+    pg_version_key "$1" "${2:-0}"
+}
+
+# `SHOW server_version_num` is the authoritative integer the server reports for
+# itself -- no locale, no beta/rc suffix, no distribution string. Decoded by
+# arithmetic: 170011 -> 17.11 -> 1700; 90603 -> 9.6.3 -> 906. Refuses anything
+# that is not a plain unsigned integer.
+pg_server_key() {
+    # TRIMMED AT THE ENDS ONLY. `tr -d '[:space:]'` was the first version and it
+    # deleted INTERNAL whitespace too, so "17 0011" -- two fields, or a value
+    # psql never produced -- silently became 170011 and reported a confident
+    # v17. Stripping what surrounds a value is hygiene; stripping what is inside
+    # it is inventing one.
+    _n=$(printf '%s' "$1" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+    case "$_n" in
+        "" | *[!0-9]*) return 0 ;;
+    esac
+    pg_version_key "$(( _n / 10000 ))" "$(( _n / 100 % 100 ))"
+}
+
+# --- end pg version helpers -------------------------------------------------
+
+client_raw=$(pg_dump --version) \
+    || die "pg_dump --version failed; the client is not usable"
+client_key=$(pg_client_key "$client_raw")
+[ -n "$client_key" ] \
+    || die "could not read a PostgreSQL version out of: ${client_raw}"
+
+# -tA: tuples only, unaligned -- but psql still emits a trailing newline, and a
+# stray space or CR would make the arithmetic below a syntax error rather than a
+# version fault. pg_server_key strips whitespace and refuses non-digits.
+server_raw=$(psql "$URL" -tAc 'SHOW server_version_num') \
     || die "cannot reach the database to check its version"
-server_major=${server_major%??}
-[ -n "$client_major" ] && [ -n "$server_major" ] \
-    || die "could not determine client ($client_major) or server ($server_major) major version"
-[ "$client_major" -ge "$server_major" ] \
-    || die "pg_dump is v${client_major} and the server is v${server_major}. pg_dump refuses a newer server; install postgresql-client-${server_major} from PGDG."
+server_key=$(pg_server_key "$server_raw")
+[ -n "$server_key" ] \
+    || die "the server reported an unreadable server_version_num: '${server_raw}'"
+
+# Reported in human form, because "v1700" in a log is how the old defect went
+# unquestioned for as long as it did.
+client_show=$(( client_key / 100 )); [ $(( client_key % 100 )) -eq 0 ] \
+    || client_show="${client_show}.$(( client_key % 100 ))"
+server_show=$(( server_key / 100 )); [ $(( server_key % 100 )) -eq 0 ] \
+    || server_show="${server_show}.$(( server_key % 100 ))"
+
+[ "$client_key" -ge "$server_key" ] \
+    || die "pg_dump is v${client_show} and the server is v${server_show}. pg_dump refuses a newer server; install postgresql-client-${server_show} from PGDG."
 
 # The dump must not be written where the application could read it.
 install -d -m 0700 "$KEEP_LOCAL"
