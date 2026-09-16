@@ -51,7 +51,7 @@ from authenticated import (
 )
 
 from ramos.db import platform as pstore
-from ramos.db.engine import unscoped_session
+from ramos.db.engine import session, unscoped_session
 from ramos.platform.policy import can_remove_member
 from ramos.platform.routes import ACCESS
 from ramos.platform.types import (
@@ -737,7 +737,12 @@ def test_removal_revokes_the_targets_api_keys_in_this_workspace(workspace):
     outliving the membership would be a credential with no authorising role."""
     _e, target = _member(workspace, Role.MEMBER, prefix="key")
     tenant = _tenant_id(workspace)
-    with unscoped_session() as conn:
+    # SCOPED, NOT UNSCOPED. Migration 014 made `api_key`'s policy strict
+    # (`tenant_id = ramos_tenant()`, with a matching WITH CHECK), so an insert on
+    # a connection with no tenant in scope is refused -- which is the whole point
+    # of that migration. The fixture therefore has to act as the workspace it is
+    # creating the key in, exactly as the application does.
+    with session(tenant_id=tenant) as conn:
         pstore.create_api_key(
             conn,
             tenant_id=tenant,
@@ -757,7 +762,11 @@ def test_removal_revokes_the_targets_api_keys_in_this_workspace(workspace):
     with _owner(workspace) as admin:
         post(admin, REMOVE, {"user": target}, token_from="/admin/users")
 
-    with unscoped_session() as conn:
+    # SCOPED for the same reason the insert is: under migration 014's strict
+    # policy an unscoped read of `api_key` returns nothing, so "the row is gone"
+    # and "I cannot see the row" would be indistinguishable -- and this test's
+    # whole point is telling revoked apart from deleted.
+    with session(tenant_id=tenant) as conn:
         still_live = conn.execute(
             "SELECT count(*) FROM api_key WHERE user_id = %s AND tenant_id = %s"
             " AND revoked_at IS NULL",

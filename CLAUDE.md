@@ -2634,11 +2634,71 @@ The decision taken was to exclude the vendor host and keep Norton elsewhere.
 infrastructure here and a reset flow that half-works is worse than one honestly
 absent. Recovery is `jobs.bootstrap`, which means it needs access to the host - a
 real operational dependency, written down in the deployment guide rather than
-discovered. **No MFA**, which is the largest remaining gap and is recorded as
-such. **No CAPTCHA**: bot protection belongs at the edge, where Cloudflare Access
+discovered. **MFA is now built and mandatory** -- see below; the sentence that
+stood here called it the largest remaining gap. **No CAPTCHA**: bot protection
+belongs at the edge, where Cloudflare Access
 can put an identity check in front of the whole application, rather than in a
 form every internal user meets daily. **No payment or webhook code**, so those
 checklist items are not applicable rather than deferred.
+
+## Mandatory TOTP multi-factor authentication
+
+Not a phase. It changes no engine, formula, hash or methodology, and every
+Phase 0-9 number is unchanged. It changes what signing in *is*.
+
+| Concern | File |
+|---|---|
+| **TOTP, recovery codes, the replay rule** (pure) | `ramos/platform/mfa.py` |
+| **AES-256-GCM at rest, versioned** | `ramos/platform/secretbox.py` |
+| The challenge, the factor, the codes, the throttle | `ramos/db/platform.py` |
+| **Where a session is now created** | `ramos/pipeline/auth.py` - `_open_session` |
+| The two screens, and the QR | `ramos/api/auth.py` |
+| Status column and the administrator's reset | `ramos/api/admin.py` |
+| Four tables | migration `015_mfa_totp.sql` |
+
+**The rule that matters here.** A password no longer opens a session. It opens a
+**challenge**, and the reason that is safe is structural rather than careful: a
+challenge is a row in `mfa_challenge`, a table `resolve_session` does not read,
+so it cannot become a `Principal` and therefore authorises nothing anywhere in
+the application. `api/security.py` needed **no change at all** to enforce that.
+The alternative -- a flag on `user_session` -- would have been one forgotten
+predicate away from a complete authentication bypass, in every query that ever
+reads that table.
+
+Seven things worth knowing before editing:
+
+- **Pending is not enrolled.** `begin_enrolment` writes a secret with
+  `status='pending'`, which authenticates nobody; only a submitted code promotes
+  it, and a CHECK constraint makes `status='active'` with no `activated_at`
+  unrepresentable. An abandoned enrolment leaves the account setup-required.
+- **The setup page is idempotent.** Refreshing re-shows the *same* pending
+  secret. A fresh one per render produces the worst failure available here: a
+  correct code, from a correctly scanned QR, that the server rejects.
+- **The secret is encrypted, not hashed, and that is forced.** The server must
+  recompute `HMAC(secret, step)` every challenge, so it needs the value. AES-256
+  -GCM under `RAMOS_MFA_KEY`, which arrives from SSM like the session secret and
+  is **never** derived from it -- rotating the session secret is an ordinary act
+  and must not silently destroy every enrolment.
+- **The replay guard is a column, not a cache.** `user_mfa.last_step` rejects a
+  code whose step is not strictly newer. Production runs two uvicorn workers, so
+  a per-process cache would accept each code once *per worker*. The cost is
+  real and documented: a second sign-in inside the same 30 seconds waits.
+- **Recovery codes are consumed by the UPDATE's own predicate**
+  (`used_at IS NULL`), so two requests presenting one code produce one winner
+  decided by the database. A SELECT-then-UPDATE would let both through.
+- **The QR is drawn here.** `segno` emits inline SVG, so the provisioning URI --
+  which contains the shared secret in full -- never reaches a third-party
+  generator, and the CSP needs no exception because an `<svg>` is markup.
+- **Mandatory means mandatory.** No grace period, no role exemption, no bypass
+  branch; a test greps `login()` for one. Existing accounts need no backfill
+  because "not enrolled" is the absence of a row.
+
+`ramos_backup`'s dumps carry ciphertext whose key lives in SSM, which the backup
+role cannot read -- so a logical backup contains no usable second factor.
+
+Testing: `... pytest services/analytics/tests/test_mfa.py -q` (~90 s, needs DB).
+Deployment, including the one-time SSM parameter and the migration, is
+`deploy/aws/README.md` -> *Updating to the multi-factor release*.
 
 Testing: `... pytest services/analytics/tests/test_security_hardening.py -q`
 (~40 s; the configuration, header, escaping and bounds halves need no DB).

@@ -115,6 +115,44 @@ class Security:
     #: startup failure rather than an intermittent one.
     session_secret: str = os.environ.get("RAMOS_SESSION_SECRET", "")
 
+    #: Encrypts stored TOTP secrets. Base64 of 32 random bytes.
+    #:
+    #: A SEPARATE KEY FROM `session_secret`, ON PURPOSE. Deriving one from the
+    #: other would have cost nothing to write and would have made rotating the
+    #: session secret -- an ordinary, responsible act -- silently destroy every
+    #: advisor's enrolment, discovered only when they next tried to sign in.
+    #: Key separation is what keeps those two operational decisions independent.
+    #:
+    #: Unlike `session_secret` there is NO per-process fallback, not even in
+    #: development: a per-process encryption key would make yesterday's stored
+    #: secret undecryptable today, which reads as "MFA is broken" rather than as
+    #: "this key is ephemeral". `ramos.platform.secretbox.load_key` refuses an
+    #: absent key, and MFA fails closed rather than degrading to plaintext.
+    mfa_key: str = os.environ.get("RAMOS_MFA_KEY", "")
+
+    #: How long a password-verified challenge stays open.
+    #:
+    #: SHORT, because this is the window in which somebody holding only the
+    #: password has a live artifact. Five minutes is enough to read a code off a
+    #: phone and long enough to survive a fumbled entry.
+    mfa_challenge_minutes: int = int(os.environ.get("RAMOS_MFA_CHALLENGE_MINUTES", "5"))
+
+    #: Enrolment gets longer, because it is a different task: open the app, add
+    #: an account, scan, then type. Five minutes is genuinely tight for somebody
+    #: doing it for the first time, and a challenge that expires mid-scan sends
+    #: them back to the password screen for no security gain -- the secret is
+    #: not active until a code proves it either way.
+    mfa_enrolment_minutes: int = int(os.environ.get("RAMOS_MFA_ENROLMENT_MINUTES", "15"))
+
+    #: The second-factor throttle. MUCH TIGHTER THAN THE PASSWORD'S, because the
+    #: secret is six digits: an attacker who already holds the password is making
+    #: a one-in-a-million guess per try, and ten tries per fifteen minutes would
+    #: be a gift. Five per window per account, and a source ceiling above it so
+    #: one attacker cannot lock an office out from a shared address.
+    mfa_window_minutes: int = int(os.environ.get("RAMOS_MFA_WINDOW_MINUTES", "15"))
+    mfa_max_attempts: int = int(os.environ.get("RAMOS_MFA_MAX_ATTEMPTS", "5"))
+    mfa_source_multiplier: int = int(os.environ.get("RAMOS_MFA_SOURCE_MULTIPLIER", "20"))
+
     environment: str = os.environ.get("RAMOS_ENV", "production").strip().lower()
 
     #: Absolute lifetime, and idle timeout. Both, because either alone leaves a
@@ -331,6 +369,31 @@ class Security:
                     "RAMOS_MAX_REQUEST_BYTES is not positive, so request bodies are "
                     "unbounded on a host that is one computer."
                 )
+            # MFA IS MANDATORY, so a deployment without this key cannot complete
+            # a single sign-in -- every account is enrolment-required and
+            # enrolment writes an encrypted secret. Checked at startup with the
+            # other invisible misconfigurations rather than discovered by the
+            # first advisor who tries to log in, which is what "the application
+            # started fine" would otherwise mean.
+            if not self.mfa_key:
+                problems.append(
+                    "RAMOS_MFA_KEY is not set, and multi-factor authentication is "
+                    "mandatory. It encrypts stored TOTP secrets and has no "
+                    "fallback. Generate one with "
+                    "`python -m ramos.jobs.bootstrap --mfa-key` and put it in "
+                    "SSM at ${RAMOS_SSM_PREFIX}/RAMOS_MFA_KEY."
+                )
+            else:
+                # Checked for SHAPE here, not merely for presence: a truncated or
+                # mistyped value is a key that loads fine at boot and fails on
+                # every enrolment, which is the failure this whole function
+                # exists to move forward in time.
+                from ramos.platform.secretbox import SecretBoxError, load_key
+
+                try:
+                    load_key(self.mfa_key)
+                except SecretBoxError as exc:
+                    problems.append(f"RAMOS_MFA_KEY is unusable: {exc}")
 
         return problems
 

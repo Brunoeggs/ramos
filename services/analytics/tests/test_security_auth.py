@@ -33,6 +33,7 @@ from tests.authenticated import (  # noqa: E402
     csrf,
     ensure_account,
     needs_db,
+    sign_in,
     signed_in,
     unique_tenant,
 )
@@ -140,7 +141,14 @@ def test_almost_nothing_is_public():
         "GET /api/health",
         "GET /api/v1",
         "GET /login",
+        # THE SECOND-FACTOR SCREENS ARE PUBLIC FOR THE SAME REASON /login IS:
+        # there is no session yet. What stands in for one is the challenge
+        # cookie, and `resolve_session` cannot promote a challenge to a
+        # Principal because it does not read that table -- so "public" here
+        # means "no session required", not "no proof required".
+        "GET /login/mfa",
         "POST /login",
+        "POST /login/mfa",
     ], f"the anonymous surface changed: {public}"
 
 
@@ -196,7 +204,19 @@ def test_the_api_explorer_is_not_anonymous():
 # ================================================================= signing in
 
 
-def test_a_valid_credential_opens_a_session(owner):
+def test_a_valid_credential_alone_does_NOT_open_a_session(owner):
+    """THE CONTRACT THIS TEST USED TO ASSERT IS NOW DELIBERATELY FALSE.
+
+    It read "a valid credential opens a session", and until multi-factor
+    authentication became mandatory that was the whole of signing in. An
+    attacker holding a stolen password got a complete, fully authorised
+    session.
+
+    Now a correct password produces a CHALLENGE and nothing else: no session
+    cookie, and every route still refused. The test is inverted rather than
+    deleted, because the old sentence is exactly the property somebody might
+    reintroduce by accident.
+    """
     with TestClient(app) as client:
         response = client.post(
             "/login",
@@ -204,6 +224,18 @@ def test_a_valid_credential_opens_a_session(owner):
             follow_redirects=False,
         )
         assert response.status_code == 303
+        assert response.headers["location"] == "/login/mfa"
+        assert not client.cookies.get(settings.security.cookie_name), (
+            "the password step issued a session cookie"
+        )
+        # And the application is still shut.
+        assert client.get("/portfolios", follow_redirects=False).status_code == 303
+
+
+def test_a_valid_credential_AND_a_code_opens_a_session(owner):
+    """The other half: the second factor completes what the password started."""
+    with TestClient(app) as client:
+        sign_in(client, owner)
         assert client.cookies.get(settings.security.cookie_name)
         assert client.get("/portfolios").status_code == 200
 
@@ -339,7 +371,7 @@ def test_a_planted_session_value_authenticates_nobody(owner):
 def test_logout_invalidates_the_session_on_the_server(owner):
     """Not merely the cookie: a copy of the token taken beforehand must also die."""
     with TestClient(app) as client:
-        client.post("/login", data={"email": owner, "password": TEST_PASSWORD})
+        sign_in(client, owner)
         stolen = client.cookies.get(settings.security.cookie_name)
         client.post("/logout", data={"csrf_token": csrf(client)}, follow_redirects=False)
 
@@ -350,7 +382,7 @@ def test_logout_invalidates_the_session_on_the_server(owner):
 
 def test_an_expired_session_is_refused(owner):
     with TestClient(app) as client:
-        client.post("/login", data={"email": owner, "password": TEST_PASSWORD})
+        sign_in(client, owner)
         token = client.cookies.get(settings.security.cookie_name)
         with unscoped_session() as conn:
             conn.execute(
@@ -364,7 +396,7 @@ def test_an_expired_session_is_refused(owner):
 def test_an_idle_session_is_refused(owner):
     """The other half of expiry: used recently enough, not merely young enough."""
     with TestClient(app) as client:
-        client.post("/login", data={"email": owner, "password": TEST_PASSWORD})
+        sign_in(client, owner)
         token = client.cookies.get(settings.security.cookie_name)
         with unscoped_session() as conn:
             conn.execute(
@@ -392,7 +424,7 @@ def test_the_session_cookie_is_configured_defensively(owner):
 
 def test_only_the_hash_of_a_session_token_is_stored(owner):
     with TestClient(app) as client:
-        client.post("/login", data={"email": owner, "password": TEST_PASSWORD})
+        sign_in(client, owner)
         token = client.cookies.get(settings.security.cookie_name)
     with unscoped_session() as conn:
         found = conn.execute(

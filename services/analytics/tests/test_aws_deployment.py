@@ -3440,3 +3440,107 @@ def test_the_windows_guide_says_it_is_no_longer_production() -> None:
     assert "no longer the production plan" in head
     assert "deployment-aws.md" in head
     assert "Do not run `scripts/deploy-elevated.ps1`" in head
+
+
+# ===================================================================== MFA key
+#
+# Multi-factor authentication is mandatory and the application refuses to start
+# without `RAMOS_MFA_KEY`. Two things therefore have to be true of the
+# deployment, and both are the kind that fail silently at 3am rather than
+# loudly in review.
+
+
+def _command_lines(path):
+    """A script's executable lines, comments and continuations folded away."""
+    text = (DEPLOY / path).read_text(encoding="utf-8")
+    folded = text.replace("\\\n", " ")
+    return [
+        " ".join(line.split())
+        for line in folded.splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+
+
+def test_fetch_secrets_retrieves_the_mfa_key():
+    """It must be in the NAMES array, or /run/ramos/env lacks it and the
+    application refuses to boot.
+
+    Read from the array as it RUNS, not from the comment above it.
+    """
+    lines = _command_lines("fetch-secrets.sh")
+    body = "\n".join(lines)
+    start = body.index("NAMES=(")
+    names = body[start : body.index(")", start)]
+    assert "RAMOS_MFA_KEY" in names, (
+        "fetch-secrets.sh does not retrieve RAMOS_MFA_KEY, so the application "
+        f"will start without it and refuse to serve. NAMES was: {names!r}"
+    )
+    # And the three that were already there are still there.
+    for existing in ("RAMOS_SESSION_SECRET", "DATABASE_URL", "UW_API_KEY"):
+        assert existing in names, f"{existing} was dropped from NAMES"
+
+
+def test_the_runbook_creates_the_mfa_parameter_under_the_stack_key():
+    """THE ONE THAT WOULD HAVE BROKEN THE DEPLOYMENT.
+
+    The instance role's `kms:Decrypt` names exactly one key -- this stack's CMK
+    -- with `kms:ViaService = ssm`. A SecureString created under the account
+    default (`alias/aws/ssm`) is therefore unreadable by the instance:
+    `fetch-secrets.sh` fails, `/run/ramos/env` is never written, and the service
+    will not start, for a parameter that plainly exists and looks correct in the
+    console.
+
+    The first draft of the runbook omitted `--key-id`. This asserts the
+    instruction an operator will actually copy.
+    """
+    readme = (DEPLOY / "README.md").read_text(encoding="utf-8")
+    block_start = readme.index("/ramos/production/RAMOS_MFA_KEY")
+    block = readme[max(0, block_start - 400) : block_start + 400]
+    assert "--key-id alias/ramos" in block, (
+        "the runbook's put-parameter for RAMOS_MFA_KEY does not name the stack "
+        "CMK; the instance would not be able to decrypt it"
+    )
+
+    # And the IAM grant this depends on is still the narrow one.
+    template = (DEPLOY / "infrastructure.yaml").read_text(encoding="utf-8")
+    assert "kms:ViaService" in template
+    assert "parameter/${ProjectName}/production/*" in template, (
+        "the SSM grant's resource scope changed; RAMOS_MFA_KEY may fall outside it"
+    )
+
+
+#: What an actual key looks like: base64 of 32 bytes is 44 characters from the
+#: base64 alphabet, ending in `=`. Anything shorter or containing a space is not
+#: one.
+_LOOKS_LIKE_A_KEY = re.compile(r"RAMOS_MFA_KEY=[\"']?([A-Za-z0-9+/]{32,}={0,2})")
+
+
+def test_no_mfa_key_value_is_committed_anywhere_in_deploy():
+    """The shape is documented; the value never is.
+
+    MATCHED ON WHAT A KEY LOOKS LIKE, not on "text after an equals sign". The
+    first version of this test did the latter and failed on
+
+        sudo grep -c '^RAMOS_MFA_KEY=' /run/ramos/env   # must print 1
+
+    reporting the README's own verification command as a leaked secret. That is
+    this repository's most-repeated lesson arriving in a test written to enforce
+    a security property: assert on the thing, not on prose that mentions it.
+
+    A real value is base64 of 32 bytes -- 44 characters, no spaces. A grep
+    pattern, a placeholder, an empty assignment and a shell variable are all
+    none of those.
+    """
+    offenders = []
+    for path in DEPLOY.rglob("*"):
+        if not path.is_file() or path.suffix in (".png", ".xlsx"):
+            continue
+        body = path.read_text(encoding="utf-8", errors="ignore")
+        for number, line in enumerate(body.splitlines(), 1):
+            found = _LOOKS_LIKE_A_KEY.search(line)
+            if found and not found.group(1).startswith(("REPLACE", "EXAMPLE")):
+                # The location, never the value.
+                offenders.append(f"{path.name}:{number}")
+    assert not offenders, (
+        f"a literal RAMOS_MFA_KEY value appears to be committed at: {offenders}"
+    )

@@ -24,9 +24,11 @@ take effect whenever the session happened to expire.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from ramos.platform.mfa import Challenge, MfaFactor, MfaStatus
 from ramos.platform.types import (
     ActorKind,
     Membership,
@@ -768,6 +770,39 @@ def revoke_api_key(conn: Any, *, key_id: str, tenant_id: str) -> bool:
     )
 
 
+@contextmanager
+def _api_key_scope(conn: Any, tenant_id: str):
+    """Act as one workspace for the duration of an `api_key` statement.
+
+    WHY THIS EXISTS, and it is a defect fix rather than a convenience.
+    Migration 014 replaced `api_key`'s permissive policy with a strict one --
+    `tenant_id = ramos_tenant()`, with a matching WITH CHECK -- so on a
+    connection with no tenant in scope the table is empty and every write
+    affects ZERO ROWS. It does not raise. `rowcount` comes back 0 and the
+    caller, reasonably, reads that as "there were no keys".
+
+    Both administrative paths that revoke keys run on `unscoped_session()`,
+    because everything else they touch is a platform table that RLS does not
+    govern. So after 014 they silently stopped revoking anything: removing a
+    member left their API keys live, and the audit row recorded
+    `keys_revoked: 0` as though the person had none. A credential outliving the
+    membership that authorised it is exactly what that revocation exists to
+    prevent.
+
+    Scoping HERE rather than at each call site is deliberate: the guarantee then
+    belongs to the function that owns the statement, and a future caller cannot
+    reintroduce the bug by opening the wrong kind of session. Any pre-existing
+    scope is saved and restored, so this cannot disturb a caller that already
+    had one.
+    """
+    previous = current_scope(conn)
+    scope_connection(conn, tenant_id)
+    try:
+        yield conn
+    finally:
+        scope_connection(conn, previous)
+
+
 def remove_memberships(conn: Any, *, tenant_id: str, user_ids: list[str]) -> int:
     """`remove_membership` for a set, in one statement.
 
@@ -822,14 +857,342 @@ def revoke_api_keys_for_users_in_tenant(
     """The set form of `revoke_user_api_keys`. Revoked, not deleted."""
     if not user_ids:
         return 0
+    with _api_key_scope(conn, tenant_id):
+        return conn.execute(
+            """
+            UPDATE api_key SET revoked_at = now()
+             WHERE tenant_id = %s AND user_id = ANY(%s::uuid[])
+               AND revoked_at IS NULL
+            """,
+            (tenant_id, list(user_ids)),
+        ).rowcount
+
+
+# ==========================================================================
+# MULTI-FACTOR AUTHENTICATION
+#
+# Keyed on the IDENTITY, never on a workspace: one person, one authenticator,
+# however many workspaces they belong to. The tenancy boundary for these
+# operations is the membership check the caller performs first -- the same
+# `store.membership(conn, target, who.tenant_id)` every other administrative
+# action on that screen uses -- not a predicate in here. Migration 015 says why
+# at length.
+#
+# NOTHING IN THIS SECTION RETURNS A PLAINTEXT SECRET. `mfa_factor` hands back a
+# sealed envelope; opening it is `platform.secretbox`'s job and the caller's
+# decision, so a function that only wants a status cannot accidentally cause a
+# decryption.
+# ==========================================================================
+
+
+def mfa_factor(conn: Any, user_id: str) -> MfaFactor | None:
+    """This account's factor, or None when it has never enrolled."""
+    row = conn.execute(
+        "SELECT user_id, status, secret, last_step FROM user_mfa WHERE user_id = %s",
+        (user_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    return MfaFactor(
+        user_id=str(row[0]),
+        status=MfaStatus(row[1]),
+        sealed_secret=row[2],
+        last_step=row[3],
+    )
+
+
+def mfa_status(conn: Any, user_id: str) -> MfaStatus:
+    """The status alone. An absent row IS the not-enrolled state."""
+    factor = mfa_factor(conn, user_id)
+    return factor.status if factor else MfaStatus.NOT_ENROLLED
+
+
+def mfa_status_for(conn: Any, user_ids: Sequence[str]) -> dict[str, MfaStatus]:
+    """Statuses for a whole member list, in one statement.
+
+    The administration screen renders one row per member and would otherwise ask
+    per row -- which is the shape that turns a five-hundred-member workspace
+    into five hundred queries. Absent ids are simply missing from the result and
+    the caller reads them as NOT_ENROLLED, which is what they are.
+    """
+    if not user_ids:
+        return {}
+    rows = conn.execute(
+        "SELECT user_id, status FROM user_mfa WHERE user_id = ANY(%s::uuid[])",
+        (list(user_ids),),
+    ).fetchall()
+    return {str(r[0]): MfaStatus(r[1]) for r in rows}
+
+
+def begin_mfa_enrolment(conn: Any, *, user_id: str, sealed_secret: str) -> None:
+    """Write (or overwrite) a PENDING factor.
+
+    UPSERT, AND THAT IS THE WHOLE ANSWER TO THE REFRESH PROBLEM. An advisor who
+    reloads the setup page, or opens it twice, or abandons it and returns
+    tomorrow, gets the pending row replaced -- never a second row, never an
+    orphan, and never two secrets either of which might work.
+
+    REFUSES TO TOUCH AN ACTIVE FACTOR. The `WHERE` on the update clause is what
+    stops an enrolment request from silently replacing a working authenticator:
+    somebody who is already enrolled must go through an administrator's reset,
+    which revokes their sessions and is audited. Without it, a bug on the
+    enrolment route would be a way to swap out a factor without proving
+    possession of the old one.
+    """
+    conn.execute(
+        """
+        INSERT INTO user_mfa (user_id, status, secret, last_step)
+        VALUES (%s, 'pending', %s, NULL)
+        ON CONFLICT (user_id) DO UPDATE
+           SET secret = EXCLUDED.secret,
+               status = 'pending',
+               created_at = now(),
+               activated_at = NULL,
+               last_step = NULL
+         WHERE user_mfa.status = 'pending'
+        """,
+        (user_id, sealed_secret),
+    )
+
+
+def activate_mfa(conn: Any, *, user_id: str, step: int) -> bool:
+    """Promote a pending factor to active, recording the step that proved it.
+
+    Conditional on still being pending, so two tabs submitting the same code
+    cannot both "activate" -- the second gets False and the caller treats it as
+    the ordinary already-enrolled case rather than as a second enrolment.
+    """
+    return (
+        conn.execute(
+            """
+            UPDATE user_mfa
+               SET status = 'active', activated_at = now(), last_step = %s
+             WHERE user_id = %s AND status = 'pending'
+            """,
+            (step, user_id),
+        ).rowcount
+        > 0
+    )
+
+
+def record_mfa_step(conn: Any, *, user_id: str, step: int) -> None:
+    """Advance the replay guard.
+
+    `GREATEST` rather than a bare assignment: two workers verifying two codes
+    concurrently must not let the older one move the counter BACKWARDS, which
+    would re-admit a code the other had already spent.
+    """
+    conn.execute(
+        """
+        UPDATE user_mfa
+           SET last_step = GREATEST(COALESCE(last_step, %s), %s)
+         WHERE user_id = %s
+        """,
+        (step, step, user_id),
+    )
+
+
+def clear_mfa(conn: Any, user_id: str) -> bool:
+    """Remove the factor entirely. The account returns to NOT_ENROLLED.
+
+    DELETE rather than a status flip, so there is no row left holding a secret
+    the administrator has just invalidated. The recovery codes go with it
+    through `ON DELETE CASCADE`; they are deleted explicitly by the caller too,
+    because relying on a cascade for a security effect means the effect
+    disappears the day somebody changes the foreign key.
+    """
+    return conn.execute(
+        "DELETE FROM user_mfa WHERE user_id = %s", (user_id,)
+    ).rowcount > 0
+
+
+# ------------------------------------------------------------ recovery codes
+
+
+def replace_recovery_codes(conn: Any, *, user_id: str, hashes: Sequence[str]) -> int:
+    """Install a fresh set, destroying every previous one.
+
+    Delete-then-insert in one statement pair inside the caller's transaction, so
+    there is no instant at which both sets are live. Regeneration is exactly
+    this call, which is why "regenerating invalidates the old codes" is a
+    property of the function rather than a step somebody has to remember.
+    """
+    conn.execute("DELETE FROM mfa_recovery_code WHERE user_id = %s", (user_id,))
+    if not hashes:
+        return 0
+    inserted = 0
+    for code_hash in hashes:
+        conn.execute(
+            """
+            INSERT INTO mfa_recovery_code (user_id, code_hash) VALUES (%s, %s)
+            ON CONFLICT (user_id, code_hash) DO NOTHING
+            """,
+            (user_id, code_hash),
+        )
+        inserted += 1
+    return inserted
+
+
+def consume_recovery_code(conn: Any, *, user_id: str, code_hash: str) -> bool:
+    """Spend one code, atomically. True only if THIS call spent it.
+
+    SINGLE-USE IS THE UPDATE'S OWN PREDICATE, not a read followed by a write.
+    `used_at IS NULL` in the WHERE clause means two concurrent requests
+    presenting the same code produce one rowcount of 1 and one of 0 -- the
+    database decides, once, and the loser is refused. A SELECT-then-UPDATE would
+    let both pass under READ COMMITTED.
+
+    Scoped to `user_id`, so a code is usable only against the account it was
+    generated for even if the same string were ever generated twice.
+    """
+    if not code_hash:
+        return False
+    return (
+        conn.execute(
+            """
+            UPDATE mfa_recovery_code SET used_at = now()
+             WHERE user_id = %s AND code_hash = %s AND used_at IS NULL
+            """,
+            (user_id, code_hash),
+        ).rowcount
+        > 0
+    )
+
+
+def unused_recovery_codes(conn: Any, user_id: str) -> int:
+    row = conn.execute(
+        "SELECT count(*) FROM mfa_recovery_code WHERE user_id = %s AND used_at IS NULL",
+        (user_id,),
+    ).fetchone()
+    return int(row[0]) if row else 0
+
+
+# --------------------------------------------------------------- challenges
+
+
+def create_mfa_challenge(
+    conn: Any,
+    *,
+    token_hash: str,
+    user_id: str,
+    tenant_id: str | None,
+    purpose: str,
+    lifetime_minutes: int,
+    client_ip: str | None = None,
+    user_agent: str | None = None,
+) -> str:
+    """Open a challenge. NOT a session -- see migration 015."""
+    row = conn.execute(
+        """
+        INSERT INTO mfa_challenge
+            (token_hash, user_id, tenant_id, purpose, expires_at, client_ip, user_agent)
+        VALUES (%s, %s, %s, %s, now() + make_interval(mins => %s), %s, %s)
+        RETURNING id
+        """,
+        (token_hash, user_id, tenant_id, purpose, lifetime_minutes, client_ip, user_agent),
+    ).fetchone()
+    return str(row[0])
+
+
+def load_mfa_challenge(conn: Any, token_hash: str) -> Challenge | None:
+    """A live, unconsumed, unexpired challenge, or None.
+
+    Expiry and consumption are in the PREDICATE rather than checked afterwards,
+    so there is no branch in which a caller holds an expired challenge object
+    and has to remember to look at it.
+    """
+    if not token_hash:
+        return None
+    row = conn.execute(
+        """
+        SELECT id, user_id, tenant_id, purpose
+          FROM mfa_challenge
+         WHERE token_hash = %s
+           AND consumed_at IS NULL
+           AND expires_at > now()
+        """,
+        (token_hash,),
+    ).fetchone()
+    if row is None:
+        return None
+    return Challenge(
+        id=str(row[0]),
+        user_id=str(row[1]),
+        tenant_id=str(row[2]) if row[2] else None,
+        purpose=row[3],
+    )
+
+
+def consume_mfa_challenge(conn: Any, challenge_id: str) -> bool:
+    """Spend the challenge. Conditional, so it cannot be spent twice."""
+    return (
+        conn.execute(
+            """
+            UPDATE mfa_challenge SET consumed_at = now()
+             WHERE id = %s AND consumed_at IS NULL
+            """,
+            (challenge_id,),
+        ).rowcount
+        > 0
+    )
+
+
+def revoke_mfa_challenges(conn: Any, user_id: str) -> int:
+    """Close every open challenge for an account.
+
+    Used when an administrator resets MFA: a challenge minted a moment before
+    the reset must not survive it and complete an enrolment against a secret
+    that has just been invalidated.
+    """
     return conn.execute(
         """
-        UPDATE api_key SET revoked_at = now()
-         WHERE tenant_id = %s AND user_id = ANY(%s::uuid[])
-           AND revoked_at IS NULL
+        UPDATE mfa_challenge SET consumed_at = now()
+         WHERE user_id = %s AND consumed_at IS NULL
         """,
-        (tenant_id, list(user_ids)),
+        (user_id,),
     ).rowcount
+
+
+# ---------------------------------------------------------------- throttling
+
+
+def record_mfa_attempt(
+    conn: Any, *, user_id: str, client_ip: str, succeeded: bool
+) -> None:
+    conn.execute(
+        "INSERT INTO mfa_attempt (user_id, client_ip, succeeded) VALUES (%s, %s, %s)",
+        (user_id, client_ip or "", succeeded),
+    )
+
+
+def recent_mfa_failures(
+    conn: Any, *, user_id: str, client_ip: str, window_minutes: int
+) -> tuple[int, int]:
+    """Failures for this account and from this source, inside the window.
+
+    The same two-number shape as `recent_failures` for passwords, so the caller
+    can apply the same account-versus-source reasoning: one attacker hammering
+    one account must not be able to lock its owner out from everywhere.
+    """
+    row = conn.execute(
+        """
+        SELECT
+            count(*) FILTER (WHERE user_id = %s),
+            count(*) FILTER (WHERE client_ip = %s AND %s <> '')
+          FROM mfa_attempt
+         WHERE succeeded = false
+           AND attempted_at > now() - make_interval(mins => %s)
+        """,
+        (user_id, client_ip or "", client_ip or "", window_minutes),
+    ).fetchone()
+    return (int(row[0]), int(row[1])) if row else (0, 0)
+
+
+def clear_mfa_attempts(conn: Any, user_id: str) -> None:
+    conn.execute(
+        "DELETE FROM mfa_attempt WHERE user_id = %s AND succeeded = false",
+        (user_id,),
+    )
 
 
 def revoke_user_api_keys(conn: Any, *, user_id: str, tenant_id: str) -> int:
@@ -850,13 +1213,14 @@ def revoke_user_api_keys(conn: Any, *, user_id: str, tenant_id: str) -> int:
     Tenant-scoped on the UPDATE, so a key belonging to the same person in another
     workspace is untouched.
     """
-    return conn.execute(
-        """
-        UPDATE api_key SET revoked_at = now()
-         WHERE user_id = %s AND tenant_id = %s AND revoked_at IS NULL
-        """,
-        (user_id, tenant_id),
-    ).rowcount
+    with _api_key_scope(conn, tenant_id):
+        return conn.execute(
+            """
+            UPDATE api_key SET revoked_at = now()
+             WHERE user_id = %s AND tenant_id = %s AND revoked_at IS NULL
+            """,
+            (user_id, tenant_id),
+        ).rowcount
 
 
 # ----------------------------------------------------------------- rate limits

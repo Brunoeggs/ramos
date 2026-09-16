@@ -488,6 +488,9 @@ def test_sessions_and_keys_are_revoked_for_this_tenant_only(workspace) -> None:
                     user_agent="test",
                     client_ip="127.0.0.1",
                 )
+            # SCOPED: migration 014 makes `api_key` strictly tenant-scoped, so an
+            # unscoped insert is refused and an unscoped read returns nothing.
+            pstore.scope_connection(conn, here)
             pstore.create_api_key(
                 conn,
                 tenant_id=here,
@@ -497,6 +500,7 @@ def test_sessions_and_keys_are_revoked_for_this_tenant_only(workspace) -> None:
                 key_hash=f"kh-{uuid.uuid4().hex}",
                 scopes=[Scope.PORTFOLIOS_READ],
             )
+            pstore.scope_connection(conn, None)
 
     with _owner(workspace) as admin:
         _remove_all(admin, confirm=True)
@@ -517,11 +521,13 @@ def test_sessions_and_keys_are_revoked_for_this_tenant_only(workspace) -> None:
             " AND user_id = ANY(%s::uuid[]) AND revoked_at IS NULL",
             (there, made),
         ).fetchone()[0]
+        pstore.scope_connection(conn, here)
         live_keys = conn.execute(
             "SELECT count(*) FROM api_key WHERE tenant_id = %s"
             " AND user_id = ANY(%s::uuid[]) AND revoked_at IS NULL",
             (here, made),
         ).fetchone()[0]
+        pstore.scope_connection(conn, None)
 
     assert live_here == 0, "a live session survived removal in this workspace"
     assert rows_here >= len(made), "session rows were DELETED rather than revoked"

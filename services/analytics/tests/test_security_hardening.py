@@ -329,6 +329,11 @@ def test_the_unauthenticated_surface_is_only_what_it_should_be():
     assert public == {
         ("GET", "/login"),
         ("POST", "/login"),
+        # The second factor. No SESSION is required because none exists until a
+        # code is verified; a live challenge cookie is what actually gates them,
+        # and neither can create or modify an account.
+        ("GET", "/login/mfa"),
+        ("POST", "/login/mfa"),
         ("GET", "/api/health"),
         ("GET", "/api/v1"),
     }

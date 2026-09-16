@@ -56,6 +56,18 @@ SRC = Path(__file__).resolve().parents[1] / "src" / "ramos"
 EXPECTED_PUBLIC = {
     ("GET", "/login"): "the sign-in form",
     ("POST", "/login"): "verifying a credential that already exists",
+    # THE SECOND FACTOR. Public in the same sense /login is -- no SESSION is
+    # required, because by construction none exists until the factor is
+    # verified. Reaching either of these usefully still requires a live
+    # challenge cookie, which is minted only by a correct password.
+    #
+    # NEITHER CAN CREATE, MODIFY OR ENABLE AN ACCOUNT, which is the property
+    # this whole module exists to protect. They resolve an existing challenge to
+    # an existing account and either verify a code against it or refuse. The one
+    # row they can write is this account's own `user_mfa` factor, and only while
+    # it is pending and only for the account the challenge already named.
+    ("GET", "/login/mfa"): "the second-factor screen, gated on a challenge cookie",
+    ("POST", "/login/mfa"): "verifying a code for an account the password step named",
     ("GET", "/api/health"): "the uptime probe, which answers {status} and nothing else",
     ("GET", "/api/v1"): "contract discovery, key-only",
 }
@@ -64,7 +76,7 @@ EXPECTED_PUBLIC = {
 # ------------------------------------------------------- the anonymous surface
 
 
-def test_the_anonymous_surface_is_exactly_these_four_routes():
+def test_the_anonymous_surface_is_exactly_these_routes():
     """The check that catches a registration endpoint nobody called one.
 
     Stated as an equality rather than as "no route named /register", because the
@@ -84,13 +96,35 @@ def test_the_anonymous_surface_is_exactly_these_four_routes():
 
 
 def test_no_public_route_accepts_a_write_that_could_create_an_account():
-    """POST /login is the only anonymous write, and it verifies rather than creates."""
+    """Both anonymous writes VERIFY something that already exists.
+
+    Neither creates an identity, a membership or an entitlement:
+
+      * `POST /login` checks a password against an account an administrator
+        made, and now cannot even open a session on its own.
+      * `POST /login/mfa` checks a code against a challenge that the password
+        step minted for an account it had already resolved. It can write a
+        pending `user_mfa` row and activate it -- a second factor ON an existing
+        account -- and it cannot reach `app_user` or `tenant_membership` at all.
+
+    Asserted as an equality so a third anonymous write has to be argued for
+    here, in this docstring, rather than merely appearing.
+    """
     writes = {
         route
         for route, rule in ACCESS.items()
         if rule.access is Access.PUBLIC and route[0] != "GET"
     }
-    assert writes == {("POST", "/login")}
+    assert writes == {("POST", "/login"), ("POST", "/login/mfa")}
+
+    # And the claim about what they cannot touch, read from the handlers rather
+    # than asserted. `create_user` is the only way an identity comes into being,
+    # and `upsert_membership` the only way access to a workspace does.
+    src = (SRC / "api" / "auth.py").read_text(encoding="utf-8")
+    assert "create_user" not in src, "the anonymous auth surface can create an identity"
+    assert "upsert_membership" not in src, (
+        "the anonymous auth surface can grant a membership"
+    )
 
 
 def test_the_route_inventory_is_still_fail_closed():
@@ -308,13 +342,43 @@ def test_every_refusal_at_the_door_is_the_same_sentence():
     from ramos.pipeline import auth as pipeline_auth
 
     source = (SRC / "pipeline" / "auth.py").read_text(encoding="utf-8")
-    body = source[source.index("def login("): source.index("def resolve_session(")]
+    # SLICED TO `login` ITSELF. The MFA completion functions now sit between
+    # `login` and `resolve_session`, so a slice that ran to the latter would
+    # sweep them in and this assertion would be about four functions rather than
+    # the one it names. Ending at the next top-level `def` keeps it exact.
+    start = source.index("def login(")
+    body = source[start : source.index("\ndef ", start + 1)]
 
     messages = set(re.findall(r"LoginResult\(\s*False,\s*message=(\w+)", body))
     assert messages == {"GENERIC_LOGIN_FAILURE", "THROTTLED"}, (
         f"login() refuses with a message outside the two allowed: {messages}"
     )
     assert pipeline_auth.GENERIC_LOGIN_FAILURE != pipeline_auth.THROTTLED
+
+
+def test_the_second_factor_refuses_with_generic_messages_too():
+    """The same non-enumeration rule, one step further in.
+
+    The MFA paths must not distinguish "no such challenge" from "wrong code":
+    the pair would tell a caller whether a given account has MFA and whether a
+    challenge is live, which is exactly the kind of oracle the password step is
+    careful not to be.
+    """
+    from ramos.pipeline import auth as pipeline_auth
+
+    source = (SRC / "pipeline" / "auth.py").read_text(encoding="utf-8")
+    start = source.index("def complete_mfa(")
+    body = source[start : source.index("\ndef ", start + 1)]
+
+    messages = set(re.findall(r"LoginResult\(\s*False,\s*message=(\w+)", body))
+    assert messages <= {"GENERIC_MFA_FAILURE", "MFA_EXPIRED"}, (
+        f"complete_mfa refuses with a message outside the two allowed: {messages}"
+    )
+    # Neither names an account, a reason, or a state.
+    for text in (pipeline_auth.GENERIC_MFA_FAILURE, pipeline_auth.MFA_EXPIRED):
+        lowered = text.lower()
+        for leak in ("enrol", "not found", "no such", "unknown", "disabled", "expired secret"):
+            assert leak not in lowered, f"{text!r} leaks {leak!r}"
 
     # It names BOTH inputs, which is how a message declines to name one. A
     # refusal reading "no such account" or "that password is wrong" would be

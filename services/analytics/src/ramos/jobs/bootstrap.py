@@ -34,6 +34,7 @@ import sys
 
 from ramos.db.engine import DatabaseNotConfigured, unscoped_session
 from ramos.pipeline import auth
+from ramos.platform import secretbox
 from ramos.platform.credentials import MINIMUM_PASSWORD_LENGTH, WeakPassword
 
 
@@ -67,6 +68,23 @@ def main(argv: list[str] | None = None) -> int:
         prog="ramos.jobs.bootstrap",
         description="Create or reset the first Ramos account.",
     )
+    parser.add_argument(
+        "--mfa-key",
+        action="store_true",
+        help=(
+            "Print a fresh RAMOS_MFA_KEY and exit. This encrypts stored TOTP "
+            "secrets; put it in SSM, never in Git or an artifact."
+        ),
+    )
+    parser.add_argument(
+        "--reset-mfa",
+        action="store_true",
+        help=(
+            "Also clear this account's second factor, so the next sign-in "
+            "enrols a new authenticator. The last resort for a locked-out "
+            "administrator; needs a shell on the host."
+        ),
+    )
     parser.add_argument("--email", help="Sign-in address for the account.")
     parser.add_argument("--name", default=None, help="Display name.")
     parser.add_argument(
@@ -85,8 +103,25 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
+    if args.mfa_key:
+        # PRINTED, NEVER STORED. This job writes it nowhere -- not to .env, not
+        # to the database, not to a file -- because the only correct destination
+        # is SSM Parameter Store, and a key this command had also written
+        # somewhere local would be a second copy nobody remembered to delete.
+        print(f"RAMOS_MFA_KEY={secretbox.generate_key()}")
+        print(
+            "\nPut that in SSM at ${RAMOS_SSM_PREFIX}/RAMOS_MFA_KEY as a "
+            "SecureString. It encrypts stored TOTP secrets.\n\n"
+            "ROTATING IT INVALIDATES EVERY ENROLMENT: the stored ciphertext is "
+            "versioned so a migration is possible, but none exists yet, so "
+            "every advisor would have to enrol again. It is deliberately not "
+            "derived from RAMOS_SESSION_SECRET, so rotating that one is safe.",
+            file=sys.stderr,
+        )
+        return 0
+
     if not args.email:
-        parser.error("--email is required (or use --secret)")
+        parser.error("--email is required (or use --secret or --mfa-key)")
 
     password = _prompt_password()
     if password is None:
@@ -97,6 +132,28 @@ def main(argv: list[str] | None = None) -> int:
             user, tenant, role = auth.bootstrap_user(
                 conn, email=args.email, password=password, name=args.name
             )
+            # WHY THIS FLAG EXISTS, and why it is not the default.
+            #
+            # `bootstrap_user` sets a password. Multi-factor authentication is
+            # mandatory, so on its own that does NOT recover a locked-out
+            # administrator: they get a new password and are then challenged by
+            # an authenticator they no longer have. The documented last resort
+            # did not actually resort to anything, which is the kind of gap that
+            # is only found by walking the path.
+            #
+            # It is OPT-IN because the ordinary use of this command -- setting a
+            # password -- must not silently destroy a working second factor.
+            # Somebody resetting their own password over SSM should not discover
+            # afterwards that their phone stopped working.
+            #
+            # THIS IS NOT A BYPASS. It grants nobody access: it deletes the
+            # factor, so the next sign-in is a fresh ENROLMENT, which still has
+            # to be completed before a session exists. And reaching it requires a
+            # shell on the instance -- in this deployment, an authenticated
+            # `aws ssm start-session` against an IAM principal -- which is a far
+            # stronger proof than any web form could ask for.
+            if args.reset_mfa:
+                auth.reset_mfa(conn, user.id)
     except DatabaseNotConfigured as exc:
         print(f"database not configured: {exc}", file=sys.stderr)
         return 2

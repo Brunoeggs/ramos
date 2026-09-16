@@ -2069,6 +2069,213 @@ unaffected and remains the primary recovery path while it is investigated.
 
 ---
 
+## Updating to the multi-factor release
+
+**READ THIS BEFORE THE ORDINARY UPDATE BELOW.** This release makes TOTP
+multi-factor authentication mandatory. It adds a database migration and a new
+secret, and the application **refuses to start** without the secret -- which is
+deliberate, because a deployment that cannot store a second factor cannot
+complete a single sign-in, and failing at boot is better than failing on the
+first advisor who tries to log in.
+
+The order matters. Doing step 1 after step 4 gives a service that will not start.
+
+### 1. Create the secret (ONE TIME, before anything is deployed)
+
+`RAMOS_MFA_KEY` encrypts stored TOTP secrets with AES-256-GCM. It is base64 of
+32 random bytes and it is **not** in the artifact, the repository or the
+database.
+
+```bash
+# Workstation, from the repo:
+venv/Scripts/python.exe -m ramos.jobs.bootstrap --mfa-key
+# prints: RAMOS_MFA_KEY=<value>
+
+# CloudShell -- paste the VALUE only:
+aws ssm put-parameter \
+  --name /ramos/production/RAMOS_MFA_KEY \
+  --type SecureString \
+  --key-id alias/ramos \
+  --value '<value>' \
+  --description 'AES-256 key for stored TOTP secrets'
+```
+
+**`--key-id alias/ramos` IS NOT OPTIONAL, and omitting it produces a deployment
+that will not start.** The instance role's `kms:Decrypt` grant names exactly one
+key -- this stack's CMK (`EncryptionKey`, aliased `alias/ramos`) -- and is
+further restricted by `kms:ViaService = ssm`. A SecureString created under the
+account default (`alias/aws/ssm`) is therefore **undecryptable by the
+instance**: `fetch-secrets.sh` fails, `/run/ramos/env` is never written, and
+`ramos.service` refuses to start for want of a key that exists and that it
+cannot read. The three existing parameters are all created with this same flag.
+
+**No IAM change is required.** `ssm:GetParameter` is already granted on
+`arn:aws:ssm:<region>:<account>:parameter/ramos/production/*`, which covers this
+name, and `kms:Decrypt` is already granted on the key this parameter will use.
+**No KMS change is required**: the key already exists and its policy is
+unchanged -- this adds a fourth parameter under it, not a fourth key.
+
+Verify it exists, **and that it is under the right key**, without printing it:
+
+```bash
+# Name, type, AND the KMS key it was encrypted under -- the last is the one
+# that silently breaks the deployment if it is wrong.
+aws ssm describe-parameters \
+  --parameter-filters 'Key=Name,Values=/ramos/production/RAMOS_MFA_KEY' \
+  --query 'Parameters[0].{Name:Name,Type:Type,KeyId:KeyId}' --output table
+# KeyId must be this stack's key, not alias/aws/ssm.
+# and that it is the right length, still without revealing it:
+aws ssm get-parameter --name /ramos/production/RAMOS_MFA_KEY --with-decryption \
+  --query 'Parameter.Value' --output text | base64 -d | wc -c
+# must print 32
+```
+
+**Rotating this key invalidates every enrolment.** The stored ciphertext is
+versioned (`v1.`) so a future rotation can be migrated, but no migration tool
+exists yet -- so changing the value today means every advisor enrols again. It
+is deliberately **not** derived from `RAMOS_SESSION_SECRET`, so rotating that
+one is unaffected.
+
+### 2. Deploy the artifact
+
+Follow *Updating* below as usual. Two steps in it are not optional for this
+release:
+
+* `pip install -r /opt/ramos/requirements-production.txt` -- three new packages
+  (`PyOTP`, `segno`, `cryptography`). The venv is **updated in place**; it does
+  not need recreating.
+* the migration, which is step 4 here.
+
+### 3. Reload the secrets BEFORE starting the application
+
+The artifact ships a new `fetch-secrets.sh` that reads one more parameter. The
+running `/run/ramos/env` predates it, so it must be regenerated or the
+application starts without the key and refuses:
+
+```bash
+sudo systemctl restart ramos-secrets
+# Confirm the variable is present WITHOUT printing its value:
+sudo grep -c '^RAMOS_MFA_KEY=' /run/ramos/env   # must print 1
+```
+
+### 4. Apply migration 015
+
+```bash
+sudo -u ramos RAMOS_ENV=production \
+  /opt/ramos/venv/bin/python -m ramos.jobs.migrate
+```
+
+Run as the role that owns the tables (see step 5 of the install). The migration
+is `015_mfa_totp.sql`: it creates four tables and **alters, drops and rewrites
+nothing**. There is no backfill -- "not enrolled" is the absence of a
+`user_mfa` row, so every existing account is already in the correct state the
+moment it runs. It is wrapped in `BEGIN`/`COMMIT` and every statement is
+`CREATE ... IF NOT EXISTS`, so re-running it is running it once.
+
+### 5. Start, then enrol YOURSELF first
+
+```bash
+sudo systemctl start ramos
+```
+
+Then, **before telling any advisor**, sign in at https://rcgplatform.com with
+your administrator account. You will be sent straight to enrolment: scan the QR,
+enter a code, and **save the recovery codes that are shown once**.
+
+There is no bypass, no grace period and no role exemption -- an administrator is
+enrolled exactly as an advisor is. If you abandon enrolment half-way nothing is
+damaged: the secret stays pending, authenticates nobody, and the next sign-in
+starts again.
+
+**If you lock yourself out** -- lost the phone and the recovery codes -- another
+administrator can reset your factor from Admin -> Users.
+
+**If you are the SOLE administrator**, the last resort needs `--reset-mfa`:
+
+```bash
+aws ssm start-session --target <instance-id>
+sudo -u ramos /opt/ramos/venv/bin/python -m ramos.jobs.bootstrap   --email you@example.com --reset-mfa
+```
+
+**`--reset-mfa` is not optional here, and that is worth stating.** Without it
+the command sets a password and nothing else -- so you would sign in with the
+new password and be challenged by the authenticator you no longer have. The
+flag clears the factor, so the next sign-in is a fresh enrolment.
+
+It is **not a bypass**: it hands out no session, the enrolment still has to be
+completed before one exists, and reaching the command requires a shell on the
+instance -- which in this deployment means an authenticated
+`aws ssm start-session` against an IAM principal, a stronger proof than any web
+form could ask for. It is deliberately opt-in so that an ordinary password reset
+does not silently destroy somebody's working second factor.
+
+### Rotating RAMOS_MFA_KEY
+
+**Read this before changing that parameter.** Every stored TOTP secret is
+encrypted under it, so replacing the value makes every existing enrolment
+undecryptable.
+
+**What happens if you simply replace it.** Nothing silent and nothing
+destructive to the data, but every advisor is locked out of their second factor
+until an administrator resets them:
+
+* `secretbox.open_` raises on the old ciphertext (GCM authentication fails).
+* `complete_mfa` catches that and **denies** -- it does not regenerate, does not
+  fall back, and does not admit anybody. It logs `MFA secret could not be
+  opened for user <id>` with no secret in the line.
+* The advisor sees the ordinary generic refusal. Their row still says `active`,
+  so they are *not* silently pushed into a fresh enrolment either -- which is
+  deliberate: quietly re-enrolling somebody whose secret became unreadable would
+  be indistinguishable, from the outside, from an attacker causing exactly that.
+* The repair is per account: an administrator uses **Reset 2FA**, and the
+  advisor enrols again under the new key.
+
+So: replacing the key does not corrupt anything and does not let anybody in. It
+costs every advisor a re-enrolment, and it needs an administrator who can still
+sign in -- which, since their own factor is also unreadable, means the host-side
+recovery below.
+
+**What makes a real rotation possible later.** The stored value is a versioned
+envelope:
+
+    v1.<base64 nonce>.<base64 ciphertext||tag>
+
+The version is the FIRST field, read before anything else is interpreted, and
+`open_` refuses a version it does not know rather than guessing. A rotation
+therefore ships `v2`, keeps the `v1` branch, and re-encrypts rows in the
+background; a half-migrated table stays readable throughout. **That tooling does
+not exist yet** and is not part of this release -- what exists is the property
+that makes writing it a migration rather than a guess.
+
+**If you must rotate:**
+
+1. Decide it is worth a re-enrolment for every advisor. It usually is not --
+   this key is not exposed to users, is not transmitted anywhere, and lives only
+   in SSM and in `/run/ramos/env` on tmpfs.
+2. Make sure at least one administrator can reach the host (SSM Session
+   Manager), because the web path will be shut for everybody.
+3. Put the new value in SSM, `systemctl restart ramos-secrets ramos`.
+4. Recover the first administrator with `jobs.bootstrap` on the host, then use
+   **Reset 2FA** on the admin screen for everybody else.
+
+**It is deliberately not derived from `RAMOS_SESSION_SECRET`**, so rotating the
+session secret -- an ordinary, responsible act -- has none of these
+consequences.
+
+### Rolling back
+
+**The migration does not need to be rolled back and should not be.** The
+previous release reads none of the four new tables, so leaving them in place
+costs nothing. Dropping them would destroy live enrolments and force every
+advisor to enrol again.
+
+An application-only rollback is therefore safe: extract the previous artifact,
+reinstall its requirements, restart. Sign-in returns to password-only, because
+the old code has no second-factor step. The enrolments remain and are picked up
+again if you roll forward.
+
+---
+
 ## Updating
 
 **There is no `git pull` here either, and for the same reason as step 4** --

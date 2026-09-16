@@ -87,7 +87,19 @@ def _member(workspace: str, role: Role) -> tuple[str, str]:
 
 
 def _can_sign_in(email: str, password: str) -> bool:
-    """Whether these credentials open a session, through the real login path."""
+    """Whether this PASSWORD is accepted, through the real login path.
+
+    MFA IS MANDATORY, so a correct password no longer opens a session -- it
+    opens a challenge. This module is about passwords, and every caller is
+    asking "did the password change?", so the signal is whether the password
+    step got as far as the second factor.
+
+    The two outcomes are far apart and that is what makes this safe: a WRONG
+    password re-renders the sign-in page with 401, a RIGHT one redirects to
+    `/login/mfa`. A version of this helper that still looked for a session
+    cookie would report every correct password as wrong, and several assertions
+    in this module would then pass for entirely the wrong reason.
+    """
     from fastapi.testclient import TestClient
 
     from ramos.api.app import app
@@ -99,9 +111,15 @@ def _can_sign_in(email: str, password: str) -> bool:
             data={"email": email, "password": password},
             follow_redirects=False,
         )
-        return response.status_code == 303 and bool(
-            client.cookies.get(settings.security.cookie_name)
+        accepted = (
+            response.status_code == 303
+            and response.headers.get("location") == "/login/mfa"
         )
+        # And the password step must never have produced a session on its own.
+        assert not client.cookies.get(settings.security.cookie_name), (
+            "the password step issued a session cookie; MFA is not being enforced"
+        )
+        return accepted
 
 
 # ================================================== the policy, without HTTP
@@ -380,6 +398,11 @@ def test_adding_recovery_introduced_no_self_service_route():
     assert public == {
         ("GET", "/login"),
         ("POST", "/login"),
+        # The second factor. Neither route can create, enable or recover an
+        # account: they verify a code for an account the password step already
+        # resolved, which is the property this module is guarding.
+        ("GET", "/login/mfa"),
+        ("POST", "/login/mfa"),
         ("GET", "/api/health"),
         ("GET", "/api/v1"),
     }, "a route reachable without signing in was added"

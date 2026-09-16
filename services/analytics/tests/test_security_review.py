@@ -14,6 +14,8 @@ from __future__ import annotations
 import math
 from datetime import date, timedelta
 
+from pathlib import Path
+
 import pytest
 
 from ramos.fx.types import FxSeries
@@ -182,8 +184,21 @@ def test_reaching_upward_is_refused_and_sideways_is_not(actor, target, allowed):
 #: An allowlist rather than "any route with a note". The first version of the test
 #: accepted any non-empty `note`, and a route whose note merely described its side
 #: effects — `/api/securities/onboard` — slipped through with no token at all.
+#: The application source, for the tests that read a handler rather than
+#: trusting a sentence about it.
+SRC = Path(__file__).resolve().parents[1] / "src" / "ramos"
+
 CSRF_EXEMPT: dict[tuple[str, str], str] = {
     ("POST", "/login"): "there is no session yet for a token to be bound to",
+    ("POST", "/login/mfa"): (
+        "the same reason as /login -- no session exists, so the middleware's "
+        "session-bound check has nothing to validate against and would refuse "
+        "every legitimate submission. THIS ROUTE IS NOT UNPROTECTED: the "
+        "handler runs the identical HMAC construction over the CHALLENGE token "
+        "instead (`_challenge_csrf` in api/auth.py), which a cross-site caller "
+        "cannot mint without already holding the challenge cookie. Asserted by "
+        "`test_the_mfa_route_enforces_its_own_csrf` below."
+    ),
     ("POST", "/api/agent/enrichment"): (
         "key-only: `api_key=True`, so no browser cookie can reach it. CSRF is a "
         "defence against a credential the browser attaches by itself; a Bearer "
@@ -209,7 +224,13 @@ def test_a_csrf_exempt_write_is_unreachable_by_a_browser_session():
     an Origin check to PUBLIC routes for that reason.
     """
     for route, why in CSRF_EXEMPT.items():
-        if route == ("POST", "/login"):
+        # The two PUBLIC authentication posts cannot satisfy the api_key rule and
+        # do not need to: no session cookie can authorise them, because neither
+        # requires a session at all. `/login` creates one; `/login/mfa` is the
+        # step before one exists. The middleware applies its Origin check to
+        # PUBLIC routes, and `/login/mfa` additionally runs its own CSRF check
+        # against the challenge token -- asserted by the test below.
+        if route in {("POST", "/login"), ("POST", "/login/mfa")}:
             assert ACCESS[route].access is Access.PUBLIC
             continue
         rule = ACCESS[route]
@@ -218,6 +239,30 @@ def test_a_csrf_exempt_write_is_unreachable_by_a_browser_session():
             "it does not carry api_key=True -- so a session cookie reaches it"
         )
         assert rule.access is not Access.PUBLIC, f"{route} is both public and CSRF-free"
+
+
+def test_the_mfa_route_enforces_its_own_csrf():
+    """The mechanism behind the /login/mfa exemption, read from the handler.
+
+    `csrf=False` in the inventory means "the middleware does not check this
+    one". For every other exemption the safety comes from the route being
+    unreachable by a browser cookie; here it comes from the handler doing the
+    check itself, so that claim is worth more than a sentence in a dict.
+    """
+    source = (SRC / "api" / "auth.py").read_text(encoding="utf-8")
+    body = source[source.index("async def mfa_submit(") :]
+    body = body[: body.index("\n@router")] if "\n@router" in body else body
+
+    assert "_challenge_csrf_valid(" in body, (
+        "POST /login/mfa is CSRF-exempt in the inventory and no longer performs "
+        "its own check -- it is now genuinely unprotected"
+    )
+    # And the refusal happens before anything is verified or written.
+    check_at = body.index("_challenge_csrf_valid(")
+    for later in ("complete_mfa(", "complete_enrolment(", "complete_with_recovery("):
+        assert body.index(later) > check_at, (
+            f"{later} runs before the CSRF check in mfa_submit"
+        )
 
 
 def test_only_the_allowlisted_routes_skip_csrf():

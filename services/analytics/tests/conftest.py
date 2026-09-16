@@ -21,6 +21,7 @@ when it exits.
 
 from __future__ import annotations
 
+import base64
 import os
 
 import pytest
@@ -58,6 +59,19 @@ def pytest_configure(config: pytest.Config) -> None:
         # branching on it would read a deliberate refusal as pytest crashing --
         # and quite possibly retry it. 99 is outside pytest's reserved 0-5.
         pytest.exit(reason, returncode=99)
+
+
+# A REAL ENCRYPTION KEY FOR THE SUITE, set before `ramos.config` is imported
+# anywhere. MFA is mandatory, so without it every sign-in in every module would
+# fail at the enrolment step -- and it must be a genuine 32-byte key rather than
+# a placeholder, because `secretbox` refuses anything else and the refusal is
+# the behaviour being relied on elsewhere.
+#
+# Generated per run rather than pinned: nothing in the suite needs a stored
+# secret to survive between runs, and a committed key would be a committed key.
+os.environ.setdefault(
+    "RAMOS_MFA_KEY", base64.b64encode(os.urandom(32)).decode("ascii")
+)
 
 
 @pytest.fixture(scope="session", autouse=True)

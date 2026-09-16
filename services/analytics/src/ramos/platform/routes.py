@@ -84,6 +84,36 @@ ACCESS: Mapping[tuple[str, str], RouteAccess] = MappingProxyType(
                 "is an origin check rather than a token that cannot exist."
             ),
         ),
+        # ------------------------------------------------------ second factor
+        #
+        # PUBLIC, for exactly the reason `/login` is: there is no session yet.
+        # What stands in for one is the challenge cookie, which the handler
+        # resolves against `mfa_challenge` -- a table `resolve_session` does not
+        # read, so holding it cannot produce a Principal and cannot reach any
+        # other route in this inventory.
+        #
+        # `csrf=False` in THIS table, and that is not the same as unprotected.
+        # The middleware's CSRF check validates against a SESSION secret, and a
+        # caller here has no session for it to check against; it would refuse
+        # every legitimate submission. The route protects itself instead, with a
+        # token bound to the challenge token (`_challenge_csrf` in api/auth.py)
+        # -- the same HMAC construction, over the secret that actually exists at
+        # this point. Written down here rather than merely omitted, because an
+        # unexplained `csrf=False` is indistinguishable from an oversight.
+        ("GET", "/login/mfa"): _pub(
+            "The second-factor screen: enrolment or a code prompt, chosen by "
+            "the challenge. Reachable only with a live challenge cookie."
+        ),
+        ("POST", "/login/mfa"): RouteAccess(
+            Access.PUBLIC,
+            csrf=False,
+            note=(
+                "Verifies a TOTP or a recovery code and, only on success, opens "
+                "the session. CSRF is enforced in the handler against the "
+                "challenge token, because no session secret exists yet for the "
+                "middleware's check to use."
+            ),
+        ),
         ("POST", "/logout"): RouteAccess(
             Access.AUTHENTICATED,
             csrf=True,
@@ -392,6 +422,10 @@ ACCESS: Mapping[tuple[str, str], RouteAccess] = MappingProxyType(
         # permission as every other action on that screen: an admin who
         # could remove somebody they cannot suspend would have found a
         # cheaper way to do the same damage.
+        # Destroying a second factor is as consequential as resetting a
+        # password and carries the same permission, the same CSRF requirement
+        # and the same `outranks` check in the handler.
+        ("POST", "/admin/users/mfa/reset"): _perm(P.USER_MANAGE, csrf=True),
         ("POST", "/admin/users/remove"): _perm(P.USER_MANAGE, csrf=True),
         # The bulk form posts here twice -- once to render the
         # confirmation, once with confirm=yes to perform it. Both are

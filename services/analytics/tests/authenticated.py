@@ -21,6 +21,7 @@ screen cannot be authorized without somewhere to look the account up.
 from __future__ import annotations
 
 import os
+import re
 import uuid
 from contextlib import contextmanager
 from typing import Iterator
@@ -29,13 +30,14 @@ import pytest
 
 pytest.importorskip("fastapi", reason="fastapi not installed")
 
+import pyotp
 from fastapi.testclient import TestClient  # noqa: E402
 
 from ramos.api.app import app  # noqa: E402
 from ramos.config import settings  # noqa: E402
 from ramos.db import platform as pstore  # noqa: E402
 from ramos.db.engine import unscoped_session  # noqa: E402
-from ramos.platform import credentials  # noqa: E402
+from ramos.platform import credentials, mfa, secretbox  # noqa: E402
 from ramos.platform.types import MembershipStatus, Role  # noqa: E402
 
 #: A password used only by the suite. Long enough to satisfy the real policy,
@@ -118,7 +120,49 @@ def unique_tenant(prefix: str = "t") -> str:
     return f"{prefix}-{uuid.uuid4().hex[:10]}"
 
 
+def install_totp(email: str) -> str:
+    """Give an account a known, ACTIVE authenticator and clear its replay state.
+
+    WHY THE SUITE SEEDS THE FACTOR RATHER THAN ENROLLING THROUGH THE SCREENS.
+    Enrolment is a three-request dance, and every one of the ~1,500 tests that
+    signs in would pay for it. More importantly the replay guard would make the
+    suite non-deterministic: `last_step` is advanced by each successful code, so
+    two sign-ins for the same account inside one 30-second window would be
+    refused -- correctly, and catastrophically for a test run.
+
+    So this writes an active factor with a fresh secret and `last_step = NULL`
+    immediately before each sign-in. The sign-in itself still goes through the
+    real challenge: a real password post, a real `/login/mfa` submission, a real
+    TOTP verified by the real code. Nothing is bypassed; only the enrolment
+    ceremony is skipped, and `test_mfa.py` covers that end to end.
+    """
+    secret = mfa.new_secret()
+    key = secretbox.load_key(settings.security.mfa_key)
+    with unscoped_session() as conn:
+        user = pstore.user_by_email(conn, email)
+        assert user is not None, email
+        conn.execute(
+            """
+            INSERT INTO user_mfa (user_id, status, secret, activated_at, last_step)
+            VALUES (%s, 'active', %s, now(), NULL)
+            ON CONFLICT (user_id) DO UPDATE
+               SET secret = EXCLUDED.secret, status = 'active',
+                   activated_at = now(), last_step = NULL
+            """,
+            (user.id, secretbox.seal(secret.encode(), key)),
+        )
+    return secret
+
+
 def sign_in(client: TestClient, email: str) -> None:
+    """Password, then the second factor, through the real routes.
+
+    MFA IS MANDATORY, so this is now two posts rather than one. The password
+    step yields a challenge and deliberately no session; the session appears
+    only after a code is verified.
+    """
+    secret = install_totp(email)
+
     response = client.post(
         "/login",
         data={"email": email, "password": TEST_PASSWORD},
@@ -126,6 +170,26 @@ def sign_in(client: TestClient, email: str) -> None:
     )
     assert response.status_code == 303, (
         f"sign-in for {email} returned {response.status_code}: {response.text[:400]}"
+    )
+    assert response.headers.get("location") == "/login/mfa", (
+        f"password step did not route to the second factor: {response.headers}"
+    )
+    assert not client.cookies.get(settings.security.cookie_name), (
+        "the password step issued a session cookie; MFA is not being enforced"
+    )
+
+    page = client.get("/login/mfa", follow_redirects=False)
+    assert page.status_code == 200, f"mfa screen: {page.status_code} {page.text[:300]}"
+    token = re.search(r'name="csrf_token" value="([^"]+)"', page.text)
+    assert token, "no CSRF token on the MFA screen"
+
+    done = client.post(
+        "/login/mfa",
+        data={"code": pyotp.TOTP(secret).now(), "csrf_token": token.group(1)},
+        follow_redirects=False,
+    )
+    assert done.status_code == 303, (
+        f"second factor for {email} returned {done.status_code}: {done.text[:400]}"
     )
     assert client.cookies.get(settings.security.cookie_name), "no session cookie set"
 

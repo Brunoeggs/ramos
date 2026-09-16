@@ -57,10 +57,20 @@ fi
 # disagreeing. The cost is that rotating the database password means rewriting
 # the URL -- acceptable at this scale, and written down here so it is a known
 # trade rather than a discovery.
+# THE ONE CHANGE THIS FILE NEEDED FOR MANDATORY MFA. `RAMOS_MFA_KEY` encrypts
+# stored TOTP secrets; the application refuses to start without it, so it has to
+# arrive by the same path as the session secret rather than by a second
+# mechanism invented for it.
+#
+# Nothing else here changes: the same SSM prefix, the same `--with-decryption`,
+# the same instance role, the same tmpfs destination at 0600. The instance role
+# already allows `ssm:GetParameter` on `${PREFIX}/*`, so NO IAM CHANGE IS
+# REQUIRED -- only the parameter itself, created once by an operator.
 NAMES=(
     RAMOS_SESSION_SECRET
     DATABASE_URL
     UW_API_KEY
+    RAMOS_MFA_KEY
 )
 
 umask 077

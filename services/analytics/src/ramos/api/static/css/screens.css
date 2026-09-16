@@ -1401,6 +1401,57 @@ tr.sub > td {
    query: the three things in it are a checkbox, a count and a button, and they
    reflow onto two lines on a narrow screen without needing a breakpoint of
    their own. */
+/* ----------------------------------------------------- two-factor setup */
+
+/* The QR needs a light plate whatever the theme: a scanner reads dark-on-light,
+   and inverting it in dark mode produces a code half the apps refuse. So the
+   plate is explicitly white and the module colour explicitly near-black, rather
+   than inheriting tokens that flip. */
+.mfa-qr {
+  margin: var(--s4) 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--s2);
+}
+.mfa-qr svg {
+  background: #fff;
+  padding: var(--s3);
+  border-radius: var(--r2);
+  border: 1px solid var(--line);
+  width: 220px;
+  height: 220px;
+}
+.mfa-steps {
+  margin: var(--s3) 0;
+  padding-left: var(--s5);
+  line-height: 1.7;
+}
+.mfa-key-label { margin-bottom: var(--s1); }
+/* The setup key is read aloud and typed by hand, so it is grouped in fours and
+   set in the mono face at a size that survives a phone screen. */
+.mfa-key code {
+  font-family: var(--mono);
+  font-size: 1.05rem;
+  letter-spacing: 0.08em;
+  word-break: break-all;
+}
+.mfa-recovery { margin-top: var(--s4); }
+.mfa-recovery summary { cursor: pointer; }
+.mfa-codes {
+  list-style: none;
+  padding: 0;
+  margin: var(--s4) 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));
+  gap: var(--s2);
+}
+.mfa-codes code {
+  font-family: var(--mono);
+  font-size: 1rem;
+  letter-spacing: 0.06em;
+}
+
 .bulk-bar {
   display: flex;
   flex-wrap: wrap;

@@ -27,7 +27,9 @@ from ramos.api.security import client_ip_of, csrf_for, request_id_of, require_pr
 from ramos.db import platform as store
 from ramos.db.engine import DatabaseNotConfigured, session, unscoped_session
 from ramos.deliverables.format import stamp
+from ramos.pipeline import auth
 from ramos.platform import credentials
+from ramos.platform.mfa import MfaStatus
 from ramos.platform.policy import (
     can_change_membership,
     can_change_status,
@@ -107,6 +109,12 @@ def users_screen(
     try:
         with unscoped_session() as conn:
             members = store.members_of(conn, who.tenant_id)
+            # ONE QUERY FOR THE WHOLE LIST, and inside this block because the
+            # connection closes with it. Asking per row is how a five-hundred
+            # member workspace becomes five hundred round trips; an id missing
+            # from the result is simply not enrolled, which is what an absent
+            # row means.
+            mfa_states = store.mfa_status_for(conn, [u.id for u, _r, _s in members])
     except DatabaseNotConfigured as exc:
         return HTMLResponse(
             d.database_down(str(exc), title="People", section_key="settings")
@@ -133,6 +141,7 @@ def users_screen(
                 f'<span class="chip bare role-{esc(member_role.value)}">'
                 f"{esc(member_role.label)}</span>",
                 _status_pill(user.is_enabled, status),
+                _mfa_pill(mfa_states.get(user.id, MfaStatus.NOT_ENROLLED)),
                 esc(stamp(user.last_login_at)) if user.last_login_at else "—",
                 _row_actions(request, who, user, member_role, status, is_self),
             ]
@@ -146,6 +155,7 @@ def users_screen(
             "Person",
             "Role",
             "Status",
+            "Two-factor",
             "Last signed in",
             "Actions",
         ],
@@ -279,6 +289,25 @@ def _bulk_form(request: Request, removable: int) -> str:
 """
 
 
+def _mfa_pill(status: MfaStatus) -> str:
+    """Whether this person has a working second factor. THE STATUS, AND NOTHING ELSE.
+
+    An administrator sees one word. They cannot see the secret, the QR, the
+    current code or a recovery code -- none of those is reachable from any
+    administrative screen, and the secret is not even decrypted to render this:
+    `mfa_status_for` reads the status column and never touches the ciphertext.
+
+    `pending` is shown as "Setup required" rather than as a state of its own,
+    because that is what it means operationally: a secret was generated and
+    never proved, so the account is exactly as unprotected as one with no row at
+    all. Giving it its own word would suggest a middle state that authenticates
+    something, and it does not.
+    """
+    if status is MfaStatus.ACTIVE:
+        return '<span class="chip ok">Enabled</span>'
+    return '<span class="chip warn">Setup required</span>'
+
+
 def _status_pill(enabled: bool, status: MembershipStatus) -> str:
     """Status shown as a word, not only as a colour (§97, WCAG 1.4.1)."""
     if not enabled:
@@ -338,6 +367,14 @@ def _row_actions(
            placeholder="New password" autocomplete="new-password"
            minlength="{credentials.MINIMUM_PASSWORD_LENGTH}" required>
     <button class="btn ghost" type="submit">Reset password</button>
+  </form>
+  <form method="post" action="/admin/users/mfa/reset" class="inline-form">
+    {_hidden_csrf(request)}
+    <input type="hidden" name="user" value="{esc(user.id)}">
+    <button class="btn ghost" type="submit"
+            title="Remove this person's authenticator. They set up a new one on their next sign-in.">
+      Reset 2FA
+    </button>
   </form>
   <form method="post" action="/admin/users/remove" class="inline-form">
     {_hidden_csrf(request)}
@@ -885,6 +922,105 @@ def _remove_one(conn, who: Principal, request: Request, target: str) -> dict:
     )
     removed = store.remove_membership(conn, tenant_id=who.tenant_id, user_id=target)
     return {"removed": removed, "sessions_revoked": sessions, "keys_revoked": keys}
+
+
+@router.post("/admin/users/mfa/reset")
+def reset_mfa(request: Request, user: str = Form("")) -> Response:
+    """Destroy one person's second factor. A DESTRUCTIVE SECURITY OPERATION.
+
+    AUTHORIZED BY THE SAME RULE AS A PASSWORD RESET, and for the same reason
+    `can_reset_password` exists: taking away somebody's authenticator is, on the
+    next login, the power to make them enrol a new one -- which is account
+    takeover by a different route if the actor may not otherwise act on them.
+    `outranks` is therefore consulted, so an admin cannot reset an owner's
+    factor any more than they can reset an owner's password.
+
+    THE TENANCY BOUNDARY IS THE MEMBERSHIP LOOKUP. `store.membership(conn,
+    target, who.tenant_id)` is the tenant check -- an id belonging to another
+    workspace has no row and is refused before anything is destroyed. That is
+    the same predicate the removal and password-reset paths use, not a second
+    authorization system invented for this screen.
+
+    SELF-RESET IS REFUSED, and the reason is worth stating because it looks
+    over-cautious. Resetting your own factor from inside an authenticated
+    session means a stolen session cookie is enough to replace the second factor
+    with the attacker's own -- which is precisely the attack MFA exists to stop,
+    performed through the MFA administration screen. Somebody who has lost their
+    authenticator uses a recovery code, or asks another administrator.
+    """
+    who = require_principal(request)
+    target = (user or "").strip()
+    try:
+        uuid.UUID(target)
+    except ValueError:
+        return _back("/admin/users", "Not found.", ok=False)
+
+    try:
+        with unscoped_session() as conn:
+            current = store.membership(conn, target, who.tenant_id, for_update=True)
+            if current is None:
+                return _back("/admin/users", "Not found.", ok=False)
+
+            verdict = can_reset_password(who, target, current_role=current.role)
+            if not verdict.allowed:
+                store.record_audit(
+                    conn,
+                    action="user.mfa.reset",
+                    result="denied",
+                    tenant_id=who.tenant_id,
+                    user_id=who.user_id,
+                    resource_type="user",
+                    resource_id=target,
+                    client_ip=client_ip_of(request),
+                    request_id=request_id_of(request),
+                    detail={"why": verdict.code.value if verdict.code else "denied"},
+                )
+                return _back("/admin/users", verdict.public, ok=False)
+
+            # Five effects, all inside one transaction: the secret, the recovery
+            # codes, the replay state, any open challenge, and the attempt
+            # ledger. `reset_mfa` owns the first four.
+            auth.reset_mfa(conn, target)
+
+            # And the sessions. Done HERE rather than inside `reset_mfa` because
+            # it is the one effect that is about this workspace rather than
+            # about the identity: somebody who also belongs to another
+            # workspace keeps their session there, exactly as removal does.
+            #
+            # IT MATTERS THAT THIS HAPPENS AT ALL. Without it, a person whose
+            # factor has just been destroyed keeps every live session they had
+            # -- so an administrator resetting a compromised account would take
+            # away the attacker's ability to log in again while leaving them
+            # logged in.
+            sessions = store.revoke_user_sessions_in_tenant(
+                conn, user_id=target, tenant_id=who.tenant_id
+            )
+
+            target_user = store.user_by_id(conn, target)
+            store.record_audit(
+                conn,
+                action="user.mfa.reset",
+                result="allowed",
+                tenant_id=who.tenant_id,
+                user_id=who.user_id,
+                resource_type="user",
+                resource_id=target,
+                client_ip=client_ip_of(request),
+                request_id=request_id_of(request),
+                # NO SECRET, NO CODE, NO URI. The audit row records that a reset
+                # happened and to whom; the material destroyed is not written
+                # down anywhere, which is the whole point of destroying it.
+                detail={"target_role": current.role.value, "sessions_revoked": sessions},
+            )
+    except DatabaseNotConfigured:
+        return _back("/admin/users", "The database is unreachable.", ok=False)
+
+    display = target_user.display if target_user else "That person"
+    return _back(
+        "/admin/users",
+        f"{display} will set up two-factor authentication again at their next "
+        f"sign-in. Their old authenticator no longer works.",
+    )
 
 
 @router.post("/admin/users/remove")
