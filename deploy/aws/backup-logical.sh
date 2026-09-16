@@ -64,6 +64,7 @@
 #     # as ramosbackup, from /etc/ramos/backup.env
 #     export RAMOS_BACKUP_URL='postgresql://ramos_backup:...@<rds>:5432/ramos?sslmode=verify-full&sslrootcert=/etc/ramos/rds-ca.pem'
 #     export RAMOS_BACKUP_BUCKET='ramos-backups-123456789012-us-east-2'
+#     export RAMOS_BACKUP_KMS_KEY_ID='arn:aws:kms:us-east-2:123456789012:key/<uuid>'
 #     deploy/aws/backup-logical.sh
 #
 # SCHEDULING: a systemd timer, not cron -- see README.md step 11.
@@ -73,6 +74,12 @@ set -euo pipefail
 BUCKET="${RAMOS_BACKUP_BUCKET:-}"
 URL="${RAMOS_BACKUP_URL:-}"
 PREFIX="${RAMOS_BACKUP_PREFIX:-postgres}"
+
+# The CMK the bucket policy insists on. Its ARN is the stack's `KmsKeyArn`
+# output, and it reaches this script the same way the bucket name does -- through
+# /etc/ramos/backup.env -- rather than being written into this file, which would
+# make the script account-specific and untestable anywhere else.
+KMS_KEY_ID="${RAMOS_BACKUP_KMS_KEY_ID:-}"
 
 # NOT under /var/lib/ramos. That directory is the application's, readable by the
 # `ramos` user -- and a dump there is every tenant's rows, RLS-bypassed, in one
@@ -86,6 +93,12 @@ die()  { printf '%s \033[31m%s\033[0m\n' "$(date -u +%FT%TZ)" "$*" >&2; exit 1; 
 
 [ -n "$URL" ]    || die "RAMOS_BACKUP_URL is not set. It must name ramos_backup, NOT ramos_app -- the runtime role cannot dump and would produce the RLS refusal below."
 [ -n "$BUCKET" ] || die "RAMOS_BACKUP_BUCKET is not set."
+# REQUIRED, not optional-with-a-fallback. Omitting the key is exactly the defect
+# this refusal exists to prevent (see the upload block), and a fallback that
+# silently reproduces it would be worse than no check at all. Get it from:
+#   aws cloudformation describe-stacks --stack-name ramos-production \
+#     --query "Stacks[0].Outputs[?OutputKey=='KmsKeyArn'].OutputValue" --output text
+[ -n "$KMS_KEY_ID" ] || die "RAMOS_BACKUP_KMS_KEY_ID is not set. It must be the stack's KmsKeyArn output; the bucket policy denies a PutObject encrypted under any other key."
 command -v pg_dump >/dev/null || die "pg_dump not found. Ubuntu 24.04's own repos stop at postgresql-client-16, which REFUSES a v17 server -- install postgresql-client-17 from PGDG; bootstrap.sh does this."
 command -v psql >/dev/null    || die "psql not found (same package as pg_dump)"
 command -v aws >/dev/null     || die "the AWS CLI is not installed"
@@ -325,9 +338,37 @@ fi
 # --------------------------------------------------------------- upload
 key="${PREFIX}/$(date -u +%Y/%m)/ramos-${stamp}.dump"
 log "uploading s3://${BUCKET}/${key}"
+# THE KEY IS NAMED, AND `--sse aws:kms` ALONE WAS NOT ENOUGH. This failed in
+# production against a correctly configured bucket, and the reasoning that put it
+# here was wrong in a specific and worth-recording way.
+#
+#   The bucket policy's DenyWrongEncryptionKey uses StringNotEqualsIfExists on
+#   `s3:x-amz-server-side-encryption-aws-kms-key-id`, and the comment beside it
+#   in infrastructure.yaml argued that a request naming no key carries no such
+#   condition key, so the Deny cannot fire and the request "falls through to the
+#   bucket default", which is this same CMK.
+#
+#   The first half is right about IfExists and wrong about S3. Bucket default
+#   encryption applies to a request that asks for NOTHING. A request that
+#   explicitly states `x-amz-server-side-encryption: aws:kms` and names no key
+#   does NOT inherit the bucket's CMK -- S3 resolves it to the AWS-managed
+#   `aws/s3` key. So the condition key IS present on the request, IfExists does
+#   not exempt it, it does not equal this stack's CMK, and the Deny fires:
+#
+#       An error occurred (AccessDenied) when calling the CreateMultipartUpload
+#       operation: ... with an explicit deny in a resource-based policy.
+#
+#   "explicit deny in a RESOURCE-BASED policy" is the part that identifies it as
+#   the bucket policy rather than a missing IAM grant, and it is why nothing in
+#   the instance role needed changing.
+#
+# Naming the key removes the ambiguity entirely: the request states the CMK the
+# policy requires, and it is the same key the role's kms:GenerateDataKey and
+# kms:Decrypt grant already covers, so no permission is added by doing this.
 aws s3 cp "$dump" "s3://${BUCKET}/${key}" \
     --only-show-errors \
     --sse aws:kms \
+    --sse-kms-key-id "$KMS_KEY_ID" \
     || die "upload failed -- the local dump is kept at $dump"
 
 # Confirm it arrived at the size it left. `aws s3 cp` exits zero on a completed

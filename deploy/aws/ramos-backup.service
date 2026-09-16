@@ -49,8 +49,9 @@ Group=ramosbackup
 # "RAMOS_BACKUP_URL is not set" refusal, which is also fine, but failing before
 # the process starts leaves an unambiguous journal line naming the file.
 #
-# This file carries BOTH variables the script needs -- RAMOS_BACKUP_URL and
-# RAMOS_BACKUP_BUCKET. The bucket name embeds the account id, so it cannot be
+# This file carries ALL THREE variables the script needs -- RAMOS_BACKUP_URL,
+# RAMOS_BACKUP_BUCKET and RAMOS_BACKUP_KMS_KEY_ID (the stack's KmsKeyArn output;
+# the bucket policy denies a PutObject encrypted under any other key). The bucket name embeds the account id, so it cannot be
 # baked into a committed unit; putting it beside the credential keeps the whole
 # of this unit's configuration in one operator-written file with one set of
 # permissions, rather than half here and half there.

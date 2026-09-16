@@ -1101,20 +1101,37 @@ Resources:
           # a key this deployment's KMS grant does not govern.
           #
           # BOTH USE `...IfExists`, AND THAT IS LOAD-BEARING RATHER THAN
-          # DEFENSIVE. `backup-logical.sh` runs `aws s3 cp --sse aws:kms` and
-          # names no key, so the request carries the algorithm header and NO
-          # key-id header at all. A condition key that is absent from a request
-          # does not equal anything -- so a plain `StringNotEquals` MATCHES, the
-          # Deny fires, and every night's upload dies with AccessDenied on a
-          # correctly encrypted object. The first version of this file had
-          # exactly that, and nothing short of a real upload would have shown it.
+          # DEFENSIVE. A condition key absent from a request does not equal
+          # anything -- so a plain `StringNotEquals` MATCHES, the Deny fires, and
+          # an upload dies with AccessDenied on a correctly encrypted object. The
+          # first version of this file had exactly that, and nothing short of a
+          # real upload would have shown it.
           #
           # With `IfExists` the statements read as "if you state an algorithm it
-          # must be aws:kms; if you name a key it must be this one", and a
-          # request that states neither falls through to the bucket default,
-          # which is this same key. Two statements rather than two keys in one:
-          # conditions within a statement are ANDed, so a single Deny would fire
-          # only when BOTH were wrong.
+          # must be aws:kms; if you name a key it must be this one". Two
+          # statements rather than two keys in one: conditions within a statement
+          # are ANDed, so a single Deny would fire only when BOTH were wrong.
+          #
+          # AN EARLIER VERSION OF THIS COMMENT WENT ON TO CLAIM that a request
+          # stating the algorithm but naming no key "falls through to the bucket
+          # default, which is this same key". THAT IS WRONG, and the first real
+          # production backup proved it -- it died on DenyWrongEncryptionKey:
+          #
+          #     AccessDenied ... CreateMultipartUpload ... with an explicit deny
+          #     in a resource-based policy
+          #
+          # Bucket default encryption applies to a request that asks for NOTHING.
+          # A request that explicitly sends `x-amz-server-side-encryption:
+          # aws:kms` and names no key does not inherit this CMK -- S3 resolves it
+          # to the AWS-managed `aws/s3` key, so the key-id condition IS present,
+          # IfExists does not exempt it, and it does not equal this key.
+          #
+          # THE POLICY IS CORRECT AND IS NOT WHAT CHANGED. The fix was in
+          # backup-logical.sh, which now passes `--sse-kms-key-id` naming this
+          # key. Do not relax either statement to accommodate a caller that does
+          # not name it: that would re-admit SSE under `aws/s3`, a key this
+          # deployment's grants do not govern and whose access it does not
+          # control.
           - Sid: DenyUnencryptedOrNonKmsUploads
             Effect: Deny
             Principal: "*"
@@ -1502,6 +1519,12 @@ Outputs:
     Value: !Ref BackupBucket
 
   KmsKeyArn:
+    Description: >-
+      The CMK for the backup bucket, RDS storage and the SSM parameters. A
+      CONSUMED output, not a diagnostic one: it goes into
+      RAMOS_BACKUP_KMS_KEY_ID in /etc/ramos/backup.env, and backup-logical.sh
+      passes it as `--sse-kms-key-id` because the bucket policy denies a
+      PutObject encrypted under any other key. See README step 11.
     Value: !GetAtt EncryptionKey.Arn
 
   SsmParameterPrefix:

@@ -1732,6 +1732,16 @@ BUCKET=$(aws cloudformation describe-stacks --stack-name ramos-production \
   --query "Stacks[0].Outputs[?OutputKey=='BackupBucketName'].OutputValue" --output text)
 printf 'RAMOS_BACKUP_BUCKET=%s\n' "$BUCKET" | sudo tee /etc/ramos/backup.env >/dev/null
 
+# The CMK, from the same stack outputs. REQUIRED: `aws s3 cp --sse aws:kms`
+# without a key id resolves to the AWS-managed `aws/s3` key, and the bucket
+# policy's DenyWrongEncryptionKey refuses it -- the first production backup
+# failed exactly there, on CreateMultipartUpload, with an explicit deny in a
+# resource-based policy. Naming the key adds no permission: it is the same key
+# the instance role's kms:GenerateDataKey/kms:Decrypt grant already covers.
+KMS_KEY=$(aws cloudformation describe-stacks --stack-name ramos-production \
+  --query "Stacks[0].Outputs[?OutputKey=='KmsKeyArn'].OutputValue" --output text)
+printf 'RAMOS_BACKUP_KMS_KEY_ID=%s\n' "$KMS_KEY" | sudo tee -a /etc/ramos/backup.env >/dev/null
+
 # The DSN is secret. `read -rs` echoes nothing, and the value never becomes an
 # argv: `printf` is a shell BUILTIN, so no process is created for `ps` to show.
 # The `read` line itself is what lands in history -- not what you typed into it.
