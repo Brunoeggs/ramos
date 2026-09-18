@@ -1116,7 +1116,25 @@ def test_the_unconfirmed_subscription_is_called_out(template: dict) -> None:
 # ============ 18, 19. what this deployment work is not allowed to have touched
 
 
-APPLICATION_FREEZE = "ramos-scenario-reasons-rc1"
+#: The tag naming the application source this deployment work is approved
+#: against. Re-cut at each release: a freeze that is never moved can only ever be
+#: true once, and a stale one certifies nothing — `ramos-scenario-reasons-rc1`
+#: sat here through two shipped releases, so the test it feeds was comparing
+#: against a baseline the deployment had passed months earlier.
+#:
+#: **Moving it does not create a self-reference, and the reason is the path.**
+#: The two tests below diff `services/analytics/src/` only, and this constant
+#: lives in `services/analytics/tests/` — outside the frozen path. So the
+#: follow-up commit that points it at a new tag touches nothing the freeze
+#: covers, the diff it is compared against stays empty, and the test can still
+#: describe the source it is testing. That is the established pattern: `6319abe`
+#: last set this constant and touched `deploy/`, `docs/` and `tests/` with not
+#: one file under `src/`.
+#:
+#: The rule that keeps it that way: **never move this constant in the same
+#: commit as a change under `services/analytics/src/`.** Tag the release commit
+#: first, then point this at it.
+APPLICATION_FREEZE = "ramos-pre-aws-rc3"
 
 
 def _git(*args: str) -> str:
