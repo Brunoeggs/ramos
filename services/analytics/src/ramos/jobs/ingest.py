@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import logging
 import time
+from datetime import date
 
 from ramos.config import settings
 from ramos.db.engine import session
@@ -64,6 +65,7 @@ def ingest_ticker(
     ticker: str,
     timeframe: str = "20Y",
     listings: dict[str, dict] | None = None,
+    since: date | None = None,
 ) -> None:
     """Ingest one security and print a line about it.
 
@@ -80,6 +82,7 @@ def ingest_ticker(
             ticker,
             timeframe=timeframe,
             listing=listing_for(listings or {}, ticker),
+            since=since,
         )
 
     if not result.ok:
@@ -100,6 +103,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--rates", action="store_true", help="also ingest the risk-free curve")
     parser.add_argument("--timeframe", default="20Y", help="history window (default 20Y)")
     parser.add_argument(
+        "--since",
+        help="ISO date: paginate backward until this session is reached",
+    )
+    parser.add_argument(
         "--no-listings",
         action="store_true",
         help="skip the listing directory fetch (leaves ipo_date unset)",
@@ -107,6 +114,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     tickers = [t.upper() for t in (args.tickers or DEFAULT_BASKET)]
+    since = date.fromisoformat(args.since) if args.since else None
 
     print("=" * 78)
     print("RAMOS - INGEST")
@@ -118,7 +126,9 @@ def main(argv: list[str] | None = None) -> int:
         listings = {} if args.no_listings else load_listings(client)
         print(f"\nsecurities ({len(tickers)}, timeframe={args.timeframe}):")
         for ticker in tickers:
-            ingest_ticker(client, ticker, timeframe=args.timeframe, listings=listings)
+            ingest_ticker(
+                client, ticker, timeframe=args.timeframe, listings=listings, since=since
+            )
 
     with session() as conn:
         counts = conn.execute(

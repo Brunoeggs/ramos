@@ -91,9 +91,17 @@ class FakeVendor:
     prices: Mapping[str, float | None] = field(default_factory=dict)
     default: float | None = 100.0
     as_of: date | None = None
-    #: Every ticker asked for, in order, including repeats. A batch export's
-    #: whole claim is that this list has no repeats in it.
+    #: Every price REQUEST, in order, including repeats. Since deep-history
+    #: pagination landed this is requests and not acquisitions: one history walk
+    #: legitimately issues several, each asking for older data than the last. Use
+    #: `acquisitions` for "how many times was this security fetched".
     calls: list[str] = field(default_factory=list)
+    #: Every history ACQUISITION, in order. A walk begins with `end_date=None`
+    #: and every later page carries one, so page 0 is the boundary between "a
+    #: new fetch of this security" and "the next page of the fetch in progress".
+    #: This is the list a batch export's dedup claim is about: it must contain
+    #: each security exactly once however many pages each walk took.
+    acquisitions: list[str] = field(default_factory=list)
     fund_calls: list[str] = field(default_factory=list)
     vol_calls: list[str] = field(default_factory=list)
     #: Enrichment: the bulk screener batches, and the per-security profiles.
@@ -133,6 +141,8 @@ class FakeVendor:
         self, ticker: str, timeframe: str = "20Y", end_date: str | None = None
     ) -> list[dict]:
         self.calls.append(ticker.upper())
+        if end_date is None:
+            self.acquisitions.append(ticker.upper())
         return bars(self._close_for(ticker), end=self.as_of)
 
     def splits(self, ticker: str) -> list[dict]:

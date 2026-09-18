@@ -168,6 +168,20 @@ def test_the_mnemonics_are_the_templates_own():
     assert not Field.R_SQUARED.spec.formula.endswith("/100")
 
 
+#: The holdings query, pinned as text. Every part of it is a decision: the
+#: `_xll.` prefix is what the Universe formulas have used successfully since
+#: layout 1, `ShowHeaders=T` is what the importer locates columns with, and the
+#: expression order is what a reader of the generated workbook sees.
+HOLDINGS_FORMULA = (
+    "=_xll.BQL(\"holdings('TICKER US Equity')\","
+    '"name,ticker,weights,position,market_value,as_of_date,maturity,'
+    'srch_asset_class,security_typ,security_typ2,'
+    'classification_name(GICS,1),classification_name(BICS,1),'
+    'country_iso,crncy",'
+    '"ShowIDs=T,ShowHeaders=T,ShowDates=T")'
+)
+
+
 def test_the_layout_version_is_pinned_to_the_layout_it_versions():
     """Adding or reordering a `Field` must not slip past `SCHEMA_VERSION`.
 
@@ -189,8 +203,17 @@ def test_the_layout_version_is_pinned_to_the_layout_it_versions():
     one change that forced the bump. The guard was pinning half a layout. A
     version 2 file has neither cell, so reading one under the version 3 map is
     precisely the old-file/new-positions failure this whole mechanism refuses.
+
+    VERSION 4 EXTENDS IT AGAIN, for the third time and for the same reason.
+    `ETF_Master`'s columns come from `FundField`'s declaration order and the
+    helper sheets' contract is their prefix, their anchor and the BQL
+    expression list -- none of which the version-3 fingerprint could see. The
+    expression list is pinned as the FORMULA TEXT rather than as a column
+    count, because the importer matches headers by name precisely so Bloomberg
+    may reorder them: a count would be identical across a reordering that
+    changes what was asked for.
     """
-    assert wb.SCHEMA_VERSION == 3
+    assert wb.SCHEMA_VERSION == 4
     assert wb.layout_fingerprint() == (
         "10|B|3|Security ID|Ticker|Name|Type|Active|Active Models|Model Names"
         "|First Seen|Last Used|gics_industry:J:K|target_12m:L:M"
@@ -199,9 +222,18 @@ def test_the_layout_version_is_pinned_to_the_layout_it_versions():
         "|volatility:Z:AA|r_squared:AB:AC|annual_dividend:AD:AE"
         "|dividend_yield:AF:AG"
         # The Control sheet, sorted by name. Version 3 added the last two.
-        "|active@B5|fingerprint@B6|generated_at@B2|refreshed_at@B8"
+        "|active@B5|categories@B14|etf_candidates@B13|fingerprint@B6"
+        "|generated_at@B2|refreshed_at@B8"
         "|schema_version@B10|securities@B4|tenant_id@B3"
         "|universe_generation@B11|universe_hash@B12"
+        # Version 4 added the two Control cells above and the ETF layer below.
+        "|ETF_Master|_BQL_|A1|3"
+        "|Security ID|Ticker|Name|Ramos Type"
+        "|fund_type:E|security_type:F|security_type2:G|market_sector:H"
+        "|bloomberg_name:I|id_bb_unique:J|id_bb:K|expense_ratio:L"
+        "|inception_date:M|currency:N|exchange:O|asset_class_focus:P"
+        "|strategy:Q|total_assets:R"
+        "|" + HOLDINGS_FORMULA
     )
 
     # The four original pairs must still be at J/L/N/P. The eight new members

@@ -286,6 +286,14 @@ ACCESS: Mapping[tuple[str, str], RouteAccess] = MappingProxyType(
                  "recomputation, no config_hash change.",
         ),
         ("GET", "/models/{model_id}/holdings"): _perm(P.PORTFOLIO_READ),
+        # The fund drill-down, one level inside a model. The SAME permission
+        # its holdings table carries, because it shows what one of those
+        # holdings contains -- an advisor who may read a model may see what
+        # its funds hold. No new permission, and no RBAC widened: the ticker
+        # is checked against the model, so knowing one grants nothing.
+        ("GET", "/models/{model_id}/funds/{ticker}"): _perm(
+            P.PORTFOLIO_READ, note="What one fund a model holds contains."
+        ),
         ("GET", "/models/{model_id}/stats"): _perm(P.ANALYTICS_READ),
         ("GET", "/models/{model_id}/analytics"): _perm(P.ANALYTICS_READ),
         ("GET", "/models/{model_id}/benchmarks"): _perm(P.ANALYTICS_READ),
@@ -331,6 +339,23 @@ ACCESS: Mapping[tuple[str, str], RouteAccess] = MappingProxyType(
         ("GET", "/api/comparison"): _perm(P.ANALYTICS_READ),
         ("GET", "/risk"): _perm(P.ANALYTICS_READ),
         ("GET", "/api/portfolios/{portfolio_id}/risk"): _perm(P.ANALYTICS_READ),
+        # The fund drill-down. `PORTFOLIO_READ` and scoped by the portfolio in
+        # the path, not by the ticker -- `etf_holding` and
+        # `security_fund_profile` are SHARED reference data with no tenant
+        # column, so a `/securities/{ticker}/...` route would have had no
+        # row-level backstop at all. An advisor reads the funds their models
+        # hold, and nothing else, with no new permission.
+        # The 8-32 model-alignment score. `ANALYTICS_READ`, matching `/risk`
+        # whose payloads it is computed from -- a caller who may read the risk
+        # state may read this reading of it. No new permission.
+        ("GET", "/api/portfolios/{portfolio_id}/model-risk"): _perm(
+            P.ANALYTICS_READ,
+            note="Ramos Portfolio Risk Score on the 8-32 questionnaire axis.",
+        ),
+        ("GET", "/api/portfolios/{portfolio_id}/funds/{ticker}"): _perm(
+            P.PORTFOLIO_READ,
+            note="One fund a model holds: composition, exposures, fee.",
+        ),
         ("GET", "/api/portfolios/{portfolio_id}/risk/what-if"): _perm(P.ANALYTICS_READ),
         ("GET", "/api/portfolios/{portfolio_id}/drift"): _perm(P.ANALYTICS_READ),
         # --------------------------------------------------------- alignment

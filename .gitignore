@@ -90,3 +90,29 @@ deploy/aws/*.secret*
 
 # pg_dump output, wherever an operator happens to run backup-logical.sh from.
 *.dump
+
+# --- Release artifacts, built at the repository root ----------------------
+# `deploy/aws/README.md` step 4a builds the deployment artifact with
+# `git archive`, writing it beside the repo. These are BUILD OUTPUT: every byte
+# in them already exists as tracked source, and `git archive` ignores untracked
+# files anyway, so committing them would add nothing and cost tens of megabytes
+# per release.
+#
+# The real reason they are here is legibility. Around thirty of them had
+# accumulated, and an audit found ten genuinely untracked APPLICATION SOURCE
+# files -- including a migration -- sitting in the same `git status` output,
+# where nobody had noticed them. A release payload that cannot be seen is a
+# release payload that ships empty.
+#
+# Anchored with a leading `/` and named by their exact prefixes, so these rules
+# match build output at the root and CANNOT hide a .py, .sql, .md, .css, .js or
+# config file anywhere in the tree. Do not widen them to bare `*.tar.gz`.
+/ramos-ec2-app-*.tar.gz
+/ramos-ec2-app-*.tar.gz.sha256
+/ramos-aws-deploy-*.zip
+/ramos-aws-deploy-*.zip.sha256
+
+# A candidate unit file staged for comparison against deploy/aws/ramos.service,
+# and an operator's row-count capture. Both are working notes, not source.
+/ramos.service.candidate
+/ramos-source-row-counts-*.txt

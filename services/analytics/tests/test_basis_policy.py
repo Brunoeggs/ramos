@@ -464,6 +464,13 @@ def test_no_second_geometric_annualizer_by_syntax_tree():
         "analytics/metrics.py",   # the one CAGR
         "rates/riskfree.py",      # the same identity, inverted
         "jobs/verify_data_spine.py",  # an operator report, feeds nothing
+        # `downside_for_score` inverts the 8-32 calibration:
+        # `0.05 * 2 ** ((R - 12) / 8)`. Structurally `x ** (a / b)` and caught
+        # by the walk, but it is not an annualizer and cannot become one -- the
+        # base is 2, the denominator is POINTS_PER_DOUBLING (a questionnaire
+        # response level), and nothing in the expression is a return or a
+        # sessions-per-year constant. It converts a SCORE back to a decline.
+        "alignment/modelscale.py",
     }
     offenders: list[str] = []
     for path in root.rglob("*.py"):

@@ -254,22 +254,32 @@ def test_a_ticker_three_models_share_is_fetched_once(client, books, fake) -> Non
 
     A holds A1 and A2. B holds A2 and B2. C holds A1 and C2. Nine ticker-model
     pairs, five distinct securities counting the benchmark, and the provider must
-    be asked five times.
+    be asked for five HISTORIES.
+
+    **Histories, not requests, and the distinction is load-bearing.** Deep-history
+    pagination means one acquisition legitimately issues several requests, each
+    for older data than the last. Counting requests conflates "this security was
+    fetched twice" — the defect this test exists to catch, where a batch refreshes
+    model by model — with "this security's history needed two pages", which is
+    the vendor's row cap and says nothing about the batch. `acquisitions` counts
+    the walks: a request carrying no `end_date` is a new one.
     """
     response = client.post("/models/export-all.xlsx")
     assert response.status_code == 200, response.text[:400]
 
-    asked = fake.calls
+    asked = fake.acquisitions
     assert sorted(asked) == sorted(set(asked)), (
-        f"a security was fetched more than once: {sorted(asked)}"
+        f"a security's history was acquired more than once: {sorted(asked)}"
     )
     assert set(asked) == set(TICKERS), (
         f"the union was wrong: asked for {sorted(set(asked))}, "
         f"expected {sorted(TICKERS)}"
     )
-    # Nine pairs against five fetches. Stated as the number it is, because the
-    # saving is the reason the feature is affordable at all.
+    # Nine pairs against five acquisitions. Stated as the number it is, because
+    # the saving is the reason the feature is affordable at all.
     assert len(asked) == 5, len(asked)
+    # Pagination may add requests on top, but never a second walk.
+    assert len(fake.calls) >= len(asked)
 
 
 def test_every_model_is_priced_from_the_same_refresh(client, books, fake) -> None:
@@ -302,8 +312,98 @@ def test_every_model_is_priced_from_the_same_refresh(client, books, fake) -> Non
             seen += 1
     assert seen >= 6, f"only {seen} holdings rows were checked"
 
-    # One pass, not three: every ticker appears once in the whole call log.
-    assert len(fake.calls) == len(set(fake.calls))
+    # One pass, not three: every ticker's history was acquired exactly once in
+    # the whole batch. Counted as acquisitions rather than requests because a
+    # single walk may page backward several times for its own reasons — see
+    # `test_a_ticker_three_models_share_is_fetched_once`.
+    assert len(fake.acquisitions) == len(set(fake.acquisitions))
+
+
+class PagingVendor(vendor.FakeVendor):
+    """A vendor whose price history genuinely needs several requests to read.
+
+    The plain stub answers every request with the same window, so a walk stops
+    after two calls and the "one acquisition, many pages" case is never
+    exercised. This one serves a fixed universe `page` sessions at a time and
+    honours `end_date`, which is what the real vendor does and is the only way
+    the regression below can tell a second PAGE from a second FETCH.
+    """
+
+    def daily_ohlc(self, ticker, timeframe="20Y", end_date=None):
+        self.calls.append(ticker.upper())
+        if end_date is None:
+            self.acquisitions.append(ticker.upper())
+        window = vendor.bars(self._close_for(ticker), end=self.as_of, days=1200)
+        if end_date is not None:
+            window = [r for r in window if r["date"] <= end_date]
+        days = sorted({r["date"] for r in window})[-120:]
+        keep = set(days)
+        return [r for r in window if r["date"] in keep]
+
+
+def test_one_shared_acquisition_may_page_and_still_serves_every_model(
+    client, books, monkeypatch
+) -> None:
+    """The whole chain, end to end, and the reason this module was rewritten.
+
+        three models sharing a ticker
+            -> ONE history acquisition
+            -> possibly N pagination requests
+            -> ONE resulting history every model is built from
+
+    Before deep-history pagination, "fetched once" and "one request" were the
+    same sentence, so the tests asserted the second and meant the first. They are
+    now different things and only the first is the architecture's promise. This
+    proves the promise holds *while* pagination is actually happening, which the
+    plain stub cannot show because it never pages.
+    """
+    vendor.unbounded(monkeypatch)
+    fake = vendor.install(
+        monkeypatch,
+        PagingVendor(prices={t: 50.0 + n for n, t in enumerate(TICKERS)}),
+    )
+
+    response = client.post("/models/export-all.xlsx")
+    assert response.status_code == 200, response.text[:400]
+
+    # 1. One acquisition per unique security, and the union is right.
+    assert sorted(fake.acquisitions) == sorted(TICKERS), (
+        f"expected one history per security, got {sorted(fake.acquisitions)}"
+    )
+
+    # 2. Pagination really happened -- otherwise this test proves nothing that
+    #    the non-paging one does not already prove.
+    assert len(fake.calls) > len(fake.acquisitions), (
+        "the paging vendor served every history in one request; this test is "
+        "not exercising pagination"
+    )
+
+    # 3. A1 is held by two models and A2 by two models. Each was still acquired
+    #    exactly once: no model refreshed a security another model had.
+    for shared in (A1, A2):
+        assert fake.acquisitions.count(shared) == 1, (
+            f"{shared} is held by two models and was acquired "
+            f"{fake.acquisitions.count(shared)} times"
+        )
+
+    # 4. Every model sheet was built from that one history: the same ticker
+    #    carries the same price on every sheet it appears on.
+    expected = {t: 50.0 + n for n, t in enumerate(TICKERS)}
+    wb = _wb(response.content)
+    prices: dict[str, set[float]] = {}
+    for name in wb.sheetnames:
+        if name in (COMPARISON, DETAILS):
+            continue
+        ws = wb[name]
+        for row in range(13, 32):
+            ticker = ws[f"C{row}"].value
+            if not ticker:
+                continue
+            prices.setdefault(str(ticker), set()).add(round(float(ws[f"G{row}"].value), 6))
+    assert prices, "no holdings rows were found on any sheet"
+    for ticker, seen in prices.items():
+        assert len(seen) == 1, f"{ticker} was priced differently on two sheets: {seen}"
+        assert seen.pop() == pytest.approx(expected[ticker])
 
 
 def test_the_workbook_states_that_one_refresh_covered_every_sheet(

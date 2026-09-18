@@ -160,6 +160,95 @@ def _scale_axis(anchors: Sequence[scale_model.Anchor]) -> str:
     return f'<div class="rs-axis">{"".join(ticks)}</div>'
 
 
+def _model_alignment(cockpit: Cockpit, *, wrapped: bool = True) -> str:
+    """The Ramos Portfolio Risk Score on the questionnaire's own 8-32 axis.
+
+    A SEPARATE section from `_risk_scale`, and separately named, because §21 of
+    the specification is right: two user-facing fields both called "Ramos Risk
+    Score" on incompatible scales is how an advisor reads 47 as a number
+    between 8 and 32. This one always prints its denominator.
+
+    Deliberately compact. The advisor's question is "does this book match the
+    band the client's questionnaire indicated", which needs the score, the
+    band and how much history is behind it -- and not the covariance matrix.
+    Owner-level diagnostics live on the JSON route.
+    """
+    payload = cockpit.model_risk
+    if not payload:
+        return ""
+
+    score = payload.get("risk_score")
+    if score is None:
+        return _section(wrapped)(
+            d.callout(f"<p>{esc(payload.get('note') or '')}</p>", tone="warn"),
+            heading="Ramos Portfolio Risk Score",
+            meta="not available",
+        )
+
+    band = payload.get("band") or {}
+    observations = payload.get("observations_used")
+    required = payload.get("full_history_required")
+    coverage = payload.get("history_coverage")
+
+    figures = [
+        d.figure(
+            "Ramos Portfolio Risk Score",
+            f'<span class="u-num">{score:.1f}</span>'
+            f'<span class="rs-of"> / {int(payload.get("scale_max") or 32)}</span>',
+            lead=True,
+        ),
+        d.figure(
+            "Risk band",
+            esc(f"{band.get('label', '')} - {band.get('profile', '')}".strip(" -")),
+            note=(
+                f"questionnaire {band.get('questionnaire_low')}-"
+                f"{band.get('questionnaire_high')}"
+                if band.get("questionnaire_low") is not None
+                else ""
+            ),
+        ),
+        d.figure("History", esc(payload.get("history_label") or "")),
+    ]
+    if observations is not None and required:
+        figures.append(
+            d.figure(
+                "Observations",
+                f'<span class="u-num">{d.count(observations)}</span>'
+                f'<span class="rs-of"> / {d.count(required)}</span>',
+                note=(
+                    f"history coverage {coverage * 100:.1f}%"
+                    if coverage is not None
+                    else ""
+                ),
+            )
+        )
+
+    notes = "".join(f"<p>{esc(n)}</p>" for n in (payload.get("notes") or []))
+    callout = d.callout(notes) if notes else ""
+
+    # Named, not implied. A reader must be able to tell what the number is a
+    # reading of without opening the methodology.
+    method = (
+        "<p>This is the book's 95% six-month probable decline placed on the "
+        "client questionnaire's own 8-32 axis, through the ladder in its "
+        "question 7: every doubling of the decline is 8 points, which is one "
+        "full response level across the eight questions. It is an independent "
+        "measurement of the portfolio, not a restatement of any client's "
+        "answers, and it does not know which model it is scoring.</p>"
+    )
+    if not payload.get("authoritative"):
+        method += (
+            "<p><strong>This reading is provisional.</strong> It rests on less "
+            "than one trading year of common history.</p>"
+        )
+
+    return _section(wrapped)(
+        d.figures(figures) + callout + d.disclosure("How this is produced", method),
+        heading="Ramos Portfolio Risk Score",
+        meta=f"{band.get('profile', '')}" if band else "",
+    )
+
+
 def _risk_scale(cockpit: Cockpit, *, wrapped: bool = True) -> str:
     """The score, the scale it is a position on, and the range it implies.
 
@@ -912,7 +1001,7 @@ def render(cockpit: Cockpit, ws: workspace.Workspace, *, trading_days: int = 252
         _header(cockpit, ws)
         + draft_note
         + warnings
-        + _risk_scale(cockpit)
+        + _risk_scale(cockpit) + _model_alignment(cockpit)
         # Directly under the score, because it is what moves the score. Reading
         # the rendered page found it three sections lower, which meant changing
         # the assumption behind the headline figure required scrolling past every

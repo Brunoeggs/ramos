@@ -887,6 +887,24 @@ distributions, so price-only" reading. Hence `CLASSIFY_TIMEFRAME = "20Y"`: a
 classification is decided from the full history or not at all, and that applies to
 a retry no less than to a first attempt.
 
+**And `TIMEFRAME` bounds the WALK, not just the request.** Deep-history
+pagination (`securities.fetch_history`) exists because the vendor caps a response
+by row count and ignores `timeframe` for that purpose — `SHY timeframe=20Y`
+returns 850 sessions, and `end_date=2023-04-01` returns 2,004 more. So pages walk
+backward. What that broke, and what `timeframe_start` fixes, is that the walk had
+no floor of its own: with `since=None` it kept asking for older data until the
+vendor ran out or `MAX_HISTORY_PAGES` bit. Measured on the on-demand refresh,
+whose whole point is a one-year window: **twelve requests and 3,024 sessions for
+a caller that wanted about 252** — a twelvefold spend of the deployment's single
+shared vendor credential on its most frequent operation, and a silent undoing of
+the sentence above about older bars staying as they were verified. An absent
+`since` now takes the floor `timeframe` implies, anchored on the newest bar the
+vendor actually returned rather than on the clock, so a stale feed or a machine an
+hour off cannot change how much history is fetched. An explicit `since` still wins
+outright, and `CLASSIFY_TIMEFRAME = "20Y"` walks are unaffected because their
+floor is further back than any stored history reaches. Measured after: **two
+requests**, and the deep-history walk still returns all 5,000 sessions.
+
 **A blocked portfolio no longer erases its holdings' own figures.** The
 refusal itself is right and unchanged: `analyze` will not measure a book without
 one of its holdings, because that is a different book, and `engine.py`'s gate is
@@ -3234,6 +3252,369 @@ Bloomberg workstation inside a firm's network is the likeliest place to be.
 Testing: `... pytest services/analytics/tests/test_no_self_registration.py
 tests/test_agent_health.py tests/test_agent_credentials.py -q` (~2 s, no DB),
 `... test_password_reset.py tests/test_agent_concurrency.py -q` (~60 s, needs DB).
+
+
+## Master workbook layout v4: ETF reference data, holdings, exposure
+
+Not a phase, and for the same reason as the cockpit and the client workbook: no
+engine, formula, hash, window, convention or methodology moved. It extends the
+master Bloomberg round trip so a fund's own reference data, its whole
+composition and its expense ratio come back with the twelve advisor columns
+that already did. The workflow is unchanged and stays **owner-only**: download,
+Refresh All, save, upload.
+
+| Concern | File |
+|---|---|
+| **The ETF contract**: fields, formulas, units, exposure, header matching | `ramos/enrichment/etf.py` |
+| The sheets, and reading them back | `ramos/enrichment/workbook.py` |
+| Which securities get asked about | `pipeline/enrichment.py` — `_fund_candidates` |
+| Persisting the fund layer | `pipeline/enrichment.py` — `_import_etf_layer` |
+| Fund record, classification, product label | `ramos/db/funds.py` |
+| Bloomberg holdings, and source precedence | `ramos/db/risk.py` |
+| One fund, as a screen needs it | `ramos/pipeline/funds.py` · `ramos/api/funds.py` |
+| The firm's own product labels | `ramos/jobs/portfolio_roles.py` |
+| Who supplied a datum | `ramos/marketdata/sources.py` |
+| Four schema changes | migration `016_etf_bloomberg_enrichment.sql` |
+
+### The rules that matter here
+
+**No manual ETF universe, and no ticker in any decision.** The funds a workbook
+asks about are derived from the active models' holdings through
+`etf.is_fund_candidate` — `asset_type IN ('etf', 'fund', 'other')`. An ordinary
+new ETF joining a model is typed by the existing vendor path and gets a fund
+record and its own holdings query on the next sync, with no code change.
+`test_etf_contract.py` asserts that directly: it strips docstrings and comments
+with `ast` from `enrichment/etf.py`, `db/funds.py` and `pipeline/enrichment.py`
+and requires that no ticker in this workstream appears in what runs.
+
+**`'other'` is in the candidate set, and that is the whole bootstrap.** A
+security nothing authoritative has typed is exactly the one whose composition is
+worth asking for, and the set converges by itself — an `'other'` Bloomberg calls
+a share becomes `'equity'` on import and drops out of the next generation.
+
+**An absent vendor type is no longer an assertion.** `ASSET_TYPE.get(x or "",
+"equity")` turned a missing `issue_type` into a confident 'equity', and six
+gates read `asset_type`: no holdings request, no expense ratio, a fund's AUM
+eligible to be read as a company's market capitalisation, and Stats printing "a
+share has no expense ratio" about an ETF. It is now `UNKNOWN_ASSET_TYPE =
+'other'`. Migration 016 repairs the existing rows **by predicate, not by
+ticker**: `issue_type IS NULL AND asset_type = 'equity'` is the defect's exact
+signature, because every security the vendor did classify carries the word it
+answered with. It moves them to `'other'`, not to `'etf'` — this migration has
+not read Bloomberg, and substituting a second guess for the first is the thing
+being removed.
+
+**One BQL per fund, on a sheet with nothing else on it.** `holdings()` accepts
+one ETF per query, and that limitation is absorbed by the sheet layout rather
+than by the data model. A spill's height is the constituent count and its width
+is Bloomberg's choice, neither known when the workbook is written — so
+reserving a block means guessing both, and a fund that outgrew its block pushes
+a `#SPILL!` into a sheet that had looked fine for months. An **empty sheet**
+removes the guess. It is also why the fund is identified by the sheet *name*,
+which a spill cannot overwrite, and why a name collision is refused rather than
+resolved: `create_sheet` appends a suffix to a duplicate, which would file one
+fund's holdings under another's name.
+
+**Headers are matched by name, never by position.** `ShowHeaders=T` is
+mandatory. A BQL result can carry an ID, DATES, CURRENCY or REVISION column
+depending on options and build, and each shifts every column after it. A
+positional reader would store a market value as a weight the day Bloomberg
+prepended a column — silently, because a number is a number. An unmatched
+column is reported; a missing *required* column refuses that fund's snapshot
+rather than producing a short row.
+
+**Two unit conversions, each in exactly one place.** Bloomberg publishes both as
+percent — `FUND_EXPENSE_RATIO 0.93` is 0.93%, `weights 8.177` is 8.177% — and
+`etf.expense_ratio_fraction` and `etf.weight_fraction` are the only dividers.
+Both refuse a value outside a declared band: a 93% fee is arithmetically a
+number, passes every NaN guard, and swamps every net-of-fee figure the fund
+touches. `ER = Σ wᵢ ERᵢ` is unchanged; only the sourcing is.
+
+**The fee lands in `security.expense_ratio` and nowhere else.** A
+Bloomberg-specific column would make "the expense ratio" a question with two
+answers. `security_fund_profile` carries its provenance beside it. **No as-of
+date is invented** — Bloomberg publishes no companion date, so what is recorded
+is when Ramos imported it. It is not labelled gross or net, because the tested
+fields do not distinguish them.
+
+**Exposure, not sector.** A Treasury bill has a maturity and no equity sector.
+`etf.bucket_for` reads asset class, then instrument type, then name — never the
+sector, which is a *sub*-division of the equity bucket and would file a
+government bond under whatever sector string was attached to it. GICS is the
+primary equity taxonomy, matching `GICS_INDUSTRY_NAME` on the client workbook;
+BICS is stored beside it and never mixed in. `Unclassified` is a real bucket
+and its weight is always reported, or the table adds up to whatever happened to
+be classifiable under a heading that reads as the whole fund.
+
+**Top holdings are ranked over the complete snapshot**, with ten a presentation
+limit applied after the sort — Bloomberg's own top-ten field would have made
+the limit the thing that was fetched. Sorted by weight and never by magnitude,
+so a fund's largest short is not a top holding.
+
+**Weights are reported, never repaired.** Renormalising asserts that whatever
+is missing resembles what is present, which is the claim
+`etf_holding_summary.residual_weight` exists to avoid making.
+
+**History accumulates and needed no schema change.** `etf_holding` has been
+keyed `(etf_security_id, as_of, constituent_ticker)` since Phase 0 — SPY carries
+fourteen snapshots in development today — and `upsert_bloomberg_holdings`
+deletes only `(security, as_of, source)`. `source` is in that predicate because
+Bloomberg dates a snapshot by the fund's report date and the vendor by the day
+it was fetched, so the two can collide; without it a Bloomberg import would
+silently delete a vendor snapshot that shared its date. A snapshot with no
+report date is refused rather than dated from the clock.
+
+**Source precedence is decided in one place each.**
+`risk.preferred_snapshot` takes Bloomberg when one exists at all, then the
+vendor — not "whichever is newest", which is wrong for a measurable reason: the
+vendor's is almost always newer and almost always worse.
+`funds.apply_classification` settles a security Ramos has no usable type for
+(`issue_type IS NULL OR asset_type = 'other'`) and overrules nothing else; a
+disagreement between two vendors that both answered is reported and decided by
+a person. Bloomberg is not globally declared superior.
+
+**One failed query costs one fund one concern.** Every write in
+`_import_etf_layer` is its own savepoint keyed on a fund and a thing, and
+`upsert_fund_profile` leaves an unanswered field out of the statement entirely,
+so a refresh that dropped one mnemonic does not null what the last one
+established.
+
+### Three classifications, three tables
+
+| | answers | stored in | scope |
+|---|---|---|---|
+| `asset_type` | what this instrument *is* | `security.asset_type` | shared |
+| `sector_canonical` | what its issuer *does* | `security.sector_canonical` | shared |
+| `portfolio_role` | what this firm *calls* it | `security_portfolio_role` | **tenant** |
+
+`EGGQ -> High Growth` has no vendor, no field and no authority outside the firm.
+Storing it in either of the others would make the first screen that aggregates
+by sector report 'High Growth' as an industry. It is tenant-scoped with FORCE
+RLS because two firms may label the same ETF differently;
+`security_fund_profile` and `etf_holding` carry no policy because a fund's
+inception date is not any workspace's property.
+
+`jobs.portfolio_roles` applies the labels as **data**. It is the one file in
+this feature that names a ticker, and it names them in a table an operator can
+replace with `--file`, never in a branch.
+
+### Authorization: nothing was widened
+
+The whole master workflow stays `TENANT_MANAGE`, asserted against the route
+inventory rather than against behaviour. The drill-down is scoped **by a
+portfolio, not by a ticker**: `etf_holding` and `security_fund_profile` are
+shared reference data with no tenant column, so a
+`/securities/{ticker}/fund-detail` would have had no row-level backstop and any
+signed-in caller could have read any fund they could name. Both new routes take
+`PORTFOLIO_READ`, `portfolio`'s FORCE RLS makes another workspace's model not
+exist, and `pipeline.funds` refuses a ticker the model does not hold. All three
+refusals answer 404. An advisor at `VIEWER` already held `PORTFOLIO_READ`; no
+permission was added and none was widened.
+
+The drill-down is a destination rather than a modal — Phase 9's own rule, and
+what keeps it working with scripting off, because the classification chip is an
+ordinary link. The builder's own preview tables are deliberately untouched:
+they render unsaved rows with no model, so there is no fund to enter.
+
+### One Control-sheet defect fixed on the way
+
+Layout 3 wrote `A12` as the universe hash's label and then overwrote it with
+"How to use this workbook" four lines later, so the operator's workbook carried
+a 32-character hash under a heading about instructions. The value was never
+wrong; the sheet simply stopped saying what it was. `layout_fingerprint` now
+covers the ETF layer as well as the Universe and the Control cells, including
+the holdings query as *text* — the importer matches headers by name precisely so
+Bloomberg may reorder them, so a column count would be identical across a
+reordering that changed what was asked for.
+
+### Staged, and stated
+
+**Historical holdings** are built and tested — `wb.build(..., history=)` emits a
+`_BQL_<TICKER>_<YYYYMMDD>` sheet and storage already accumulates — but v4 ships
+requesting **no** historical dates. Four funds since December 2024 is thirty-two
+extra spill queries in a workbook whose current-snapshot spill has not been
+through a terminal once; if the BQL shape needs correcting, spending that
+refresh first wastes the session and teaches nothing the four current queries
+would not.
+
+**The Risk Score's short-history blocker is untouched and stands.** EGGQ, EGGY
+and EGGS have roughly 429–430 daily returns against the frozen engine's 756,
+and Bloomberg holds no registered benchmark or tracked index for any of them.
+Nothing here changes 756, backfills a pre-inception return or calibrates
+anything.
+
+Testing: `... pytest services/analytics/tests/test_etf_contract.py
+tests/test_etf_workbook.py -q` (~5 s, no DB), `... test_etf_persistence.py
+tests/test_fund_detail_api.py -q` (~90 s, needs DB).
+`tests/bloomberg_fixture.py` builds a workbook that looks refreshed by
+injecting `<f>` elements at the XML level, because openpyxl writes *either* a
+formula *or* a value and a workbook built the ordinary way is exactly the
+`uncalculated` state. Nothing in the suite executes BQL and nothing fabricates a
+Bloomberg result as fact.
+
+The full account is [docs/etf-bloomberg-layout-v4.md](docs/etf-bloomberg-layout-v4.md).
+
+
+## The Ramos Portfolio Risk Score on the 8-32 model-alignment axis
+
+Not a phase, and it redefines nothing: the legacy 1-99 score's arithmetic is
+untouched and pinned by a test. What it adds is the axis the firm actually
+uses. The PM-approved questionnaire sums eight questions worth 1-4 each, so a
+client's tolerance is an integer in `[8, 32]` and the five strategic models are
+intervals on that range — and a portfolio score on any other scale cannot be
+compared with a client's without a conversion nobody can check.
+
+| Concern | File |
+|---|---|
+| **The axis**: questionnaire, models, calibration, boundaries | `ramos/alignment/modelscale.py` |
+| **The score**: history states, coverage, the adjustments | `ramos/alignment/modelrisk.py` |
+| Orchestration | `ramos/pipeline/modelrisk.py` |
+| JSON · screen | `api/portfolios.py::model_risk` · `api/cockpit.py::_model_alignment` |
+| The legacy 1-99 score, retained | `ramos/alignment/portfolio.py` · `scale.py` |
+
+### What is implemented today, and what is still pending
+
+**`CALIBRATION_VERSION = "8-32/2.0.0"` is the currently implemented methodology,
+and it is INTERIM.** It is the axis the application computes, returns and draws
+right now. It is *not* the final PM-aligned calibration, and nothing in the
+product claims it is.
+
+**The final PM-aligned calibration remains pending real Bloomberg ETF
+look-through data** for CLIP, EGGQ, EGGY and EGGS. The structural audit stopped
+under its own STOP conditions rather than forcing a fit: M2 and M3 are required
+to occupy non-adjacent bands (13–16 and 17–20) while being measurably the same
+risk portfolio — M2 carries *higher* volatility (22.975% against 22.557%),
+*higher* downside deviation and a *worse* drawdown, and the only variable that
+orders all five correctly is beta, whose M3−M2 difference is +0.0279 with a 95%
+interval of [−0.0809, +0.0705]. Every linear model that satisfies all five bands
+needs a coefficient that is economically backwards. Deciding it needs the real
+composition of those four funds, which needs the owner's Bloomberg round trip.
+
+**So do not implement any of the rejected candidates**, in particular
+`R = 2.5738 + 0.30791·σ + 0.17967·direct_equity_weight`, anything assigning
+negative risk to EGG exposure, anything reading a model's identity, number or
+name, anything consulting a questionnaire range at scoring time, and anything
+hard-coding an M1–M5 output. `test_model_scale.py` and `test_etf_contract.py`
+assert the absence of ticker- and model-identity inputs on the executable source.
+
+### The rules that matter here
+
+**The calibration is external, and it is not fitted to the five models.**
+Fitting a curve through five model portfolios so each lands in its own band is
+circular and makes the validation vacuous. 2.0.0 maps annualized portfolio
+volatility onto [8, 32] through a piecewise-linear ladder whose anchors are
+*external portfolio regimes*, frozen as constants and written down **before** the
+firm's models were scored under them:
+
+| R | regime | σ |
+|---|---|---|
+| 8 | cash / T-bill floor (100% CLIP) | 0.54% |
+| 12 | core investment-grade fixed income (100% AGG) | 5.22% |
+| 16 | conservative mixed (40% SPY / 60% AGG) | 7.44% |
+| 20 | balanced (60% SPY / 40% AGG) | 9.84% |
+| 25 | broad developed equity (100% SPY) | 15.32% |
+| 32 | concentrated sector equity | 45.89% |
+
+The *score* values are the questionnaire's own band boundaries; the *volatility*
+values are measured externally over `2023-09-14..2026-09-17` (756 sessions). The
+pairing is an economic judgement about which regime sits at the top of each band.
+**None of the five RCG models informed any anchor.**
+
+```
+sigma_p = risk.decomposition.volatility     # annualized sqrt(w'Σw)
+R_raw   = ladder(sigma_p)                   # piecewise linear, EXTRAPOLATING
+R       = clamp(R_raw, 8, 32)
+```
+
+`R_raw` extrapolates past the ends so saturation stays visible: a book at 46%
+volatility and one at 80% both report 32, and `raw` is what distinguishes them.
+Without it, the blindness that let 1.0.0 saturate four models unnoticed would
+still be there.
+
+**Why the question-7 log ladder was replaced, and it is worth knowing.**
+Calibration **1.0.0** read question 7's band bounds (5%, 10%, 20% declines) as a
+log ladder — `R = 12 + 8·log₂(D/0.05)`. Three points, two parameters, zero
+residual, and zero degrees of freedom spent on any portfolio. Genuinely
+attractive, and still readable in `score_for_downside`, which is retained as the
+definition of what 1.0.0 meant and is **not** used for scoring.
+
+It was replaced because **question 7's top response is open-ended** — "more than
+−20%" — so the instrument constrains the axis only up to R = 28, and continuing
+the slope above it was a choice presented as a derivation. It put the ceiling at
+20.4% annualized volatility. Measured against the firm's five real models, *four
+of five exceeded it and all four displayed 32*: the score could not tell a
+Moderate Conservative book from a concentrated growth one. `CALIBRATION_VERSION_Q7`
+records the superseded version string.
+
+**The measurement is unchanged; only the calibration is.** `modelrisk` imports
+`portfolio.ADJUSTMENTS` rather than reimplementing the tail, concentration and
+gross ramps — two copies of a ramp is how two scores come to disagree about one
+book while both look right. The legacy score is not an input to the new one,
+asserted by a source grep.
+
+**No adjustment reaches the score, and that is a 2.0.0 change.** All three are
+computed and returned as **diagnostics** with `kind="diagnostic"`, `points=0.0`
+and `included=False`; `adjustment_points` is `0.0`. ES95 is Pearson 0.999 with
+volatility, so a tail adjustment on a volatility-calibrated base double-counts
+rather than corrects; concentration is genuinely independent but does not track
+absolute risk — the firm's most aggressive model is its least risk-concentrated,
+so folding it in would push the aggressive book *down*; gross exposure is 1.0 for
+every long-only book.
+
+**Continuous bands add a rule where the instrument had none, and change none it
+had.** The questionnaire is integer-valued and never meets the gaps between its
+ranges; a continuous score does, so the boundaries are the gaps' midpoints
+(12.5, 16.5, 20.5, 25.5). **All 25 integer scores still classify exactly as the
+questionnaire says**, asserted for every one. `model_for_questionnaire` and
+`model_for_score` stay separate functions: a questionnaire score of 12.7 cannot
+exist, and one function would imply the PM's ranges have fractional edges.
+
+**756 is a disclosure standard, not a gate.** `FULL` / `SHORT_HISTORY` /
+`INSUFFICIENT_HISTORY` at 756 and 252. The estimator is well defined at any
+sample above the covariance floor, so `FULL` and `SHORT_HISTORY` use the
+identical equation and the 755 → 756 transition is automatic — no migration, no
+override, no ticker. Below 252 the reading is provisional and says so;
+`ModelScore.authoritative` is how a caller tells.
+
+**History coverage is reported, never priced.** `C_N = min(1, √(N/756))` is the
+reciprocal of how much wider the estimate's standard error is than at full
+history — exact rather than analogical, because relative SE of a volatility
+estimate scales as `1/√N` and the score is a mapping of that estimate. Nothing
+consumes it as a score input: two books with identical economics and very
+different sample lengths produce the identical score. Multiplying would make the
+shorter-history book read as *safer* precisely because Ramos knows less about
+it; a penalty would assert that newness is risk.
+
+**A young holding shortens the common window and is never dropped to lengthen
+it.** Dropping it would measure a different portfolio and report it as this one.
+
+**Model identity is not an input.** `modelrisk.score` takes two payloads and
+nothing else — asserted on the signature rather than on behaviour, because a
+test that compared two identical payloads would pass on an implementation that
+read the model number from somewhere else.
+
+### Two user-facing scores, and why that is safe for now
+
+The legacy card prints `of 99`; the alignment score prints `/ 32`; they carry
+different version stamps. **The swap of the primary client-facing figure is
+deliberately not done**, and not out of caution about the code: 2.0.0 is an
+interim calibration pending the look-through data described above, and promoting
+a number to the primary client-facing score before the final methodology is
+settled would be premature. Neither score is persisted anywhere, so no stored
+1-99 value can be silently reread as an 8-32 one, and no screen or API response
+describes the current figure as PM-aligned, PM-calibrated or final.
+
+### The empirical result, which is a finding rather than a pass
+
+Measured on real stored history through the frozen 2.0.0 ladder, the five RCG
+models score **outside the questionnaire bands their names imply**, and M2 and M3
+inverted relative to the required order. **Nothing was tuned to move them** —
+that is the finding the next round of work exists to resolve, not a defect to
+calibrate away. See [docs/ramos-8-32-risk-score.md](docs/ramos-8-32-risk-score.md)
+for the anchors, the segment slopes and the full model table.
+
+Testing: `... pytest services/analytics/tests/test_model_scale.py -q` (~1 s, no
+DB), `... test_model_risk_api.py -q` (~40 s, needs DB).
 
 
 ---

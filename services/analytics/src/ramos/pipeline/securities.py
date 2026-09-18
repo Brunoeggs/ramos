@@ -7,8 +7,10 @@ whole pipeline is testable by substituting a fake client.
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, timedelta
+from typing import Any
 
 from ramos.marketdata import (
     AdjustmentBasis,
@@ -25,7 +27,13 @@ from ramos.marketdata import (
     parse_splits,
     regular_session_bars,
 )
-from ramos.marketdata.anomalies import BarAnomaly, repair_bars
+from ramos.marketdata.anomalies import (
+    BarAnomaly,
+    SplitCheck,
+    SplitVerdict,
+    reconcile_splits,
+    repair_bars,
+)
 from ramos.marketdata.normalize import parse_day, parse_float
 from ramos.uw import UWClient, UWError, UWNotFound
 
@@ -65,6 +73,12 @@ class SecurityData:
     classification: AdjustmentClassification | None = None
     #: Bars removed as provably bad prints (see marketdata.anomalies).
     anomalies: list[BarAnomaly] = field(default_factory=list)
+    #: One verdict per split record: did the vendor rebase this history or not.
+    #: Carries the repairs that were applied AND the ones refused, because a
+    #: refusal is what quarantines the security rather than repairing it.
+    split_checks: list[SplitCheck] = field(default_factory=list)
+    #: What the paginated history walk retrieved, and whether it finished.
+    history: HistoryFetch | None = None
     sector: Sector = Sector.UNCLASSIFIED
     sector_raw: str | None = None
     name: str | None = None
@@ -100,12 +114,196 @@ class SecurityData:
         return self.classification.basis if self.classification else AdjustmentBasis.UNKNOWN
 
 
+
+
+# ------------------------------------------------------------- deep history
+#
+# The vendor caps a single `/ohlc/1d` response at ~2,500 RAW rows, and it returns
+# up to three rows per calendar day (pre-market, regular, post-market). So one
+# request yields between ~830 and ~2,000 regular sessions depending on how much
+# extended-hours trading the security has -- regardless of `timeframe`. Asking for
+# 20Y and receiving three years is not an error the caller can see.
+#
+# Probed directly: `SHY timeframe=20Y` returns 850 regular bars from 2023-04-28,
+# while `SHY end_date=2023-04-01` returns 2,004 more going back to 2015-04-17. The
+# history exists; one request cannot reach it.
+#
+# So pages walk BACKWARD: each request ends the day before the earliest bar the
+# previous page produced. Three independent stops, because an unbounded loop
+# against a paid API is its own kind of defect:
+#
+#   1. `since` reached          -- the caller has the history it asked for
+#   2. a page adds no new day   -- the vendor has no more, or is repeating itself
+#   3. `max_pages`              -- the backstop, and it is reported when it bites
+#
+# A page that RAISES is not a stop. It ends the walk with `complete=False`, and
+# the caller must not treat the result as a full history: a silently truncated
+# series is exactly the shape of defect that produces a confident wrong number
+# three layers downstream.
+
+#: Never issue more than this many requests for one security. Twelve pages of
+#: ~2,000 sessions is roughly a century -- far past any real history, so reaching
+#: it means something is wrong rather than that the security is old.
+MAX_HISTORY_PAGES = 12
+
+
+@dataclass(frozen=True, slots=True)
+class HistoryFetch:
+    """What a paginated history walk actually managed to retrieve."""
+
+    bars: list[PriceBar]
+    pages: int
+    #: True when the walk ended because the vendor ran out or `since` was reached.
+    complete: bool
+    #: Why it stopped, for the provenance line and for a human reading a log.
+    stopped: str
+    #: Set when a page raised. `complete` is False and this says which page.
+    error: str | None = None
+
+    @property
+    def earliest(self) -> date | None:
+        return self.bars[0].day if self.bars else None
+
+    @property
+    def latest(self) -> date | None:
+        return self.bars[-1].day if self.bars else None
+
+
+def merge_pages(pages: Sequence[Sequence[PriceBar]]) -> list[PriceBar]:
+    """Combine overlapping pages into one ascending series, one bar per day.
+
+    FIRST PAGE WINS on a duplicated day, and the order matters: page 0 is the most
+    recent request, so on the overlap between two pages the newer fetch is kept.
+    That is what stops a backfill from overwriting a corrected recent bar with a
+    staler copy of the same day.
+    """
+    seen: dict[date, PriceBar] = {}
+    for page in pages:
+        for bar in page:
+            if bar.day not in seen:
+                seen[bar.day] = bar
+    return [seen[d] for d in sorted(seen)]
+
+
+#: How far back each `timeframe` unit reaches, in days. Calendar-approximate on
+#: purpose: this decides when to STOP asking for more history, so a month that is
+#: 30 days rather than 31 costs at most one extra page and never truncates a
+#: window the caller asked for.
+_TIMEFRAME_UNIT_DAYS = {"D": 1, "W": 7, "M": 31, "Y": 366}
+
+
+def timeframe_start(timeframe: str, anchor: date) -> date | None:
+    """The oldest day `timeframe` reaches, counting back from `anchor`.
+
+    `None` for anything this cannot read, which is deliberate: an unparseable
+    timeframe must leave the walk exactly as it was rather than inventing a
+    bound and silently truncating a history. `Y` and `M` are rounded UP (366 and
+    31 days) so the implied floor is never tighter than the window requested.
+    """
+    text = (timeframe or "").strip().upper()
+    if len(text) < 2:
+        return None
+    count, unit = text[:-1], text[-1]
+    days = _TIMEFRAME_UNIT_DAYS.get(unit)
+    if days is None or not count.isdigit():
+        return None
+    span = int(count)
+    if span <= 0:
+        return None
+    return anchor - timedelta(days=span * days)
+
+
+def fetch_history(
+    client: Any,
+    ticker: str,
+    *,
+    timeframe: str = "20Y",
+    since: date | None = None,
+    max_pages: int = MAX_HISTORY_PAGES,
+) -> HistoryFetch:
+    """Walk the vendor's daily bars backward until `since`, exhaustion or the cap.
+
+    `client` needs only `daily_ohlc(ticker, timeframe=, end_date=)`, so this is
+    testable against a fake without touching the network.
+
+    **`timeframe` bounds the walk, not just the request.** The vendor caps a
+    response by ROW COUNT and ignores `timeframe` for that purpose, so the walk
+    cannot read "enough" off any single page. Without a floor of its own it kept
+    asking for older data until the vendor ran out or `max_pages` bit — which on
+    the on-demand refresh (`TIMEFRAME = "1Y"`) meant **twelve requests and twelve
+    years** for a security whose caller wanted one. That is a twelvefold vendor
+    spend on the most frequent operation in the application, against a single
+    shared credential, and it silently undid the thing `TIMEFRAME` exists to do:
+    bound the refresh so older verified bars are not re-fetched and rewritten.
+
+    So an absent `since` now takes the floor `timeframe` implies, anchored on the
+    newest bar actually returned rather than on the clock — a stale feed or a
+    machine an hour off must not change how much history is fetched. An explicit
+    `since` still wins outright: it is the caller stating the window directly,
+    and `20Y` deep-history walks are unaffected because their floor is further
+    back than any stored history reaches.
+    """
+    pages: list[list[PriceBar]] = []
+    end_date: str | None = None
+    stopped = "max_pages"
+    error: str | None = None
+    complete = False
+    floor = since
+
+    for page_no in range(max_pages):
+        try:
+            raw = client.daily_ohlc(ticker, timeframe=timeframe, end_date=end_date)
+        except Exception as exc:  # noqa: BLE001 - the reason is carried, not raised
+            error = f"page {page_no + 1} failed: {exc}"
+            stopped = "error"
+            break
+
+        page = sorted(regular_session_bars(raw), key=lambda b: b.day)
+        if not page:
+            stopped = "vendor exhausted" if page_no else "no history"
+            complete = True
+            break
+
+        known = {b.day for p in pages for b in p}
+        if not ({b.day for b in page} - known):
+            # The vendor repeated a page it has already given us. Treat that as
+            # exhaustion rather than looping: asking again cannot help.
+            stopped = "vendor exhausted"
+            complete = True
+            break
+
+        pages.append(page)
+        if floor is None:
+            # Anchored on the newest session the vendor actually returned, which
+            # is page 0's last bar. Computed once, so a later page cannot move
+            # the floor and make the walk longer than it started out.
+            floor = timeframe_start(timeframe, page[-1].day)
+        earliest = page[0].day
+        if floor is not None and earliest <= floor:
+            stopped = "reached requested history"
+            complete = True
+            break
+        end_date = (earliest - timedelta(days=1)).isoformat()
+    else:
+        stopped = "max_pages"
+
+    return HistoryFetch(
+        bars=merge_pages(pages),
+        pages=len(pages),
+        complete=complete,
+        stopped=stopped,
+        error=error,
+    )
+
+
 def load_security(
     client: UWClient,
     ticker: str,
     timeframe: str = "20Y",
     *,
     with_metadata: bool = True,
+    since: date | None = None,
+    max_pages: int = MAX_HISTORY_PAGES,
 ) -> SecurityData:
     """Fetch and prepare one security, classifying its adjustment basis.
 
@@ -114,8 +312,28 @@ def load_security(
     """
     data = SecurityData(ticker=ticker.upper())
 
-    raw_bars = client.daily_ohlc(ticker, timeframe=timeframe)
-    bars = regular_session_bars(raw_bars)
+    history = fetch_history(
+        client, ticker, timeframe=timeframe, since=since, max_pages=max_pages
+    )
+    bars = history.bars
+    data.history = history
+    if history.error:
+        data.errors.append(history.error)
+    if not history.complete:
+        # Said out loud rather than inferred from a bar count. A truncated
+        # history that presents itself as a full one is how a confident wrong
+        # volatility reaches a screen.
+        data.errors.append(
+            f"history incomplete after {history.pages} page(s): {history.stopped}"
+        )
+
+    # Splits are fetched BEFORE the repair sequence because the reconciler below
+    # needs them. They used to be fetched after; nothing else about the order
+    # changed, and no second fetch was introduced.
+    try:
+        data.splits = parse_splits(client.splits(ticker))
+    except UWError as exc:
+        data.errors.append(f"splits unavailable: {exc}")
 
     # Remove provably bad prints before anything is computed. A single bogus bar
     # multiplies cumulative return by its error and dominates every volatility
@@ -125,13 +343,26 @@ def load_security(
         data.errors.append(
             f"bad bar removed {anomaly.day} ({anomaly.kind}): {anomaly.detail}"
         )
+
+    # Then reconcile the series against its own split records. AFTER the bad-bar
+    # repair on purpose: a bogus print sitting next to an effective date would
+    # corrupt the ratio the reconciler reads, and the two checks would fight over
+    # the same bar. Removing provable garbage first gives this a clean boundary.
+    data.bars, data.split_checks = reconcile_splits(data.bars, data.splits)
+    for check in data.split_checks:
+        if check.verdict is SplitVerdict.UNADJUSTED:
+            data.errors.append(
+                f"split rebased {check.effective_date} (factor {check.factor:g}): "
+                f"{check.detail}"
+            )
+        elif check.verdict is SplitVerdict.INDETERMINATE:
+            data.errors.append(
+                f"split unresolved {check.effective_date} "
+                f"(factor {check.factor:g}): {check.detail}"
+            )
+
     if not data.bars:
         data.errors.append("no regular-session bars returned")
-
-    try:
-        data.splits = parse_splits(client.splits(ticker))
-    except UWError as exc:
-        data.errors.append(f"splits unavailable: {exc}")
 
     try:
         data.dividends = parse_dividends(client.dividends(ticker), data.splits)

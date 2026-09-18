@@ -161,6 +161,17 @@ def _in_workspace(model_id: UUID, section: str, render: Callable[[], Any]) -> An
         workspace.leave(token)
 
 
+#: The workspace wrapper, for the one screen that lives outside this module.
+#:
+#: `api/funds.py` renders a fund INSIDE a model, so it needs the same ambient
+#: workspace every delegated section gets -- the rail block, the breadcrumb and
+#: the guaranteed `workspace.leave` on the path that raised. Aliased rather
+#: than made public by renaming, because `_in_workspace` has fifteen call sites
+#: in this file and a rename that missed one would leave a screen drawing
+#: somebody else's model name in the rail.
+in_workspace = _in_workspace
+
+
 def crumb(ws: workspace.Workspace) -> str:
     """`Models / <name> / <section>` in the topbar."""
     item = workspace.item(ws.section)

@@ -23,6 +23,7 @@ from typing import Any
 from ramos.db.repository import (
     flag_anomalies,
     flag_data_quality,
+    flag_split_reconciliation,
     record_classification,
     upsert_corporate_actions,
     upsert_fundamentals,
@@ -50,6 +51,26 @@ ASSET_TYPE = {
     "ADR": "equity",
     "Preferred Stock": "equity",
 }
+
+#: What a security whose type nothing has established is called.
+#:
+#: NOT 'equity', and that default was a real defect with three years of
+#: consequences. The line used to read `ASSET_TYPE.get(data.asset_type or "",
+#: "equity")`, so a vendor that returned no `issue_type` at all produced a
+#: confident 'equity' -- and the three funds the vendor happens to hold no
+#: reference data for were filed as shares. Six gates read `asset_type`, and
+#: every one of them did the wrong thing quietly: no holdings were ever
+#: requested, no expense ratio was ever sought, the funds' assets under
+#: management were eligible to be read as a company's market capitalisation,
+#: and the Stats screen printed "a share has no expense ratio" about an ETF.
+#:
+#: An absence is not an assertion. 'other' is permitted by `sec_asset_type`,
+#: excluded from every equity-only aggregate, and -- the part that makes it a
+#: repair rather than a shrug -- it is what `enrichment.etf.is_fund_candidate`
+#: reads to decide which securities the next master Bloomberg workbook asks
+#: about. So an unclassifiable security is visibly unclassified AND queued for
+#: the one source that can settle it, instead of being silently wrong.
+UNKNOWN_ASSET_TYPE = "other"
 
 
 def _explain(ticker: str, exc: UWError) -> str:
@@ -111,6 +132,7 @@ def onboard_ticker(
     timeframe: str = "20Y",
     listing: dict | None = None,
     classify: bool = True,
+    since: date | None = None,
 ) -> OnboardResult:
     """Fetch, classify and persist one security. Returns a result rather than raising.
 
@@ -132,7 +154,7 @@ def onboard_ticker(
     result = OnboardResult(ticker=ticker.strip().upper())
 
     try:
-        data = load_security(client, result.ticker, timeframe=timeframe)
+        data = load_security(client, result.ticker, timeframe=timeframe, since=since)
     except UWError as exc:
         result.error = _explain(result.ticker, exc)
         return result
@@ -142,7 +164,7 @@ def onboard_ticker(
         return result
 
     listing = listing or {}
-    asset_type = ASSET_TYPE.get(data.asset_type or "", "equity")
+    asset_type = ASSET_TYPE.get(data.asset_type or "", UNKNOWN_ASSET_TYPE)
     sector = data.sector.value if isinstance(data.sector, Sector) else "Unclassified"
 
     security_id = upsert_security(
@@ -207,6 +229,7 @@ def onboard_ticker(
 
     if data.anomalies:
         flag_anomalies(conn, security_id, data.anomalies)
+        flag_split_reconciliation(conn, security_id, data.split_checks)
         result.anomalies = len(data.anomalies)
         result.notes.append(
             f"{len(data.anomalies)} bad bar(s) removed as impossible prints."

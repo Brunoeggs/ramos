@@ -23,6 +23,8 @@ from ramos.db import portfolios as store
 from ramos.db.portfolios import UnknownTickerError
 from ramos.pipeline import enrichment as enrichment_pipeline
 from ramos.pipeline.analytics import analyze_version, result_payload
+from ramos.pipeline.funds import fund_detail as fund_payload
+from ramos.pipeline.modelrisk import for_portfolio as model_risk_for
 from ramos.pipeline.comparison import (
     SubjectNotFound,
     compare_subjects,
@@ -250,6 +252,56 @@ def analytics(
         if result is None:
             raise HTTPException(404, "no such portfolio")
         return result_payload(result, include_series=series)
+
+
+@router.get("/portfolios/{portfolio_id}/model-risk")
+def model_risk(portfolio_id: str, version: int | None = None) -> dict[str, Any]:
+    """The Ramos Portfolio Risk Score on the 8-32 model-alignment axis.
+
+    Separate from `/risk`, which serves Phase 4's full state, because this is
+    one figure with its own scale, its own calibration version and its own
+    history metadata -- and because a caller comparing it against a client's
+    questionnaire score needs those four things and none of the covariance
+    matrix.
+
+    A portfolio that cannot be measured answers **200 with a status**: "this
+    book has no usable risk model" is a result about the book, not a malformed
+    request. Only a portfolio that does not exist is a 404.
+    """
+    with _conn() as conn:
+        result = model_risk_for(conn, portfolio_id, version_no=version)
+        if result is None:
+            raise HTTPException(404, "no such portfolio")
+        return result.as_dict()
+
+
+@router.get("/portfolios/{portfolio_id}/funds/{ticker}")
+def fund_detail(
+    portfolio_id: str, ticker: str, as_of: date | None = None, limit: int = 10
+) -> dict[str, Any]:
+    """One fund a model holds: its composition, its exposures and its fee.
+
+    SCOPED BY THE PORTFOLIO, and the path says so. A
+    `/securities/{ticker}/fund-detail` would be simpler and would let any
+    signed-in caller read the composition of any fund whose ticker they could
+    guess, including funds held only by models their role does not reach --
+    and row-level security would not stop them, because `etf_holding` and
+    `security_fund_profile` are shared reference data with no tenant column.
+
+    So the portfolio carries the authorization it already has: `FORCE` RLS
+    makes another workspace's model not exist, `platform.routes.ACCESS`
+    classifies this route `PORTFOLIO_READ`, and `pipeline.funds` refuses a
+    ticker the model does not hold. Knowing a ticker grants nothing.
+
+    A 404 covers all three refusals. "Not yours", "does not exist" and "that
+    model does not hold that fund" are one answer, or the application is an
+    oracle for which funds exist elsewhere.
+    """
+    with _conn() as conn:
+        payload = fund_payload(conn, portfolio_id, ticker, as_of=as_of, limit=limit)
+        if payload is None:
+            raise HTTPException(404, "Not found.")
+        return payload
 
 
 @router.get("/benchmarks")

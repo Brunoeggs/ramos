@@ -51,8 +51,12 @@ from typing import Any, Mapping, Sequence
 from ramos.config import settings
 from ramos.db import enrichment as store
 from ramos.enrichment import types as et
+from ramos.db import funds as funds_store
+from ramos.db import risk as risk_store
+from ramos.enrichment import etf
 from ramos.enrichment import generation as generation_rules
 from ramos.enrichment import workbook as wb
+from ramos.enrichment.etf import FundField
 from ramos.enrichment.types import Field, Source, Status, Value
 
 log = logging.getLogger(__name__)
@@ -121,6 +125,8 @@ class SyncResult:
     added: tuple[str, ...] = ()
     retired: tuple[str, ...] = ()
     reactivated: tuple[str, ...] = ()
+    #: Securities that got a fund record and a holdings query in this workbook.
+    funds: int = 0
     awaiting_refresh: tuple[str, ...] = ()
     wrote_workbook: bool = False
     path: Path | None = None
@@ -160,6 +166,11 @@ class ImportResult:
     snapshot_id: str | None = None
     generation: int | None = None
     activation_status: str | None = None
+
+    #: What the ETF sheets produced. Its own object rather than six more
+    #: counters on this one, because the two layers fail independently and a
+    #: caller reporting on them has to be able to say which.
+    etf: "EtfImportResult | None" = None
 
 
 # ---------------------------------------------------------------------------
@@ -296,6 +307,35 @@ def _rows_for_workbook(
             )
         )
     return out
+
+
+#: How many separate Bloomberg holdings queries one workbook may carry. Each is
+#: its own sheet and its own spill, and a Refresh All has to finish all of them
+#: before the operator can save. Bounded for the same reason `MAX_UNIVERSE` is:
+#: not because Ramos cannot write more, but because a workbook nobody can
+#: refresh in one sitting is a workbook that never comes back.
+MAX_FUND_QUERIES = 40
+
+
+def _fund_candidates(rows: Sequence[wb.Row]) -> list[wb.Row]:
+    """Which securities get a fund record and a holdings query.
+
+    ACTIVE ONLY, and that is the one judgement in here. A retained row keeps its
+    Universe columns because those were already paid for and cost nothing to
+    carry, but a holdings query is a fresh Bloomberg request every refresh --
+    so a fund that has left every active model stops being asked about, and
+    starts again the moment it returns.
+
+    Everything else is `etf.is_fund_candidate`, which reads `asset_type` and
+    names no ticker. A security typed 'other' is included precisely because
+    nothing authoritative has typed it: that is the state the silent-equity
+    default's repair leaves behind, and it is the state any future security the
+    vendor declines to classify will be in. The set converges by itself -- an
+    'other' Bloomberg calls a share becomes 'equity' on import and drops out of
+    the next generation -- so no list is maintained and no code changes when an
+    ordinary new ETF joins a model.
+    """
+    return [r for r in rows if r.is_active and etf.is_fund_candidate(r.asset_type)]
 
 
 def _preserved(conn: Any, rows: Sequence[wb.Row]) -> dict[tuple[str, Field], Any]:
@@ -545,9 +585,18 @@ def _sync(
         return result
 
     preserved = _preserved(conn, rows)
+    funds = _fund_candidates(rows)
     notes: list[str] = []
     wrote = False
     backup: Path | None = None
+
+    if len(funds) > MAX_FUND_QUERIES:
+        raise SyncRefused(
+            f"{len(funds)} securities need a Bloomberg holdings query and the "
+            f"workbook is bounded at {MAX_FUND_QUERIES}. Each one is a separate "
+            "BQL spill on its own sheet, and a Refresh All has to complete all "
+            "of them in one sitting."
+        )
 
     try:
         book = wb.build(
@@ -556,6 +605,7 @@ def _sync(
             generated_at=started,
             fingerprint=fingerprint,
             preserved=preserved,
+            funds=funds,
             # The stamp that ties a returning refresh to an issued generation.
             # Written into the Control sheet, read back by the importer, and
             # checked against what this server issued -- rules 1 and 3.
@@ -588,6 +638,7 @@ def _sync(
         added=added,
         retired=retired,
         reactivated=reactivated,
+        funds=len(funds),
         awaiting_refresh=awaiting,
         wrote_workbook=wrote,
         path=path,
@@ -917,6 +968,45 @@ def import_workbook(
             (reading.ticker, reading.field.label, reading.error or "unreadable")
         )
 
+    # ---- The ETF layer: ETF_Master and every _BQL_ sheet.
+    #
+    # After the advisor fields and before the freshness recompute, and it
+    # cannot raise: every write inside it is its own savepoint, so a fund whose
+    # holdings could not be stored costs that fund's holdings and nothing else.
+    # Placed here rather than inside the loop above because it reads DIFFERENT
+    # SHEETS and writes DIFFERENT TABLES -- interleaving them would make one
+    # failure's blast radius the union of both.
+    etf_result = _import_etf_layer(conn, read)
+    notes_etf = list(etf_result.notes)
+    for ticker, problem in etf_result.problems:
+        failures.append((ticker, "ETF", problem))
+    if etf_result.reclassified:
+        notes_etf.append(
+            "Bloomberg settled the security type of "
+            + ", ".join(
+                f"{t} ({was} -> {now_})" for t, was, now_ in etf_result.reclassified
+            )
+            + "."
+        )
+    for dispute in etf_result.disputes:
+        # Both vendors answered and they disagree. Named, and NOT resolved --
+        # `apply_classification` refuses to overrule a stored `issue_type`, and
+        # this is what stops that refusal from being silent.
+        notes_etf.append(
+            f"{dispute['ticker']}: Bloomberg says {dispute['bloomberg']}, the "
+            f"market-data vendor says {dispute['issue_type']} "
+            f"(stored as {dispute['stored']}). Left as stored."
+        )
+    if etf_result.snapshots:
+        notes_etf.append(
+            "Fund composition stored for "
+            + ", ".join(
+                f"{t} as of {d} ({n} constituents)"
+                for t, d, n in etf_result.snapshots
+            )
+            + "."
+        )
+
     try:
         # Its own savepoint. Every value above is already stored, and `session()`
         # rolls the whole transaction back on any exception -- so an unguarded
@@ -953,9 +1043,14 @@ def import_workbook(
         )
 
     failures.extend(rejected)
+    notes.extend(notes_etf)
     status = "ok" if ok and not failures else ("partial" if ok else "failed")
     if not ok and not failures:
-        status = "nothing"
+        # No advisor value moved. The ETF layer may still have: a workbook whose
+        # Universe columns were all already current and whose fund sheets were
+        # freshly refreshed is an ordinary and successful import, and calling it
+        # "nothing" would tell the operator their Refresh All had not landed.
+        status = "ok" if etf_result.touched else "nothing"
 
     # ---- Activate a snapshot from exactly the values just validated.
     #
@@ -1018,11 +1113,306 @@ def import_workbook(
         snapshot_id=None if activation is None else activation.snapshot_id,
         generation=None if activation is None else activation.generation,
         activation_status=None if activation is None else activation.status,
+        etf=etf_result,
     )
     _log_import(
         conn, user_id=user_id, result=result, started_at=started, trigger=trigger
     )
     return result
+
+
+
+# ---------------------------------------------------------------------------
+# The ETF layer of an import
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class EtfImportResult:
+    """What the ETF sheets of one workbook produced.
+
+    Counted per concern rather than per cell, because the concerns fail
+    independently and the operator's question is which of them worked.
+    """
+
+    funds_read: int = 0
+    profiles: int = 0
+    expense_ratios: int = 0
+    reclassified: tuple[tuple[str, str, str], ...] = ()
+    disputes: tuple[Mapping[str, str], ...] = ()
+    snapshots: tuple[tuple[str, date, int], ...] = ()
+    constituents: int = 0
+    problems: tuple[tuple[str, str], ...] = ()
+    notes: tuple[str, ...] = ()
+
+    @property
+    def touched(self) -> bool:
+        return bool(
+            self.profiles or self.expense_ratios or self.reclassified or self.snapshots
+        )
+
+
+def _request_id(read: wb.Read) -> str:
+    """A stable name for the workbook this import came from.
+
+    Generation and universe hash, because together they are already the thing
+    that identifies a workbook to this system -- the pair the activation rules
+    check, recorded on the Control sheet, and the only identity a returning
+    file carries that Ramos itself issued. A uuid minted at import time would
+    name the *import*, which is what `imported_at` already does.
+    """
+    generation = read.universe_generation
+    digest = (read.universe_hash or read.fingerprint or "unknown")[:12]
+    return f"g{generation}-{digest}" if generation else f"g?-{digest}"
+
+
+def _import_etf_layer(conn: Any, read: wb.Read) -> EtfImportResult:
+    """Persist `ETF_Master` and every `_BQL_` sheet. Never raises.
+
+    THE FAILURE RULE, and it is §25's: every write is its own savepoint, keyed
+    on one fund and one concern. A fund whose holdings query came back empty
+    keeps the expense ratio the same workbook just gave it; a fund whose
+    profile could not be written does not stop the fund after it; and nothing
+    here can abort the transaction that has already stored twelve columns of
+    advisor enrichment for twenty-four securities.
+
+    The order within a fund is profile, fee, classification, holdings, and it
+    is not arbitrary. Classification comes after the profile because the
+    profile is the evidence for it, and holdings come last because they are the
+    only part that can be large and the only part whose absence is ordinary.
+    """
+    request = _request_id(read)
+    profiles = 0
+    fees = 0
+    reclassified: list[tuple[str, str, str]] = []
+    proposed: dict[str, str] = {}
+    problems: list[tuple[str, str]] = []
+    notes: list[str] = []
+
+    # ---- ETF_Master, one fund at a time.
+    by_fund: dict[str, dict[FundField, wb.FundReading]] = {}
+    ids: dict[str, str] = {}
+    for reading in read.fund_readings:
+        by_fund.setdefault(reading.ticker, {})[reading.field] = reading
+        ids[reading.ticker] = reading.security_id
+
+    for ticker, cells in sorted(by_fund.items()):
+        security_id = ids[ticker]
+        values: dict[str, Any] = {}
+
+        for field, reading in cells.items():
+            if not reading.ok:
+                continue
+            column = _PROFILE_COLUMN.get(field)
+            if column is None:
+                continue
+            coerced = _profile_value(field, reading.value)
+            if coerced is not None:
+                values[column] = coerced
+
+        if values:
+            try:
+                with conn.transaction():
+                    profiles += funds_store.upsert_fund_profile(
+                        conn, security_id, values, request_id=request
+                    )
+            except Exception as exc:  # noqa: BLE001 - one fund, never the file
+                log.warning("enrichment: %s fund profile not stored: %s", ticker, exc)
+                problems.append((ticker, f"fund record not stored: {exc}"))
+
+        # ---- the fee. Its own savepoint, so a refused unit does not cost the
+        # profile that was just written.
+        fee_cell = cells.get(FundField.EXPENSE_RATIO)
+        if fee_cell is not None and fee_cell.ok:
+            try:
+                fraction = etf.expense_ratio_fraction(fee_cell.value)
+            except etf.UnitError as exc:
+                problems.append((ticker, str(exc)))
+            else:
+                if fraction is not None:
+                    try:
+                        with conn.transaction():
+                            funds_store.record_expense_ratio(
+                                conn, security_id, fraction, request_id=request
+                            )
+                        fees += 1
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning(
+                            "enrichment: %s expense ratio not stored: %s", ticker, exc
+                        )
+                        problems.append((ticker, f"expense ratio not stored: {exc}"))
+
+        # ---- the classification. What this whole sheet exists for.
+        decided = etf.asset_type_for(
+            fund_type=_raw(cells.get(FundField.FUND_TYPE)),
+            security_type2=_raw(cells.get(FundField.SECURITY_TYPE2)),
+            security_type=_raw(cells.get(FundField.SECURITY_TYPE)),
+        )
+        if decided is not None:
+            proposed[ticker] = decided
+            try:
+                with conn.transaction():
+                    before = funds_store.apply_classification(
+                        conn, security_id, decided
+                    )
+            except Exception as exc:  # noqa: BLE001
+                log.warning("enrichment: %s not reclassified: %s", ticker, exc)
+                problems.append((ticker, f"classification not applied: {exc}"))
+            else:
+                if before is not None:
+                    reclassified.append((ticker, before, decided))
+
+    # A disagreement between two vendors that BOTH answered is reported and not
+    # resolved. `apply_classification` already refuses to overrule a stored
+    # `issue_type`; this is what makes that refusal visible instead of silent.
+    try:
+        disputes = tuple(funds_store.classification_disputes(conn, proposed))
+    except Exception as exc:  # noqa: BLE001
+        log.warning("enrichment: classification disputes not read: %s", exc)
+        disputes = ()
+
+    # ---- the holdings sheets.
+    snapshots: list[tuple[str, date, int]] = []
+    constituents = 0
+    for sheet in read.holdings:
+        if sheet.uncalculated:
+            # Exactly what every helper sheet looks like before the first
+            # Refresh All. Counted in the note below rather than reported as a
+            # Bloomberg failure, for the same reason an uncalculated Universe
+            # cell is.
+            continue
+        if sheet.problem is not None:
+            problems.append((sheet.ticker, sheet.problem))
+            continue
+        if sheet.unmatched_headers:
+            notes.append(
+                f"{sheet.ticker}: the holdings result carried column(s) Ramos "
+                f"has no name for and did not store: "
+                f"{', '.join(sheet.unmatched_headers[:6])}."
+            )
+
+        security_id = ids.get(sheet.ticker)
+        if security_id is None:
+            security_id = _security_id_for(conn, sheet.ticker)
+        if security_id is None:
+            problems.append(
+                (sheet.ticker, "no security in this workspace carries this ticker")
+            )
+            continue
+
+        audit = etf.audit_weights(sheet.rows)
+        for problem in audit.problems:
+            # Reported, never repaired. Renormalising to 100% would assert that
+            # whatever is missing resembles what is present, which is the claim
+            # `etf_holding_summary.residual_weight` exists to avoid making.
+            problems.append((sheet.ticker, problem))
+
+        if sheet.requested_as_of and sheet.as_of != sheet.requested_as_of:
+            notes.append(
+                f"{sheet.ticker}: a snapshot was requested for "
+                f"{sheet.requested_as_of} and Bloomberg reported "
+                f"{sheet.as_of}. Stored under the date Bloomberg reported."
+            )
+
+        try:
+            with conn.transaction():
+                written = risk_store.upsert_bloomberg_holdings(
+                    conn,
+                    security_id,
+                    as_of=sheet.as_of,
+                    rows=sheet.rows,
+                    disclosed_weight=audit.total,
+                    reported_count=len(sheet.rows),
+                    request_id=request,
+                )
+        except Exception as exc:  # noqa: BLE001 - one fund, never the file
+            log.warning("enrichment: %s holdings not stored: %s", sheet.ticker, exc)
+            problems.append((sheet.ticker, f"holdings not stored: {exc}"))
+            continue
+        if written:
+            snapshots.append((sheet.ticker, sheet.as_of, written))
+            constituents += written
+
+    waiting = sum(1 for s in read.holdings if s.uncalculated)
+    if waiting:
+        notes.append(
+            f"{waiting} holdings quer{'y' if waiting == 1 else 'ies'} "
+            "had never been calculated. Open the workbook, Refresh All, wait "
+            "for every _BQL_ sheet to fill, and save."
+        )
+
+    return EtfImportResult(
+        funds_read=len(by_fund),
+        profiles=profiles,
+        expense_ratios=fees,
+        reclassified=tuple(reclassified),
+        disputes=disputes,
+        snapshots=tuple(snapshots),
+        constituents=constituents,
+        problems=tuple(problems),
+        notes=tuple(notes),
+    )
+
+
+#: `FundField` -> the `security_fund_profile` column it lands in. The expense
+#: ratio is deliberately absent: it goes to `security.expense_ratio`, the one
+#: column every existing consumer already reads, through
+#: `funds.record_expense_ratio`. A second copy in this table would make "the
+#: expense ratio" a question with two answers.
+_PROFILE_COLUMN: dict[FundField, str] = {
+    FundField.FUND_TYPE: "fund_type",
+    FundField.SECURITY_TYPE: "security_type",
+    FundField.SECURITY_TYPE2: "security_type2",
+    FundField.MARKET_SECTOR: "market_sector",
+    FundField.BLOOMBERG_NAME: "bloomberg_name",
+    FundField.ID_BB_UNIQUE: "id_bb_unique",
+    FundField.ID_BB: "id_bb",
+    FundField.INCEPTION_DATE: "inception_date",
+    FundField.CURRENCY: "currency",
+    FundField.EXCHANGE: "exchange",
+    FundField.ASSET_CLASS_FOCUS: "asset_class_focus",
+    FundField.STRATEGY: "strategy",
+    FundField.TOTAL_ASSETS: "total_assets",
+}
+
+
+def _raw(reading: wb.FundReading | None) -> Any:
+    """A reading's value, or `None` for anything that is not one.
+
+    An errored cell hands back `None` here rather than its sentinel text, which
+    is what keeps `#N/A Field Not Applicable` on FUND_TYP out of
+    `asset_type_for` as a *string*. It still reaches the classifier as an
+    absence, which is the correct reading of it: Bloomberg holds the field and
+    this security is not a fund.
+    """
+    return reading.value if reading is not None and reading.ok else None
+
+
+def _profile_value(field: FundField, raw: Any) -> Any:
+    """Coerce one `ETF_Master` cell for its column's type."""
+    if field is FundField.INCEPTION_DATE:
+        return etf.as_date(raw)
+    if field is FundField.TOTAL_ASSETS:
+        try:
+            return float(str(raw).replace(",", ""))
+        except (TypeError, ValueError):
+            return None
+    text = str(raw).strip()
+    return text or None
+
+
+def _security_id_for(conn: Any, ticker: str) -> str | None:
+    """One ticker's security id.
+
+    Only reached for a helper sheet whose fund has no `ETF_Master` row -- the
+    operator deleted the row, or edited the sheet. Looked up rather than
+    refused, because the holdings are real either way and the sheet name is the
+    identifier the whole helper design rests on.
+    """
+    row = conn.execute(
+        "SELECT id FROM security WHERE ticker = %s", (ticker.upper(),)
+    ).fetchone()
+    return None if row is None else str(row[0])
 
 
 #: The four operational states of the enrichment bridge, and the one that was

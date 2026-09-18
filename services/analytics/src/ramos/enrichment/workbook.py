@@ -46,10 +46,12 @@ import logging
 import os
 import shutil
 from dataclasses import dataclass, field as dc_field
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
+from ramos.enrichment import etf
+from ramos.enrichment.etf import FundField, HoldingColumn
 from ramos.enrichment.types import (
     Field,
     Rejected,
@@ -117,6 +119,13 @@ CONTROL_CELLS: dict[str, str] = {
     # makes the pair an identity.
     "universe_generation": "B11",
     "universe_hash": "B12",
+    # Layout 4. How many fund candidates this workbook asked Bloomberg about,
+    # and which families of enrichment it requested. The second is what lets a
+    # returning file say what it was *for* rather than leaving the importer to
+    # infer it from which sheets happen to be present -- a file whose ETF
+    # sheets were deleted and one that never had any are otherwise identical.
+    "etf_candidates": "B13",
+    "categories": "B14",
 }
 
 #: Bumped when the workbook's layout changes in a way that would make an older
@@ -136,7 +145,16 @@ CONTROL_CELLS: dict[str, str] = {
 #: establish which universe it belongs to is exactly what the state machine
 #: refuses. The bump forces one rewrite per workspace, which is what
 #: `_workbook_layout_is_old` exists for.
-SCHEMA_VERSION = 3
+#:
+#: **4** adds the ETF layer: an `ETF_Master` sheet carrying Bloomberg's own
+#: fund reference data and -- the part that matters most -- its
+#: classification, and one `_BQL_<TICKER>` sheet per fund candidate holding
+#: that fund's whole composition. A version 3 file has neither, and reading
+#: one under this layout would report every fund as unclassified rather than
+#: as un-asked. Two Control cells move with it (`etf_candidates`,
+#: `categories`), which is exactly the kind of change
+#: `layout_fingerprint` was extended to be able to see.
+SCHEMA_VERSION = 4
 
 
 def stamped_version(path: Path) -> int | None:
@@ -195,6 +213,23 @@ def layout_fingerprint() -> str:
     parts += [c for _, c, _ in FIXED_COLUMNS]
     parts += [f"{f.value}:{col}:{kept}" for f, col, kept in _field_columns()]
     parts += [f"{name}@{cell}" for name, cell in sorted(CONTROL_CELLS.items())]
+
+    # THE ETF LAYER IS PART OF THE LAYOUT TOO, for exactly the reason the
+    # Control sheet is. `ETF_Master`'s columns come from `FundField`'s
+    # declaration order, and the helper sheets' contract is their name prefix,
+    # their anchor and the expression list behind `holdings_formula` -- change
+    # any of those without bumping `SCHEMA_VERSION` and a version-4 file would
+    # pass the version check and then be read under a different column map.
+    #
+    # The holdings expression list is included as the FORMULA ITSELF rather
+    # than as a column count. A reordered expression list produces an identical
+    # count and a different result, and the importer matches headers by name
+    # precisely because Bloomberg may reorder -- so the count proves nothing
+    # and the text proves what was asked for.
+    parts += [MASTER_SHEET, HELPER_PREFIX, HELPER_ANCHOR, str(MASTER_FIRST_ROW)]
+    parts += [c for _, c, _ in MASTER_FIXED]
+    parts += [f"{f.value}:{col}" for f, col in _master_columns()]
+    parts.append(etf.holdings_formula("TICKER"))
     return "|".join(parts)
 
 
@@ -318,9 +353,25 @@ class Read:
     unknown_tickers: tuple[str, ...] = ()
     notes: tuple[str, ...] = ()
 
+    #: How many fund candidates the workbook was built to ask about, as the
+    #: Control sheet recorded it. Compared against what `ETF_Master` actually
+    #: carries, so a sheet somebody truncated is visible.
+    etf_candidates: int | None = None
+    #: What the workbook was built to request. Data, not a promise: a category
+    #: named here whose sheets are absent is reported.
+    categories: tuple[str, ...] = ()
+
+    fund_readings: tuple["FundReading", ...] = ()
+    holdings: tuple["HoldingsSheet", ...] = ()
+    unknown_fund_tickers: tuple[str, ...] = ()
+
     @property
     def rows(self) -> int:
         return len({r.security_id for r in self.readings})
+
+    @property
+    def funds(self) -> int:
+        return len({r.security_id for r in self.fund_readings})
 
 
 @dataclass(frozen=True, slots=True)
@@ -376,6 +427,8 @@ def build(
     windows: Windows | None = None,
     universe_generation: int | None = None,
     universe_hash: str | None = None,
+    funds: Sequence[Row] = (),
+    history: Mapping[str, Sequence[date]] | None = None,
 ) -> Any:
     """Build the workbook in memory, formulas and all.
 
@@ -402,6 +455,13 @@ def build(
     openpyxl = _openpyxl()
     wb = openpyxl.Workbook()
 
+    funds = tuple(funds)
+    categories = ["universe"]
+    if funds:
+        categories += ["etf_master", "etf_holdings"]
+    if history:
+        categories.append("etf_holdings_history")
+
     control = wb.active
     control.title = CONTROL_SHEET
     _write_control(
@@ -413,6 +473,8 @@ def build(
         active=sum(1 for r in rows if r.is_active),
         universe_generation=universe_generation,
         universe_hash=universe_hash,
+        etf_candidates=len(funds),
+        categories=categories,
     )
 
     sheet = wb.create_sheet(UNIVERSE_SHEET)
@@ -422,6 +484,14 @@ def build(
         preserved or {},
         windows or windows_for(generated_at.date()),
     )
+
+    # The ETF layer. Always created, even with no candidates: a sheet that is
+    # present and empty says "Ramos asked and this workspace holds no funds",
+    # and an absent sheet says nothing at all -- `_validate` and `read` both
+    # require it, so a workbook that lost it during editing is refused rather
+    # than read as a fund-free workspace.
+    _write_etf_master(wb.create_sheet(MASTER_SHEET), funds)
+    _write_helper_sheets(wb, funds, history or {})
     return wb
 
 
@@ -435,6 +505,8 @@ def _write_control(
     active: int,
     universe_generation: int | None = None,
     universe_hash: str | None = None,
+    etf_candidates: int = 0,
+    categories: Sequence[str] = (),
 ) -> None:
     """Write the provenance sheet.
 
@@ -480,7 +552,21 @@ def _write_control(
     ws[CONTROL_CELLS["universe_hash"]] = universe_hash or ""
     ws[CONTROL_CELLS["universe_hash"]].number_format = "@"
 
-    ws["A12"] = "How to use this workbook"
+    # THE LABEL AT A12 USED TO BE OVERWRITTEN HERE, and that was a real defect
+    # shipped with layout 3: `ws["A12"] = "How to use this workbook"` followed
+    # the hash four lines later, so the operator's workbook carried a 32-
+    # character hash in B12 under a heading that read "How to use this
+    # workbook". The value was never wrong; the sheet simply stopped saying
+    # what it was. The instructions start below the stamps now, and
+    # `layout_fingerprint` covers the Control cells so a future collision moves
+    # the fingerprint rather than passing unnoticed.
+    ws["A13"] = "Fund candidates in this workbook"
+    ws[CONTROL_CELLS["etf_candidates"]] = etf_candidates
+    ws["A14"] = "Enrichment requested"
+    ws[CONTROL_CELLS["categories"]] = ",".join(categories)
+    ws[CONTROL_CELLS["categories"]].number_format = "@"
+
+    ws["A16"] = "How to use this workbook"
     for i, line in enumerate(
         (
             "1. Open it in Excel with the Bloomberg add-in loaded.",
@@ -494,8 +580,15 @@ def _write_control(
             "It never deletes a row and never overwrites a value that imported "
             "successfully, so anything already gathered survives a rebuild.",
             "Do not rename the sheets or move the cells in column B above.",
+            "",
+            "The ETF_Master sheet and every _BQL_ sheet are generated. Ramos "
+            "rebuilds them from the models; do not edit or delete them.",
+            "Each _BQL_ sheet holds ONE Bloomberg holdings query, because "
+            "holdings() accepts one fund per query. The result spills down and "
+            "right from cell A1 and the rest of the sheet is deliberately empty "
+            "so it has room to grow.",
         ),
-        start=13,
+        start=17,
     ):
         ws[f"A{i}"] = line
 
@@ -574,6 +667,410 @@ def _write_universe(
                 held.number_format = f.spec.number_format
 
     ws.freeze_panes = f"C{FIRST_ROW}"
+
+
+
+# ---------------------------------------------------------------------------
+# The ETF layer (layout 4)
+# ---------------------------------------------------------------------------
+
+#: The fund reference sheet, and the prefix of the per-fund query sheets. Both
+#: are `enrichment.etf`'s to name, because that module is where the contract
+#: lives and this one only turns it into cells.
+MASTER_SHEET = etf.MASTER_SHEET
+HELPER_PREFIX = etf.HELPER_PREFIX
+
+#: Fixed columns on `ETF_Master`, before the Bloomberg block.
+MASTER_FIXED: tuple[tuple[str, str, float], ...] = (
+    ("A", "Security ID", 38.0),
+    ("B", "Ticker", 12.0),
+    ("C", "Name", 34.0),
+    ("D", "Ramos Type", 12.0),
+)
+
+#: First Bloomberg column on `ETF_Master`. Column E.
+MASTER_FIRST_FIELD_COLUMN = 5
+
+#: `ETF_Master` shares the Universe's two-row heading so an operator moving
+#: between the sheets is not reading row 2 on one and row 3 on the other.
+MASTER_FIRST_ROW = FIRST_ROW
+
+#: Where a helper sheet's holdings query is anchored. A1, and nothing else is
+#: written to the sheet at all.
+#:
+#: THIS IS THE WHOLE COLLISION ARGUMENT. A BQL holdings result is a spill whose
+#: height is the number of constituents and whose width is Bloomberg's choice,
+#: and neither is known when the workbook is written. Reserving a block would
+#: mean guessing both, and a fund that outgrew its block would push a `#SPILL!`
+#: into a sheet that had looked fine for months. Giving each query an otherwise
+#: EMPTY SHEET removes the guess: the only thing it can collide with is
+#: nothing, for any number of constituents and any number of columns.
+#:
+#: It is also why there is no per-fund label, no title row and no notes cell on
+#: these sheets. The fund is identified by the sheet NAME, which cannot be
+#: overwritten by a spill.
+HELPER_ANCHOR = "A1"
+
+#: Helper sheets ship VISIBLE on the first version-4 workbook, deliberately.
+#:
+#: Hiding them is the right end state -- and the operator has no reason to read
+#: them. But the one thing about this layout that has not been through a
+#: Bloomberg terminal is whether a spilling BQL refreshes and caches its result
+#: the way the scalar BQL in column X of the Universe sheet has done since
+#: layout 2. Hiding a sheet is a variable this codebase cannot test, and
+#: stacking it on top of the variable that actually needs testing would make a
+#: failed first refresh ambiguous between the two.
+#:
+#: Flip to True once a real Refresh All has confirmed the spill.
+HELPER_SHEETS_HIDDEN = False
+
+
+def _master_columns() -> tuple[tuple[FundField, str], ...]:
+    """`(field, column)` for every `ETF_Master` Bloomberg column.
+
+    One column per field, and no "last imported" companion -- which is the one
+    place this sheet departs from the Universe and is worth saying why. The
+    Universe's preserved block exists because those twelve values are what the
+    client workbook quotes and because the operator reads coverage off the
+    sheet. Fund reference data is read off the Enrichment admin screen from
+    `security_fund_profile`, so a second copy in fourteen more spreadsheet
+    columns would double the width of the sheet without answering a question
+    anybody asks of it. Nothing is lost in a rebuild either way: the database
+    keeps the value, and a rebuild only replaces formulas.
+    """
+    openpyxl = _openpyxl()
+    letter = openpyxl.utils.get_column_letter
+    return tuple(
+        (f, letter(MASTER_FIRST_FIELD_COLUMN + i)) for i, f in enumerate(FundField)
+    )
+
+
+def _write_etf_master(ws: Any, funds: Sequence[Row]) -> None:
+    for column, heading, width in MASTER_FIXED:
+        ws[f"{column}1"] = heading
+        ws.column_dimensions[column].width = width
+
+    for field, column in _master_columns():
+        ws[f"{column}1"] = field.label
+        ws.column_dimensions[column].width = field.spec.width
+
+    for offset, row in enumerate(funds):
+        r = MASTER_FIRST_ROW + offset
+        ws[f"A{r}"] = row.security_id
+        ws[f"B{r}"] = row.ticker
+        ws[f"C{r}"] = row.name or ""
+        # What Ramos believes today, so the operator can see what Bloomberg is
+        # about to correct. Never read back on import: the whole point of the
+        # sheet is that Bloomberg's answer decides.
+        ws[f"D{r}"] = row.asset_type or ""
+        for field, column in _master_columns():
+            cell = ws[f"{column}{r}"]
+            cell.value = etf.master_formula(field, f"B{r}")
+            cell.number_format = field.spec.number_format
+
+    ws.freeze_panes = f"C{MASTER_FIRST_ROW}"
+
+
+def _write_helper_sheets(
+    wb: Any,
+    funds: Sequence[Row],
+    history: Mapping[str, Sequence[date]],
+) -> list[str]:
+    """One sheet per fund query. Returns the sheet names, in creation order.
+
+    A name collision is refused rather than resolved. Excel caps a sheet name at
+    31 characters, so two long tickers sharing a prefix would truncate to one
+    name -- and openpyxl's `create_sheet` silently appends a suffix, which would
+    hand the importer a sheet whose name no longer names its fund. Two funds,
+    one sheet, and the second one's composition filed under the first is exactly
+    the silent wrong answer this codebase refuses elsewhere.
+    """
+    names: list[str] = []
+    taken: dict[str, str] = {}
+
+    def add(label: str, sheet_name: str, formula: str) -> None:
+        clash = taken.get(sheet_name)
+        if clash is not None:
+            raise WorkbookUnreadable(
+                f"{label} and {clash} both need the helper sheet "
+                f"{sheet_name!r}. Ramos will not file one fund's holdings "
+                "under another's name."
+            )
+        taken[sheet_name] = label
+        sheet = wb.create_sheet(sheet_name)
+        sheet[HELPER_ANCHOR] = formula
+        sheet.column_dimensions["A"].width = 30.0
+        sheet.column_dimensions["B"].width = 44.0
+        if HELPER_SHEETS_HIDDEN:
+            sheet.sheet_state = "hidden"
+        names.append(sheet_name)
+
+    for row in funds:
+        add(
+            row.ticker,
+            etf.helper_sheet_name(row.ticker),
+            etf.holdings_formula(row.ticker),
+        )
+        for day in history.get(row.ticker.upper(), ()):
+            add(
+                f"{row.ticker}@{day.isoformat()}",
+                etf.helper_sheet_name(f"{row.ticker}_{day:%Y%m%d}"),
+                etf.holdings_formula(row.ticker, as_of=day),
+            )
+    return names
+
+
+@dataclass(frozen=True, slots=True)
+class FundReading:
+    """One `ETF_Master` cell, read back. The fund-side twin of `CellReading`."""
+
+    ticker: str
+    security_id: str
+    field: FundField
+    value: Any
+    error: str | None = None
+    uncalculated: bool = False
+    definitive: bool = False
+
+    @property
+    def ok(self) -> bool:
+        return self.error is None and not self.uncalculated and self.value is not None
+
+
+@dataclass(frozen=True, slots=True)
+class HoldingsSheet:
+    """One fund's composition as the workbook returned it.
+
+    `rows` is empty and `problem` is set for every way this can fail, and the
+    two are never both meaningful: a sheet that could not be read has no rows,
+    and a sheet that was read reports its problems through `WeightAudit`
+    instead. Keeping them apart is what stops "Bloomberg returned nothing" and
+    "Bloomberg returned something Ramos could not parse" from arriving as the
+    same state.
+    """
+
+    sheet: str
+    ticker: str
+    as_of: date | None = None
+    rows: tuple[etf.HoldingRow, ...] = ()
+    problem: str | None = None
+    uncalculated: bool = False
+    unmatched_headers: tuple[str, ...] = ()
+    requested_as_of: date | None = None
+
+    @property
+    def ok(self) -> bool:
+        return self.problem is None and not self.uncalculated and bool(self.rows)
+
+
+def _read_etf_master(
+    formula_sheet: Any, value_sheet: Any, known: Mapping[str, str]
+) -> tuple[tuple[FundReading, ...], tuple[str, ...]]:
+    readings: list[FundReading] = []
+    unknown: list[str] = []
+    columns = _master_columns()
+    recognised = set(known.values())
+
+    for r in range(MASTER_FIRST_ROW, (value_sheet.max_row or MASTER_FIRST_ROW) + 1):
+        ticker = _as_text(value_sheet[f"B{r}"].value)
+        if not ticker:
+            continue
+        ticker = ticker.upper()
+        stated = _as_text(value_sheet[f"A{r}"].value)
+        live = known.get(ticker)
+        # Same identity rule as the Universe sheet, and deliberately the same
+        # order: the database wins, because the ticker is what the formula was
+        # actually asked about.
+        if live is not None:
+            security_id = live
+        elif stated and (not known or stated in recognised):
+            security_id = stated
+        else:
+            unknown.append(ticker)
+            continue
+
+        for field, column in columns:
+            value, error, uncalculated, definitive = _classify(
+                formula_sheet[f"{column}{r}"], value_sheet[f"{column}{r}"]
+            )
+            readings.append(
+                FundReading(
+                    ticker=ticker,
+                    security_id=security_id,
+                    field=field,
+                    value=value,
+                    error=error,
+                    uncalculated=uncalculated,
+                    definitive=definitive,
+                )
+            )
+    return tuple(readings), tuple(unknown)
+
+
+def helper_sheets(book: Any) -> list[str]:
+    """Every helper sheet in a workbook, in the order the file carries them."""
+    return [n for n in book.sheetnames if n.startswith(HELPER_PREFIX)]
+
+
+def _read_helper_sheet(
+    formula_book: Any, value_book: Any, sheet_name: str
+) -> HoldingsSheet:
+    """One `_BQL_` sheet as a parsed composition.
+
+    The ticker comes from the SHEET NAME, which is the only identifier on the
+    sheet and the only one a spill cannot overwrite. A name carrying a date
+    suffix is a historical request and is parsed back out, so a snapshot
+    Bloomberg dated differently from what was asked for stays visible as a
+    disagreement rather than being filed silently under the requested date.
+    """
+    ticker, requested = _helper_identity(sheet_name)
+    values = value_book[sheet_name]
+    formulas = formula_book[sheet_name]
+
+    anchor = values[HELPER_ANCHOR]
+    anchor_value = anchor.value
+    anchor_formula = formulas[HELPER_ANCHOR].value
+    has_formula = isinstance(anchor_formula, str) and anchor_formula.startswith("=")
+
+    def refuse(problem: str, **kw: Any) -> HoldingsSheet:
+        return HoldingsSheet(
+            sheet=sheet_name, ticker=ticker, requested_as_of=requested,
+            problem=problem, **kw
+        )
+
+    if getattr(anchor, "data_type", None) == "e":
+        return refuse(f"the holdings query returned {anchor_value}")
+    if anchor_value is None:
+        if has_formula:
+            return refuse(
+                "the holdings query has never been calculated", uncalculated=True
+            )
+        return refuse("the sheet is empty and carries no holdings query")
+    if isinstance(anchor_value, str):
+        text = anchor_value.strip()
+        if text.startswith(("=", "_xll.")):
+            return refuse(
+                "the holdings query was saved as text, never calculated",
+                uncalculated=True,
+            )
+        reason = sentinel_reason(text)
+        if reason is not None:
+            return refuse(reason)
+
+    grid = [
+        [c.value for c in row]
+        for row in values.iter_rows(min_row=1, max_row=values.max_row or 1)
+    ]
+    if not grid:
+        return refuse("the holdings query returned no rows")
+
+    columns, unmatched, missing = etf.match_headers(grid[0])
+    if missing:
+        carried = [str(h) for h in grid[0] if h is not None]
+        return refuse(
+            "the holdings result is missing required column(s): "
+            + ", ".join(c.spec.label for c in missing)
+            + f"; it carried {carried}",
+            unmatched_headers=unmatched,
+        )
+
+    rows: list[etf.HoldingRow] = []
+    dates: list[date] = []
+    date_index = columns.get(HoldingColumn.REPORT_DATE)
+    for i, cells in enumerate(grid[1:], start=1):
+        parsed = etf.parse_row(cells, columns, index=i)
+        if parsed is None:
+            continue
+        rows.append(parsed)
+        if date_index is not None and date_index < len(cells):
+            day = etf.as_date(cells[date_index])
+            if day is not None:
+                dates.append(day)
+
+    if not rows:
+        return refuse(
+            "the holdings result carried headers and no constituents",
+            unmatched_headers=unmatched,
+        )
+    if not dates:
+        # No report date, no `as_of`, no snapshot. Dating it by the clock would
+        # file today's composition under a date Bloomberg never asserted, and
+        # `upsert_etf_holdings` has refused an undated snapshot since Phase 0.
+        return HoldingsSheet(
+            sheet=sheet_name, ticker=ticker, requested_as_of=requested,
+            rows=tuple(rows), unmatched_headers=unmatched,
+            problem=(
+                "the holdings result carries no report date; Ramos will not "
+                "date a snapshot from its own clock"
+            ),
+        )
+
+    # The latest date the result actually carries. A holdings query normally
+    # returns one report date for every constituent; taking the maximum rather
+    # than the first means a result straddling two report dates is filed under
+    # the newer one instead of under whichever constituent came back first,
+    # which is not a property of the fund.
+    return HoldingsSheet(
+        sheet=sheet_name,
+        ticker=ticker,
+        as_of=max(dates),
+        rows=tuple(rows),
+        unmatched_headers=unmatched,
+        requested_as_of=requested,
+    )
+
+
+def _helper_identity(sheet_name: str) -> tuple[str, date | None]:
+    """`(ticker, requested as-of)` from a helper sheet's name."""
+    from datetime import datetime as _dt  # noqa: PLC0415
+
+    body = (
+        sheet_name[len(HELPER_PREFIX):]
+        if sheet_name.startswith(HELPER_PREFIX)
+        else sheet_name
+    )
+    if "_" in body:
+        head, _, tail = body.rpartition("_")
+        if head and len(tail) == 8 and tail.isdigit():
+            try:
+                return head.upper(), _dt.strptime(tail, "%Y%m%d").date()
+            except ValueError:
+                pass
+    return body.upper(), None
+
+
+def _classify(formula_cell: Any, value_cell: Any) -> tuple[Any, str | None, bool, bool]:
+    """`(value, error, uncalculated, definitive)` for one Bloomberg cell.
+
+    Extracted from `_read_cell` rather than copied into the fund reader. The
+    five states a Bloomberg cell can be in -- a value, an Excel error, the
+    `#N/A <reason>` family, an in-flight `Requesting Data` placeholder, and
+    never calculated -- took two passes and a live workbook to get right, and a
+    second implementation would be a second thing to get wrong.
+    """
+    raw = value_cell.value
+
+    if getattr(value_cell, "data_type", None) == "e":
+        return None, f"the cell holds the Excel error {raw}", False, False
+
+    has_formula = getattr(formula_cell, "data_type", None) == "f" or (
+        isinstance(formula_cell.value, str) and formula_cell.value.startswith("=")
+    )
+
+    if raw is None:
+        if has_formula:
+            return None, None, True, False
+        return None, "the cell is empty", False, False
+
+    if isinstance(raw, str):
+        text = raw.strip()
+        if text.startswith(("=", "_xll.")):
+            return None, None, True, False
+        reason = sentinel_reason(text)
+        if reason is not None:
+            return None, reason, False, definitive_absence(text)
+
+    return raw, None, False, False
 
 
 def save(
@@ -688,7 +1185,7 @@ def _validate(path: Path) -> None:
             f"the workbook Ramos just wrote could not be reopened: {exc}"
         ) from exc
     try:
-        missing = {UNIVERSE_SHEET, CONTROL_SHEET} - set(wb.sheetnames)
+        missing = {UNIVERSE_SHEET, CONTROL_SHEET, MASTER_SHEET} - set(wb.sheetnames)
         if missing:
             raise WorkbookUnreadable(
                 f"the workbook Ramos just wrote is missing {sorted(missing)}"
@@ -737,10 +1234,11 @@ def read(path: Path, *, known: Mapping[str, str] | None = None) -> Read:
 
     try:
         for wb in (formulas, values):
-            if UNIVERSE_SHEET not in wb.sheetnames or CONTROL_SHEET not in wb.sheetnames:
+            absent = {UNIVERSE_SHEET, CONTROL_SHEET, MASTER_SHEET} - set(wb.sheetnames)
+            if absent:
                 raise WorkbookUnreadable(
-                    f"{path} is not a Ramos enrichment workbook "
-                    f"(sheets: {wb.sheetnames})"
+                    f"{path} is not a Ramos enrichment workbook: it is missing "
+                    f"{sorted(absent)} (sheets: {wb.sheetnames})"
                 )
 
         control = values[CONTROL_SHEET]
@@ -754,6 +1252,40 @@ def read(path: Path, *, known: Mapping[str, str] | None = None) -> Read:
         readings, unknown, notes = _read_rows(
             formulas[UNIVERSE_SHEET], values[UNIVERSE_SHEET], known or {}
         )
+
+        fund_readings, unknown_funds = _read_etf_master(
+            formulas[MASTER_SHEET], values[MASTER_SHEET], known or {}
+        )
+        sheets = helper_sheets(values)
+        holdings = tuple(
+            _read_helper_sheet(formulas, values, name)
+            for name in sheets
+            if name in formulas.sheetnames
+        )
+
+        declared = _as_text(control[CONTROL_CELLS["categories"]].value) or ""
+        categories = tuple(c for c in (p.strip() for p in declared.split(",")) if c)
+        stated_candidates = _as_int(control[CONTROL_CELLS["etf_candidates"]].value)
+
+        # A category the workbook says it requested, with nothing to show for
+        # it. Not a refusal -- the operator may legitimately have a workspace
+        # whose funds Bloomberg knows nothing about -- but a silence worth
+        # naming, because "no fund data" and "the sheets carrying it were
+        # deleted" look identical from the database.
+        if "etf_holdings" in categories and not holdings:
+            notes = notes + (
+                "The workbook requested fund holdings and carries no "
+                f"{HELPER_PREFIX} sheets. They were removed after it was "
+                "generated, or the file was rebuilt by something other than "
+                "Ramos.",
+            )
+        seen_funds = len({r.security_id for r in fund_readings})
+        if stated_candidates is not None and seen_funds != stated_candidates:
+            notes = notes + (
+                f"{MASTER_SHEET} carries {seen_funds} fund(s); the Control "
+                f"sheet says this workbook was built for {stated_candidates}.",
+            )
+
         return Read(
             path=path,
             generated_at=_as_utc(control[CONTROL_CELLS["generated_at"]].value),
@@ -768,6 +1300,11 @@ def read(path: Path, *, known: Mapping[str, str] | None = None) -> Read:
             readings=readings,
             unknown_tickers=unknown,
             notes=notes,
+            etf_candidates=stated_candidates,
+            categories=categories,
+            fund_readings=fund_readings,
+            holdings=holdings,
+            unknown_fund_tickers=unknown_funds,
         )
     finally:
         formulas.close()
@@ -874,77 +1411,30 @@ def _read_cell(
     security_id: str,
     field: Field,
 ) -> CellReading:
-    """Classify one cell into value, error, or never-calculated."""
-    raw = value_cell.value
+    """Classify one cell into value, error, or never-calculated.
 
-    # `data_type == "e"` is the only reliable marker of an Excel error, and it is
-    # the marker that survives reading with `data_only=True`. Checking the text
-    # instead would also catch a *string* that happens to read "#N/A", which is a
-    # different thing and one this workbook can legitimately contain.
-    if getattr(value_cell, "data_type", None) == "e":
-        return CellReading(
-            ticker=ticker,
-            security_id=security_id,
-            field=field,
-            value=None,
-            error=f"the cell holds the Excel error {raw}",
-        )
+    The five-state classification itself lives in `_classify`, which the
+    `ETF_Master` reader shares. What stays here is the mapping onto
+    `CellReading`, because that type carries the advisor field and the fund
+    reader carries a different one.
 
-    has_formula = getattr(formula_cell, "data_type", None) == "f" or (
-        isinstance(formula_cell.value, str) and formula_cell.value.startswith("=")
-    )
-
-    if raw is None:
-        if has_formula:
-            return CellReading(
-                ticker=ticker,
-                security_id=security_id,
-                field=field,
-                value=None,
-                uncalculated=True,
-            )
-        return CellReading(
-            ticker=ticker,
-            security_id=security_id,
-            field=field,
-            value=None,
-            error="the cell is empty",
-        )
-
-    if isinstance(raw, str):
-        text = raw.strip()
-        if text.startswith(("=", "_xll.")):
-            # Reading a formula string out of the value view means the file was
-            # never calculated and Excel stored the text. Not a Bloomberg error,
-            # and checked before the sentinels because it is not one.
-            return CellReading(
-                ticker=ticker,
-                security_id=security_id,
-                field=field,
-                value=None,
-                uncalculated=True,
-            )
-        # One definition of "this text is not a value", shared with
-        # `Field.validate`. It used to be two lists and they had already
-        # drifted: this one knew the `Requesting Data` placeholder and the
-        # validator did not, so anything that got past here was coerced rather
-        # than refused. It is also what now catches the rest of Bloomberg's
-        # `#N/A <reason>` family -- `#N/A Invalid Security` and `#N/A Field Not
-        # Applicable` are both in the operator's live workbook, and neither
-        # equals `#N/A N/A` nor appears in `EXCEL_ERRORS`.
-        reason = sentinel_reason(text)
-        if reason is not None:
-            return CellReading(
-                ticker=ticker,
-                security_id=security_id,
-                field=field,
-                value=None,
-                error=reason,
-                definitive=definitive_absence(text),
-            )
-
+    The rules `_classify` implements, recorded here because this is where they
+    were learned: `data_type == "e"` is the only reliable marker of an Excel
+    error and it is the one that survives `data_only=True`; a formula string in
+    the value view means the file was never calculated, which is not a
+    Bloomberg error and is checked first; and `sentinel_reason` is the single
+    definition of "this text is not a value", shared with `Field.validate`
+    after the two lists were found to have drifted.
+    """
+    value, error, uncalculated, definitive = _classify(formula_cell, value_cell)
     return CellReading(
-        ticker=ticker, security_id=security_id, field=field, value=raw
+        ticker=ticker,
+        security_id=security_id,
+        field=field,
+        value=value,
+        error=error,
+        uncalculated=uncalculated,
+        definitive=definitive,
     )
 
 
@@ -991,6 +1481,18 @@ def _as_text(value: Any) -> str | None:
         return None
     text = str(value).strip()
     return text or None
+
+
+def _as_int(value: Any) -> int | None:
+    """A Control-sheet count, however Excel stored it. Never a guess."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if value.is_integer() else None
+    text = str(value).strip()
+    return int(text) if text.isdigit() else None
 
 
 def _as_utc(value: Any) -> datetime | None:

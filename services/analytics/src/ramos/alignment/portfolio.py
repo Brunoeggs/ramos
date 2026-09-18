@@ -901,6 +901,18 @@ def _gross_adjustment(risk: dict[str, Any]) -> Component:
     )
 
 
+#: Each adjustment with the payload it reads, so a caller does not have to
+#: know which is which. The tail adjustment reads Phase 2's realized series;
+#: the other two read Phase 4's risk state. Pairing them here rather than
+#: leaving a caller to dispatch on a function name is the difference between a
+#: contract and a coincidence.
+ADJUSTMENTS: tuple[tuple[Any, str], ...] = (
+    (_tail_adjustment, "analytics"),
+    (_concentration_adjustment, "risk"),
+    (_gross_adjustment, "risk"),
+)
+
+
 def _ramp(value: float, neutral: float, saturation: float, cap: float) -> float:
     """A linear ramp from zero at `neutral` to `cap` at `saturation`.
 

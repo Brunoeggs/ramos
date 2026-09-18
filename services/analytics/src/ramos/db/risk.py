@@ -19,6 +19,7 @@ from datetime import date
 from typing import Any
 from uuid import UUID
 
+from ramos.marketdata.sources import BLOOMBERG
 from ramos.risk.forward import VolatilityPoint
 from ramos.risk.lookthrough import Constituent, FundHoldings
 
@@ -275,6 +276,307 @@ def load_fund_holdings(
             note="",
         )
     return out
+
+
+
+# ---------------------------------------------------------- Bloomberg holdings
+
+
+def upsert_bloomberg_holdings(
+    conn: Any,
+    etf_security_id: UUID,
+    *,
+    as_of: date,
+    rows: Sequence[Any],
+    disclosed_weight: float,
+    reported_count: int | None = None,
+    request_id: str | None = None,
+) -> int:
+    """Store one fund's Bloomberg composition, for one report date.
+
+    The second writer of `etf_holding`, beside `upsert_etf_holdings`, and the
+    two share the table's one rule deliberately: **replace within an as-of,
+    never across one.** The DELETE is keyed on `(etf_security_id, as_of,
+    source)` so re-importing the same workbook converges instead of
+    duplicating, while every OTHER report date this fund has ever had is
+    untouched.
+
+    That is what makes the history accumulate. `etf_holding` has been keyed on
+    the report date since Phase 0 -- SPY carries fourteen distinct snapshots in
+    development today -- so a newer Master workbook adds a quarter rather than
+    overwriting the last one, and no schema change was needed to get it.
+
+    `source` is in the DELETE predicate as well as the key columns, which is
+    the one difference from the vendor writer and is load-bearing. Bloomberg
+    dates a snapshot by the fund's REPORT date and Unusual Whales dates one by
+    the day it was fetched, so the two can land on the same `as_of` by
+    coincidence. Without the predicate, importing a Bloomberg snapshot would
+    silently delete a vendor snapshot that happened to share its date -- and
+    the summary rows, which are keyed without `source`, would then describe a
+    set of constituents that no longer existed.
+
+    `rows` are `enrichment.etf.HoldingRow`s and their weights are already
+    FRACTIONS. Nothing here divides by 100; that conversion happens once, in
+    `etf.weight_fraction`, and a second one in this function would be a
+    hundredfold error that every downstream figure would carry silently.
+    """
+    if not rows:
+        # Nothing to write, and therefore nothing to delete. A fund whose
+        # holdings query failed keeps the composition it already had -- see
+        # §25: one failed query must not erase good data.
+        return 0
+
+    conn.execute(
+        """
+        DELETE FROM etf_holding
+         WHERE etf_security_id = %s AND as_of = %s AND source = %s
+        """,
+        (etf_security_id, as_of, BLOOMBERG),
+    )
+
+    written = 0
+    for row in rows:
+        conn.execute(
+            """
+            INSERT INTO etf_holding (
+                etf_security_id, as_of, constituent_ticker,
+                constituent_security_id, weight, shares, sector_raw,
+                constituent_id_bb, constituent_name, position, market_value,
+                asset_class, security_type, security_type2,
+                gics_sector, bics_sector, country, currency, maturity_date,
+                source, imported_at, request_id
+            )
+            VALUES (
+                %s, %s, %s,
+                (SELECT id FROM security WHERE ticker = %s),
+                %s, %s, %s,
+                %s, %s, %s, %s,
+                %s, %s, %s,
+                %s, %s, %s, %s, %s,
+                %s, now(), %s
+            )
+            ON CONFLICT (etf_security_id, as_of, constituent_ticker) DO UPDATE SET
+                constituent_security_id = EXCLUDED.constituent_security_id,
+                weight            = EXCLUDED.weight,
+                shares            = EXCLUDED.shares,
+                sector_raw        = EXCLUDED.sector_raw,
+                constituent_id_bb = EXCLUDED.constituent_id_bb,
+                constituent_name  = EXCLUDED.constituent_name,
+                position          = EXCLUDED.position,
+                market_value      = EXCLUDED.market_value,
+                asset_class       = EXCLUDED.asset_class,
+                security_type     = EXCLUDED.security_type,
+                security_type2    = EXCLUDED.security_type2,
+                gics_sector       = EXCLUDED.gics_sector,
+                bics_sector       = EXCLUDED.bics_sector,
+                country           = EXCLUDED.country,
+                currency          = EXCLUDED.currency,
+                maturity_date     = EXCLUDED.maturity_date,
+                source            = EXCLUDED.source,
+                imported_at       = EXCLUDED.imported_at,
+                request_id        = EXCLUDED.request_id
+            """,
+            (
+                etf_security_id,
+                as_of,
+                row.key,
+                row.ticker,
+                row.weight,
+                row.position,
+                # The equity sector, in the column every existing reader
+                # already looks at. GICS rather than BICS: Ramos's only other
+                # Bloomberg-sourced classification is `GICS_INDUSTRY_NAME` on
+                # the client workbook, so one taxonomy reaches the database
+                # from this vendor and the second is kept beside it rather
+                # than mixed into it.
+                row.gics_sector,
+                row.id_bb,
+                row.name,
+                row.position,
+                row.market_value,
+                row.asset_class,
+                row.security_type,
+                row.security_type2,
+                row.gics_sector,
+                row.bics_sector,
+                row.country,
+                row.currency,
+                row.maturity,
+                BLOOMBERG,
+                request_id,
+            ),
+        )
+        written += 1
+
+    # The residual. Bloomberg publishes a fund's whole book rather than a
+    # truncated head, so this is normally near zero -- but it is computed and
+    # stored the same way regardless, because a fund that genuinely does not
+    # add to 100% must say so rather than be rounded into agreement.
+    residual = 1.0 - disclosed_weight
+    conn.execute(
+        """
+        INSERT INTO etf_holding_summary (
+            etf_security_id, as_of, disclosed_count, reported_count,
+            disclosed_weight, residual_weight, source, imported_at, request_id
+        )
+        VALUES (%s,%s,%s,%s,%s,%s,%s,now(),%s)
+        ON CONFLICT (etf_security_id, as_of) DO UPDATE SET
+            disclosed_count  = EXCLUDED.disclosed_count,
+            reported_count   = EXCLUDED.reported_count,
+            disclosed_weight = EXCLUDED.disclosed_weight,
+            residual_weight  = EXCLUDED.residual_weight,
+            source           = EXCLUDED.source,
+            imported_at      = EXCLUDED.imported_at,
+            request_id       = EXCLUDED.request_id
+        """,
+        (
+            etf_security_id,
+            as_of,
+            written,
+            reported_count,
+            disclosed_weight,
+            residual,
+            BLOOMBERG,
+            request_id,
+        ),
+    )
+    return written
+
+
+def holdings_snapshots(
+    conn: Any, tickers: Sequence[str]
+) -> dict[str, list[dict[str, Any]]]:
+    """Every stored report date for each fund, newest first, with its source.
+
+    What makes the accumulated history visible. One row per
+    `(fund, as_of, source)` rather than per constituent, so a screen can offer
+    the dates without loading four hundred T-bills to count them.
+    """
+    wanted = sorted({t.upper() for t in tickers})
+    if not wanted:
+        return {}
+    rows = conn.execute(
+        """
+        SELECT s.ticker, h.as_of, h.source, h.disclosed_count,
+               h.disclosed_weight, h.residual_weight, h.imported_at
+        FROM etf_holding_summary h
+        JOIN security s ON s.id = h.etf_security_id
+        WHERE s.ticker = ANY(%s)
+        ORDER BY s.ticker, h.as_of DESC
+        """,
+        (wanted,),
+    ).fetchall()
+    out: dict[str, list[dict[str, Any]]] = {}
+    for ticker, as_of, source, count, disclosed, residual, imported in rows:
+        out.setdefault(str(ticker), []).append(
+            {
+                "as_of": as_of,
+                "source": source,
+                "count": int(count or 0),
+                "disclosed_weight": float(disclosed or 0.0),
+                "residual_weight": float(residual or 0.0),
+                "imported_at": imported,
+            }
+        )
+    return out
+
+
+def preferred_snapshot(
+    conn: Any, ticker: str, *, as_of: date | None = None
+) -> dict[str, Any] | None:
+    """Which snapshot the drill-down should show, and everything in it.
+
+    SOURCE PRECEDENCE, and the one place it is decided for holdings. Bloomberg
+    first when a Bloomberg snapshot exists at all, then the vendor -- not
+    "whichever is newest", which is the rule `load_fund_holdings` uses and
+    which would be wrong here for a measurable reason. Bloomberg dates a
+    snapshot by the fund's quarterly REPORT date and the vendor dates one by
+    the day it was fetched, so the vendor's is almost always newer and almost
+    always worse: for CLIP it is two balance-sheet lines with null tickers
+    against twenty-four Treasury bills.
+
+    Recency is not discarded, it is reported: the returned `as_of` is the
+    reader's to display, and a three-month-old Bloomberg composition says so
+    rather than being quietly replaced by a same-day vendor response that
+    covers less of the fund.
+
+    An explicit `as_of` overrides the preference entirely, which is what makes
+    the accumulated history reachable.
+    """
+    if as_of is None:
+        chosen = conn.execute(
+            """
+            SELECT h.as_of, h.source
+            FROM etf_holding_summary h
+            JOIN security s ON s.id = h.etf_security_id
+            WHERE s.ticker = %s
+            ORDER BY (h.source = %s) DESC, h.as_of DESC
+            LIMIT 1
+            """,
+            (ticker.upper(), BLOOMBERG),
+        ).fetchone()
+        if chosen is None:
+            return None
+        as_of = chosen[0]
+
+    summary = conn.execute(
+        """
+        SELECT h.as_of, h.source, h.disclosed_count, h.reported_count,
+               h.disclosed_weight, h.residual_weight, h.imported_at
+        FROM etf_holding_summary h
+        JOIN security s ON s.id = h.etf_security_id
+        WHERE s.ticker = %s AND h.as_of = %s
+        """,
+        (ticker.upper(), as_of),
+    ).fetchone()
+    if summary is None:
+        return None
+
+    rows = conn.execute(
+        """
+        SELECT h.constituent_ticker, h.constituent_name, h.weight,
+               h.constituent_id_bb, h.position, h.market_value,
+               h.asset_class, h.security_type, h.security_type2,
+               h.gics_sector, h.bics_sector, h.country, h.currency,
+               h.maturity_date, h.source
+        FROM etf_holding h
+        JOIN security s ON s.id = h.etf_security_id
+        WHERE s.ticker = %s AND h.as_of = %s AND h.source = %s
+        ORDER BY h.weight DESC NULLS LAST, h.constituent_ticker
+        """,
+        (ticker.upper(), as_of, summary[1]),
+    ).fetchall()
+
+    return {
+        "ticker": ticker.upper(),
+        "as_of": summary[0],
+        "source": summary[1],
+        "disclosed_count": int(summary[2] or 0),
+        "reported_count": int(summary[3]) if summary[3] is not None else None,
+        "disclosed_weight": float(summary[4] or 0.0),
+        "residual_weight": float(summary[5] or 0.0),
+        "imported_at": summary[6],
+        "constituents": [
+            {
+                "key": r[0],
+                "name": r[1],
+                "weight": float(r[2]) if r[2] is not None else None,
+                "id_bb": r[3],
+                "position": float(r[4]) if r[4] is not None else None,
+                "market_value": float(r[5]) if r[5] is not None else None,
+                "asset_class": r[6],
+                "security_type": r[7],
+                "security_type2": r[8],
+                "gics_sector": r[9],
+                "bics_sector": r[10],
+                "country": r[11],
+                "currency": r[12],
+                "maturity": r[13],
+                "source": r[14],
+            }
+            for r in rows
+        ],
+    }
 
 
 # ============================================================ volatility

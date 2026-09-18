@@ -87,6 +87,7 @@ from ramos.api.auth import router as auth_screens  # noqa: E402
 from ramos.api.admin import router as admin_screens  # noqa: E402
 from ramos.api.agent import router as agent_api  # noqa: E402
 from ramos.api.enrichment import router as enrichment_screens  # noqa: E402
+from ramos.api.funds import router as fund_screens  # noqa: E402
 from ramos.api.optimizer import router as optimizer_screen  # noqa: E402
 from ramos.api.options import router as options_screen  # noqa: E402
 from ramos.api.publicapi import router as public_api  # noqa: E402
@@ -124,6 +125,10 @@ app.include_router(currency_routes)
 # cannot form: `models.py` imports each screen module lazily, inside the
 # handler, for exactly this reason.
 app.include_router(model_screens)
+# The fund drill-down lives one level inside a model, so it is registered with
+# the workspace screens and resolves its ambient model through the same
+# `models.in_workspace` wrapper every other section uses.
+app.include_router(fund_screens)
 app.include_router(discovery_screen)
 app.include_router(platform_screens)
 

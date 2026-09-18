@@ -103,6 +103,26 @@ SANCTIONED = {
     "api/agent.py": "the agent's three routes; hands values to the one activation core",
     "agent/runner.py": "reads the workbook the operator refreshed, on the workstation",
     "agent/__main__.py": "the agent's entry point",
+    # The ETF drill-down. These two import `enrichment.etf`, which is the pure
+    # CONTRACT -- what a fund field is, what a percent means, which bucket a
+    # constituent's weight counts toward -- and neither reads
+    # `security_enrichment`, `db/enrichment.py` or any stored advisor value.
+    #
+    # The argument for admitting them, since that is what this table is for.
+    # The two-domain rule exists because a Bloomberg *statistic* and a Ramos
+    # statistic of the same name are different measurements: the master's beta
+    # is raw daily against SPX over a fixed year, Ramos's is an OLS slope
+    # against a benchmark ETF over the book's own calendar, and averaging them
+    # under one heading destroys both. Nothing of that kind crosses here. A
+    # fund's composition is not a second opinion about a number Ramos computes;
+    # it is reference data Ramos has always consumed, from Unusual Whales, and
+    # Bloomberg is a second SOURCE for the same physical quantity rather than a
+    # second definition of it. `db/risk.py` deliberately does NOT appear in
+    # this table for exactly that reason: it needed one shared string and
+    # `marketdata/sources.py` was created so an engine read-path would not have
+    # to cross the line to get it.
+    "pipeline/funds.py": "reads the ETF contract -- units, buckets -- never the store",
+    "api/funds.py": "the drill-down screen; orders the exposure buckets",
 }
 
 

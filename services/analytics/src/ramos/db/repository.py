@@ -18,8 +18,8 @@ from typing import Any
 from uuid import UUID
 
 from ramos.config import ENGINE_VERSION
+from ramos.marketdata.anomalies import BarAnomaly, SplitCheck, SplitVerdict
 from ramos.marketdata.reconcile import CLASSIFIER_POLICY
-from ramos.marketdata.anomalies import BarAnomaly
 from ramos.marketdata.types import (
     AdjustmentBasis,
     AdjustmentClassification,
@@ -422,6 +422,44 @@ def flag_anomalies(conn: Any, security_id: UUID, anomalies: Sequence[BarAnomaly]
             day_to=anomaly.day,
             detail={"close": anomaly.close, "detail": anomaly.detail},
         )
+
+
+def flag_split_reconciliation(
+    conn: Any, security_id: UUID, checks: Sequence[SplitCheck]
+) -> None:
+    """Record what the split reconciler did, and what it refused to do.
+
+    Both outcomes are written, and that is the point: a rebased history is a
+    rewrite of financial data and must never be silent, while an unresolved split
+    is the reason a security is analytically quarantined and must be answerable
+    without re-deriving it.
+
+    `SplitCheck.as_detail()` carries the effective date, the factor, the observed
+    pre/post ratio, what the ratio would have been under the other hypothesis, the
+    verdict, the bracketing bar days and the reconciler version -- enough to
+    reconstruct the decision from the row alone.
+    """
+    for check in checks:
+        if check.verdict is SplitVerdict.UNADJUSTED:
+            flag_data_quality(
+                conn,
+                security_id,
+                issue="split_unreconciled:rebased",
+                severity="critical",
+                day_from=check.effective_date,
+                day_to=check.effective_date,
+                detail=check.as_detail(),
+            )
+        elif check.verdict is SplitVerdict.INDETERMINATE:
+            flag_data_quality(
+                conn,
+                security_id,
+                issue="split_unreconciled:quarantined",
+                severity="critical",
+                day_from=check.effective_date,
+                day_to=check.effective_date,
+                detail=check.as_detail(),
+            )
 
 
 def load_price_bars(

@@ -48,6 +48,7 @@ from dataclasses import dataclass, field
 from datetime import date
 from typing import Any, Mapping, Sequence
 
+from ramos.alignment import modelrisk as alignment_modelrisk
 from ramos.alignment.portfolio import score_portfolio
 from ramos.analytics.engine import analyze
 from ramos.analytics.types import AnalysisStatus
@@ -268,6 +269,15 @@ class Cockpit:
     score_limits: tuple[str, ...] = ()
     score_components: tuple[dict[str, Any], ...] = ()
     score_excluded: tuple[dict[str, Any], ...] = ()
+
+    #: The Ramos Portfolio Risk Score on the 8-32 model-alignment axis, as
+    #: `alignment.modelrisk.ModelScore.as_dict()` produced it.
+    #:
+    #: Carried BESIDE the 1-99 figure above rather than replacing it, and the
+    #: two are never merged into one field. They are different calibrations of
+    #: the same measurement onto different axes, and a reader who cannot see
+    #: which scale a number is on cannot use either.
+    model_risk: dict[str, Any] | None = None
 
     analytics_window: str = ""
     risk_window: str = ""
@@ -1443,6 +1453,19 @@ def build(
             scoring_failed = True
             warnings.append("The risk score could not be formed for this book.")
 
+    # -- The 8-32 model-alignment score. The SAME payloads, a different
+    # calibration -- and its own try, because a failure here must not cost the
+    # 1-99 score that has already been formed.
+    model_score = None
+    if risk is not None:
+        try:
+            model_score = alignment_modelrisk.score(risk, analytics or {})
+        except Exception:
+            log.exception("cockpit: 8-32 scoring failed for %s", model_id)
+            warnings.append(
+                "The Ramos Portfolio Risk Score could not be formed for this book."
+            )
+
     # -- Phase 7 income, over the risk state's own weight vector.
     income = None
     income_failed = False
@@ -1640,6 +1663,9 @@ def build(
         cockpit.score_limits = tuple(str(c) for c in payload.get("confidence_limits") or ())
         cockpit.score_components = tuple(payload.get("components") or ())
         cockpit.score_excluded = tuple(payload.get("excluded") or ())
+
+    if model_score is not None:
+        cockpit.model_risk = model_score.as_dict()
 
     if include_stress:
         cards, stress_warnings = _stress(conn, str(model_id))

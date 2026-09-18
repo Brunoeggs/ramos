@@ -24,17 +24,22 @@ The screen works with JavaScript off. The only interactive elements are native
 
 from __future__ import annotations
 
-from typing import Any
+import logging
+from typing import Any, Mapping
 
 from fastapi import APIRouter
 from fastapi.responses import HTMLResponse
 
 from ramos.analytics import AnalysisStatus, AnalyticsResult, Metric, Window
 from ramos.api import design as d
+from ramos.api import funds as funds_ui
 from ramos.api import workspace
 from ramos.api.design import esc, icon
 from ramos.db import portfolios as store
 from ramos.pipeline.analytics import analyze_version, result_payload
+from ramos.pipeline.funds import fund_roles_for
+
+log = logging.getLogger(__name__)
 
 router = APIRouter(tags=["screens"])
 
@@ -543,7 +548,25 @@ def _concentration(result: AnalyticsResult) -> str:
     )
 
 
-def _holdings(result: AnalyticsResult) -> str:
+def _holdings(
+    result: AnalyticsResult,
+    *,
+    roles: Mapping[str, str] | None = None,
+    model_id: str = "",
+) -> str:
+    """The holdings table, with the firm's own classification where it has one.
+
+    `roles` is the PM's product label per ticker -- 'High Growth', 'T Bills'.
+    Where one exists it REPLACES the vendor sector in that column and links
+    into the fund, and where it does not the column is exactly what it always
+    was. The two are never merged: a product label is not a sector, and a
+    column holding either under one heading is how a marketing decision comes
+    to be aggregated as an industry.
+
+    Defaulting both to empty keeps every existing caller correct, which matters
+    because this table is rendered from two places on this screen and from the
+    blocked-analysis path as well.
+    """
     if not result.holdings:
         return ""
     # A blocked analysis is usually blocked by one holding. Naming it in the row
@@ -552,7 +575,8 @@ def _holdings(result: AnalyticsResult) -> str:
     troubled = any(h.problem for h in result.holdings)
 
     head = (
-        '<tr><th class="tick">Holding</th><th class="name">Name</th><th>Sector</th>'
+        '<tr><th class="tick">Holding</th><th class="name">Name</th>'
+        f'<th>{"Classification" if roles else "Sector"}</th>'
         '<th class="num" data-sort="num">Target</th>'
         '<th class="num" data-sort="num">Latest</th>'
         '<th class="num" data-sort="num">Drift</th>'
@@ -585,7 +609,7 @@ def _holdings(result: AnalyticsResult) -> str:
             "<tr>"
             f'<td class="tick">{esc(h.ticker)}</td>'
             f'<td class="name">{esc(h.name or "")}</td>'
-            f"<td>{d.sector_cell(h.sector)}</td>"
+            f"<td>{funds_ui.classification_cell(h.ticker, role=(roles or {}).get(h.ticker), sector=h.sector, model_id=model_id or None)}</td>"
             f'<td class="num">{d.pct(h.target_weight)}</td>'
             f'<td class="num">{d.pct(h.final_weight)}</td>'
             + drift_cell
@@ -861,6 +885,19 @@ def analytics_screen(portfolio: str | None = None, version: int | None = None) -
             name = next(
                 (p["name"] for p in portfolios if str(p["id"]) == chosen), "Portfolio"
             )
+            # The firm's own classification for each holding, in one query for
+            # the whole table. A per-row lookup would be twenty-four round
+            # trips to render one screen, and the ticker list is already here.
+            #
+            # Guarded, and it must be: a workspace that has set no product
+            # labels is the ordinary case, and a screen that 500s because a
+            # decorative column could not be read would be a worse failure
+            # than the column being absent.
+            try:
+                roles = fund_roles_for(conn, [h.ticker for h in result.holdings])
+            except Exception as exc:  # noqa: BLE001 - one column, never the page
+                log.warning("analytics: portfolio roles unavailable: %s", exc)
+                roles = {}
     except Exception as exc:  # the store is unreachable, or the driver is absent
         if _is_database_failure(exc):
             return d.database_down(
@@ -868,7 +905,9 @@ def analytics_screen(portfolio: str | None = None, version: int | None = None) -
             )
         raise
 
-    return _render(result, payload, name=name, portfolios=portfolios, chosen=chosen)
+    return _render(
+        result, payload, name=name, portfolios=portfolios, chosen=chosen, roles=roles
+    )
 
 
 def _is_database_failure(exc: Exception) -> bool:
@@ -926,6 +965,7 @@ def _render(
     name: str,
     portfolios: list[dict],
     chosen: str,
+    roles: Mapping[str, str] | None = None,
 ) -> str:
     version = result.conventions.portfolio_version_no
     body = d.page_head(
@@ -947,7 +987,7 @@ def _render(
         body += _diagnostics(result)
         body += _exposure(result)
         body += _concentration(result)
-        body += _holdings(result)
+        body += _holdings(result, roles=roles, model_id=chosen)
         body += _methodology(result)
         return d.page(
             body,
@@ -988,7 +1028,7 @@ def _render(
     body += _contribution(result)
     body += _exposure(result)
     body += _concentration(result)
-    body += _holdings(result)
+    body += _holdings(result, roles=roles, model_id=chosen)
     body += _diagnostics(result)
     body += _methodology(result)
 
