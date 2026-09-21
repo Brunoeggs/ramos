@@ -90,6 +90,7 @@ __all__ = [
     "holdings_formula",
     "identifier_indices",
     "identifier_key",
+    "is_confirmed_fund",
     "is_fund_candidate",
     "master_formula",
     "metadata_headers",
@@ -379,6 +380,60 @@ def _clean(raw: Any) -> str | None:
     return text
 
 
+#: The one spelling of "nothing authoritative has typed this security".
+#:
+#: `pipeline.onboard.UNKNOWN_ASSET_TYPE` is the same word at the point of
+#: ingest, and `test_fund_semantics.py` pins the two equal. It is not imported
+#: from there: `enrichment` must not depend on `pipeline`, and one shared
+#: literal guarded by a test is cheaper than that edge.
+UNTYPED_ASSET_TYPE = "other"
+
+#: Asset types that ARE a fund, as opposed to worth asking Bloomberg about.
+CONFIRMED_FUND_TYPES: frozenset[str] = frozenset({"etf", "fund"})
+
+#: ...and the wider set, DERIVED, so the two cannot drift apart. Writing both
+#: out by hand is how "candidate" and "confirmed" come to disagree about a word
+#: nobody remembers adding.
+FUND_CANDIDATE_TYPES: frozenset[str] = CONFIRMED_FUND_TYPES | {UNTYPED_ASSET_TYPE}
+
+
+def _asset_kind(asset_type: str | None) -> str:
+    """The comparable form of an asset type, for both predicates.
+
+    `isinstance` rather than the old inline `(asset_type or "")`: that
+    expression returns `True` unchanged for a boolean and then raises
+    `AttributeError` on `.strip()`. Unreachable from the ingest, which writes
+    one of four words -- but this is now read while rendering a holdings
+    table, and a type error there takes out the whole screen rather than one
+    cell. `_clean` in this same module already treats a bool as absent.
+    """
+    if not isinstance(asset_type, str):
+        return ""
+    return asset_type.strip().lower()
+
+
+def is_confirmed_fund(asset_type: str | None) -> bool:
+    """Whether something authoritative has typed this security AS a fund.
+
+    **Strictly narrower than `is_fund_candidate`, and the difference is the
+    whole reason both exist.** `'other'` means nothing has typed it -- it is a
+    candidate precisely because the answer is unknown -- so treating a
+    candidate as a fund asserts what the classification declines to say.
+
+    This is the predicate for anything a READER acts on: whether a fund-detail
+    destination exists, whether a screen may call something a fund. The wider
+    one is for deciding what to ASK Bloomberg, where a wrong guess costs one
+    query that comes back empty.
+
+    `pipeline.funds` expressed this inline as
+    `is_fund_candidate(x) and x != "other"`; it now calls this, so there is one
+    definition rather than a spelled-out one per consumer.
+
+    NO TICKER APPEARS HERE OR ANYWHERE THIS IS CALLED FROM.
+    """
+    return _asset_kind(asset_type) in CONFIRMED_FUND_TYPES
+
+
 def is_fund_candidate(asset_type: str | None) -> bool:
     """Whether this security's composition is worth asking Bloomberg for.
 
@@ -393,9 +448,12 @@ def is_fund_candidate(asset_type: str | None) -> bool:
     that returns nothing; the cost of guessing the other way is a fund nobody
     ever asks about.
 
+    NOT a test for "is a fund" -- see `is_confirmed_fund`, which is what a
+    screen should ask before offering a fund-detail destination.
+
     NO TICKER APPEARS HERE OR ANYWHERE THIS IS CALLED FROM.
     """
-    return (asset_type or "").strip().lower() in {"etf", "fund", "other"}
+    return _asset_kind(asset_type) in FUND_CANDIDATE_TYPES
 
 
 # ---------------------------------------------------------------------------

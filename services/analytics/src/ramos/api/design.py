@@ -635,13 +635,37 @@ def years(start: object, end: object) -> str:
     return f"{(b - a).days / 365.25:.1f}y"
 
 
+#: What the vendor writes when it did not classify a security. A literal in
+#: two places is how two screens come to disagree about whether a security has
+#: a sector, so `has_sector` is the only test and this is the only spelling.
+UNCLASSIFIED_SECTOR = "Unclassified"
+
+
+def has_sector(sector: str | None) -> bool:
+    """Whether the vendor actually classified this security."""
+    return bool(sector) and sector != UNCLASSIFIED_SECTOR
+
+
+def sector_word(sector: str | None) -> str:
+    """The word a sector cell SHOWS, escaped -- without the gap machinery.
+
+    `sector_cell` wraps an absent sector in `absent()`, which emits a `title`,
+    an `aria-describedby` and a visually-hidden sentence. That is right for a
+    cell that is only text and wrong inside a link: the hidden sentence would
+    be read as part of the link's own name, so the accessible name of a
+    fund-detail link would be "unclassified: No canonical sector for this
+    security. A fund carries no vendor sector; see sectors.py."
+    """
+    return esc(sector) if has_sector(sector) else "unclassified"
+
+
 def sector_cell(sector: str | None) -> str:
     """A sector, or a marked gap where the vendor taxonomy has none.
 
     "Unclassified" is not a sector — it is the vendor failing to classify ETFs —
     and rendering it like a real one lets a data gap read as a finding.
     """
-    if not sector or sector == "Unclassified":
+    if not has_sector(sector):
         return absent(
             "No canonical sector for this security. A fund carries no vendor "
             "sector; see sectors.py.",

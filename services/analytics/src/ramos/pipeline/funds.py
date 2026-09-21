@@ -118,7 +118,14 @@ def fund_detail(
         "name": profile.get("bloomberg_name") or security[2],
         "asset_type": security[3],
         "issue_type": security[4],
-        "is_fund": etf.is_fund_candidate(security[3]) and security[3] != "other",
+        # NOT a pure extraction of the expression this replaced, and the
+        # difference is a correction. `is_fund_candidate(x) and x != "other"`
+        # compared the RAW value against the literal while the candidate test
+        # normalised, so `'OTHER'` and `' other '` reported `is_fund=True` --
+        # a security nothing has typed, described to the screen as a confirmed
+        # fund. Unreachable from the ingest, which writes one lowercase word,
+        # and wrong in the direction that invents a claim.
+        "is_fund": etf.is_confirmed_fund(security[3]),
         "sector_canonical": security[6],
         "portfolio_role": None if role is None else role["role"],
         "portfolio_role_note": None if role is None else role.get("note"),

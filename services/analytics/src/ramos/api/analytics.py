@@ -548,6 +548,26 @@ def _concentration(result: AnalyticsResult) -> str:
     )
 
 
+def _classification(
+    holding: Any, roles: Mapping[str, str] | None, model_id: str
+) -> str:
+    """One holding's classification cell.
+
+    Extracted for one reason: `asset_type` has to reach `classification_cell`
+    or a confirmed fund with no product label renders as flat text, and the
+    call site was already a 142-character f-string inside an f-string. Both
+    render paths on this screen -- the ordinary one and the blocked-analysis
+    one -- go through `_holdings`, so threading it here reaches both.
+    """
+    return funds_ui.classification_cell(
+        holding.ticker,
+        role=(roles or {}).get(holding.ticker),
+        sector=holding.sector,
+        model_id=model_id or None,
+        asset_type=holding.asset_type,
+    )
+
+
 def _holdings(
     result: AnalyticsResult,
     *,
@@ -609,7 +629,7 @@ def _holdings(
             "<tr>"
             f'<td class="tick">{esc(h.ticker)}</td>'
             f'<td class="name">{esc(h.name or "")}</td>'
-            f"<td>{funds_ui.classification_cell(h.ticker, role=(roles or {}).get(h.ticker), sector=h.sector, model_id=model_id or None)}</td>"
+            f"<td>{_classification(h, roles, model_id)}</td>"
             f'<td class="num">{d.pct(h.target_weight)}</td>'
             f'<td class="num">{d.pct(h.final_weight)}</td>'
             + drift_cell
@@ -968,6 +988,27 @@ def _render(
     roles: Mapping[str, str] | None = None,
 ) -> str:
     version = result.conventions.portfolio_version_no
+
+    # WHICH VERSION IS ON SCREEN DECIDES WHETHER A FUND LINK IS HONEST.
+    #
+    # This screen renders any saved version -- `analytics_screen` takes a
+    # `version` query parameter -- but `pipeline.funds._holds` authorizes the
+    # drill-down against the CURRENT version only, deliberately, so that
+    # "held" means the same thing here as in `active_universe` and
+    # `securities_for`. A holding that version 3 had and version 4 dropped
+    # would therefore render as an ordinary link and answer 404 -- and with no
+    # `HTTPException` handler registered, that 404 is a bare JSON body with no
+    # rail, no heading and no way back, indistinguishable from "not yours".
+    #
+    # So the link is offered only when the table is showing the version the
+    # drill-down will actually serve. This also closes the same hole on the
+    # ROLE branch, where it has been reachable since that link was added --
+    # rarely, because it needed a PM to have labelled the removed holding.
+    current = next(
+        (p.get("version_no") for p in portfolios if str(p["id"]) == chosen), None
+    )
+    linkable = chosen if version is not None and version == current else ""
+
     body = d.page_head(
         "Analytics",
         qualifier=name,
@@ -987,7 +1028,7 @@ def _render(
         body += _diagnostics(result)
         body += _exposure(result)
         body += _concentration(result)
-        body += _holdings(result, roles=roles, model_id=chosen)
+        body += _holdings(result, roles=roles, model_id=linkable)
         body += _methodology(result)
         return d.page(
             body,
@@ -1028,7 +1069,7 @@ def _render(
     body += _contribution(result)
     body += _exposure(result)
     body += _concentration(result)
-    body += _holdings(result, roles=roles, model_id=chosen)
+    body += _holdings(result, roles=roles, model_id=linkable)
     body += _diagnostics(result)
     body += _methodology(result)
 

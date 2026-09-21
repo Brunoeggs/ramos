@@ -24,6 +24,7 @@ from __future__ import annotations
 
 from datetime import date
 from typing import Any
+from urllib.parse import quote
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException
@@ -31,7 +32,7 @@ from fastapi.responses import HTMLResponse
 
 from ramos.api import design as d
 from ramos.db.engine import session
-from ramos.enrichment.etf import Exposure
+from ramos.enrichment.etf import Exposure, is_confirmed_fund
 from ramos.pipeline.funds import fund_detail
 
 router = APIRouter()
@@ -43,17 +44,38 @@ _BUCKET_ORDER = {bucket.value: i for i, bucket in enumerate(Exposure)}
 
 
 def href(model_id: Any, ticker: str) -> str:
-    return f"/models/{model_id}/funds/{ticker.upper()}"
+    """The fund-detail path for one ticker.
+
+    The ticker is PERCENT-ENCODED, because it is one path segment and nothing
+    constrains a `security.ticker` to characters that are safe in one. `esc()`
+    is HTML escaping and does not help here: a `/` splits the segment and the
+    single-segment route stops matching, a `?` truncates it into a query
+    string, and a `#` is never sent to the server at all -- so the link
+    silently reaches `/models/{id}/funds/<prefix>`, which is a DIFFERENT fund
+    or none. A wrong destination reached quietly is worse than a refusal.
+
+    `safe=""` because no character in a ticker is a path delimiter here.
+    Starlette percent-decodes the route parameter, so `fund_screen` still
+    receives the ticker exactly as written.
+    """
+    return f"/models/{model_id}/funds/{quote(ticker.upper(), safe='')}"
 
 
 def classification_cell(
-    ticker: str, *, role: str | None, sector: str | None, model_id: Any = None
+    ticker: str,
+    *,
+    role: str | None,
+    sector: str | None,
+    model_id: Any = None,
+    asset_type: str | None = None,
 ) -> str:
     """The PM-facing classification column, for one holding.
 
-    Three states and they are different claims:
+    Four states, and they are different claims:
 
     - a product label the firm has set, which is a LINK into the fund;
+    - a confirmed fund with no label, which is the vendor's own word for it --
+      usually none at all -- and still a LINK into the fund;
     - a vendor sector, rendered exactly as `sector_cell` always has;
     - neither, which is `sector_cell`'s own marked gap.
 
@@ -62,14 +84,56 @@ def classification_cell(
     sometimes the other -- under one heading, feeding one `SUMPRODUCT`-shaped
     mental model -- is how a marketing decision comes to be aggregated as an
     industry.
+
+    **WHETHER A DESTINATION EXISTS IS A FACT ABOUT THE SECURITY, NOT ABOUT THE
+    FIRM'S LABELLING OF IT.** This function used to gate the link on `role`,
+    which conflated the two: a confirmed ETF that nobody had labelled fell
+    through to its sector, and a fund's sector is `Unclassified` almost by
+    definition -- the vendor taxonomy classifies issuers, and a fund has no
+    issuer to classify. So the holdings table rendered the one kind of security
+    that HAS a composition worth opening as flat, unclickable text, and the
+    fund-detail screen it already served was unreachable from the table that
+    named it.
+
+    `asset_type` is the fix and `is_confirmed_fund` is the test. Not
+    `is_fund_candidate`: `'other'` means nothing authoritative has typed this
+    security, and offering a fund-detail link on that basis would assert what
+    the classification declines to say.
+
+    `model_id` is still required for the link, because the destination is
+    scoped by the model -- `/models/{id}/funds/{ticker}` -- and that scoping is
+    what authorizes it. With no model there is no destination, and a href
+    nobody can follow is worse than plain text.
     """
     if role and model_id is not None:
+        # The same visually-hidden prefix the unlabelled branch below uses.
+        # Without it every "High Growth" holding is a link called "High
+        # Growth", indistinguishable in a screen reader's links list -- the
+        # row rescues it in table order and nothing rescues it out of one.
+        # The VISIBLE text is untouched, so the role still replaces the sector
+        # and is still never merged with it.
         return (
             f'<a class="tag role" href="{d.esc(href(model_id, ticker))}">'
+            f'<span class="u-sr">Fund detail for {d.esc(ticker.upper())}: </span>'
             f"{d.esc(role)}</a>"
         )
     if role:
         return f'<span class="tag role">{d.esc(role)}</span>'
+    if model_id is not None and is_confirmed_fund(asset_type):
+        # The visible word is the sector cell's own -- the vendor's sector, or
+        # `unclassified` where it has none -- so the column still says exactly
+        # what it said before. What it gains is the destination.
+        #
+        # `sector_word` rather than `sector_cell`: the latter wraps an absent
+        # sector in `absent()`, whose visually-hidden sentence would be read as
+        # part of THIS link's accessible name. The hidden prefix below replaces
+        # it with something a link can be named by -- otherwise every fund in
+        # the table is a link called "unclassified".
+        return (
+            f'<a href="{d.esc(href(model_id, ticker))}">'
+            f'<span class="u-sr">Fund detail for {d.esc(ticker.upper())}: </span>'
+            f"{d.sector_word(sector)}</a>"
+        )
     return d.sector_cell(sector)
 
 
