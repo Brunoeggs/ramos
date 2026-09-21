@@ -1,0 +1,401 @@
+{
+  "_source": "RCG Model Construction.xlsx, supplied by the PM",
+  "_note": "Holdings are the workbook's own sheet weights, UNMODIFIED. Sheet totals below 1.0 are the workbook's; nothing is padded to 100%. The measured block records what the approved engines returned for these weights over the models' shared calendar, so a calibration can be audited without a database.",
+  "questionnaire_version": "rcg-base/1.0.0",
+  "models": {
+    "M1": {
+      "name": "RCG Model 1",
+      "profile": "Conservative",
+      "questionnaire_target": [
+        8,
+        12
+      ],
+      "expected_model_number": 1,
+      "holdings": [
+        {
+          "ticker": "CLIP",
+          "weight": 0.4
+        },
+        {
+          "ticker": "EGGS",
+          "weight": 0.15
+        },
+        {
+          "ticker": "EGGY",
+          "weight": 0.1
+        },
+        {
+          "ticker": "CAH",
+          "weight": 0.04
+        },
+        {
+          "ticker": "COST",
+          "weight": 0.04
+        },
+        {
+          "ticker": "EGGQ",
+          "weight": 0.04
+        },
+        {
+          "ticker": "EQIX",
+          "weight": 0.04
+        },
+        {
+          "ticker": "MCK",
+          "weight": 0.04
+        },
+        {
+          "ticker": "WELL",
+          "weight": 0.04
+        },
+        {
+          "ticker": "WMT",
+          "weight": 0.04
+        },
+        {
+          "ticker": "LLY",
+          "weight": 0.04
+        },
+        {
+          "ticker": "NVDY",
+          "weight": 0.03
+        }
+      ],
+      "weight_total": 1.0,
+      "measured": {
+        "volatility": 0.11572564,
+        "beta": 0.471438,
+        "downside_deviation": 0.07803961,
+        "max_drawdown": -0.07418526
+      }
+    },
+    "M2": {
+      "name": "RCG Model 2",
+      "profile": "Moderate Conservative",
+      "questionnaire_target": [
+        13,
+        16
+      ],
+      "expected_model_number": 2,
+      "holdings": [
+        {
+          "ticker": "EGGS",
+          "weight": 0.22
+        },
+        {
+          "ticker": "EGGY",
+          "weight": 0.22
+        },
+        {
+          "ticker": "CLIP",
+          "weight": 0.1
+        },
+        {
+          "ticker": "EGGQ",
+          "weight": 0.1
+        },
+        {
+          "ticker": "GOOG",
+          "weight": 0.05
+        },
+        {
+          "ticker": "ABBV",
+          "weight": 0.03
+        },
+        {
+          "ticker": "AMZN",
+          "weight": 0.03
+        },
+        {
+          "ticker": "ETN",
+          "weight": 0.03
+        },
+        {
+          "ticker": "GILD",
+          "weight": 0.03
+        },
+        {
+          "ticker": "MCK",
+          "weight": 0.03
+        },
+        {
+          "ticker": "NFLX",
+          "weight": 0.03
+        },
+        {
+          "ticker": "NVDA",
+          "weight": 0.03
+        },
+        {
+          "ticker": "TMUS",
+          "weight": 0.03
+        },
+        {
+          "ticker": "VST",
+          "weight": 0.03
+        },
+        {
+          "ticker": "WMT",
+          "weight": 0.03
+        }
+      ],
+      "weight_total": 0.99,
+      "measured": {
+        "volatility": 0.22975465,
+        "beta": 0.956774,
+        "downside_deviation": 0.16094199,
+        "max_drawdown": -0.16886393
+      }
+    },
+    "M3": {
+      "name": "RCG Model 3",
+      "profile": "Moderate",
+      "questionnaire_target": [
+        17,
+        20
+      ],
+      "expected_model_number": 3,
+      "holdings": [
+        {
+          "ticker": "EGGS",
+          "weight": 0.2
+        },
+        {
+          "ticker": "EGGY",
+          "weight": 0.12
+        },
+        {
+          "ticker": "EGGQ",
+          "weight": 0.08
+        },
+        {
+          "ticker": "COST",
+          "weight": 0.05
+        },
+        {
+          "ticker": "EQIX",
+          "weight": 0.05
+        },
+        {
+          "ticker": "MCK",
+          "weight": 0.05
+        },
+        {
+          "ticker": "WELL",
+          "weight": 0.05
+        },
+        {
+          "ticker": "WMT",
+          "weight": 0.05
+        },
+        {
+          "ticker": "CAH",
+          "weight": 0.04
+        },
+        {
+          "ticker": "GLW",
+          "weight": 0.04
+        },
+        {
+          "ticker": "JPM",
+          "weight": 0.04
+        },
+        {
+          "ticker": "LLY",
+          "weight": 0.04
+        },
+        {
+          "ticker": "ANET",
+          "weight": 0.03
+        },
+        {
+          "ticker": "AVGO",
+          "weight": 0.03
+        },
+        {
+          "ticker": "NFLX",
+          "weight": 0.03
+        },
+        {
+          "ticker": "NVDA",
+          "weight": 0.03
+        },
+        {
+          "ticker": "VRT",
+          "weight": 0.03
+        }
+      ],
+      "weight_total": 0.96,
+      "measured": {
+        "volatility": 0.22557485,
+        "beta": 0.981123,
+        "downside_deviation": 0.15613755,
+        "max_drawdown": -0.14718719
+      }
+    },
+    "M4": {
+      "name": "RCG Model 4",
+      "profile": "Moderate High Growth & Income",
+      "questionnaire_target": [
+        21,
+        25
+      ],
+      "expected_model_number": 4,
+      "holdings": [
+        {
+          "ticker": "EGGQ",
+          "weight": 0.25
+        },
+        {
+          "ticker": "EGGY",
+          "weight": 0.2
+        },
+        {
+          "ticker": "AMZN",
+          "weight": 0.05
+        },
+        {
+          "ticker": "COST",
+          "weight": 0.05
+        },
+        {
+          "ticker": "ETN",
+          "weight": 0.05
+        },
+        {
+          "ticker": "GLW",
+          "weight": 0.05
+        },
+        {
+          "ticker": "GOOG",
+          "weight": 0.05
+        },
+        {
+          "ticker": "META",
+          "weight": 0.05
+        },
+        {
+          "ticker": "MRVL",
+          "weight": 0.05
+        },
+        {
+          "ticker": "NVDA",
+          "weight": 0.05
+        },
+        {
+          "ticker": "TSM",
+          "weight": 0.05
+        },
+        {
+          "ticker": "VST",
+          "weight": 0.05
+        },
+        {
+          "ticker": "CAH",
+          "weight": 0.04
+        }
+      ],
+      "weight_total": 0.99,
+      "measured": {
+        "volatility": 0.3248142,
+        "beta": 1.410127,
+        "downside_deviation": 0.23196787,
+        "max_drawdown": -0.24876663
+      }
+    },
+    "M5": {
+      "name": "RCG Model 5",
+      "profile": "Moderate Aggressive",
+      "questionnaire_target": [
+        26,
+        32
+      ],
+      "expected_model_number": 5,
+      "holdings": [
+        {
+          "ticker": "EGGQ",
+          "weight": 0.22
+        },
+        {
+          "ticker": "EGGY",
+          "weight": 0.15
+        },
+        {
+          "ticker": "ANET",
+          "weight": 0.05
+        },
+        {
+          "ticker": "CDNS",
+          "weight": 0.05
+        },
+        {
+          "ticker": "AMZN",
+          "weight": 0.04
+        },
+        {
+          "ticker": "GOOG",
+          "weight": 0.04
+        },
+        {
+          "ticker": "META",
+          "weight": 0.04
+        },
+        {
+          "ticker": "NVDA",
+          "weight": 0.04
+        },
+        {
+          "ticker": "SNPS",
+          "weight": 0.04
+        },
+        {
+          "ticker": "TER",
+          "weight": 0.04
+        },
+        {
+          "ticker": "VRT",
+          "weight": 0.04
+        },
+        {
+          "ticker": "ALAB",
+          "weight": 0.03
+        },
+        {
+          "ticker": "AMD",
+          "weight": 0.03
+        },
+        {
+          "ticker": "CEG",
+          "weight": 0.03
+        },
+        {
+          "ticker": "CRDO",
+          "weight": 0.03
+        },
+        {
+          "ticker": "ETN",
+          "weight": 0.03
+        },
+        {
+          "ticker": "LITE",
+          "weight": 0.03
+        },
+        {
+          "ticker": "MRVL",
+          "weight": 0.03
+        },
+        {
+          "ticker": "MU",
+          "weight": 0.03
+        }
+      ],
+      "weight_total": 0.99,
+      "measured": {
+        "volatility": 0.39538881,
+        "beta": 1.718677,
+        "downside_deviation": 0.28760952,
+        "max_drawdown": -0.32645778
+      }
+    }
+  }
+}

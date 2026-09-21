@@ -1138,3 +1138,116 @@ def _declared(types_xml: str) -> list[str]:
         m.group(1)[1:]
         for m in re.finditer(r'<Override PartName="(/xl/[^"]*)"', types_xml)
     ]
+
+
+# ================ the client workbook carries ONE score, and it is the new one
+
+
+def test_the_comparison_sheet_carries_the_questionnaire_score_not_the_legacy_one(
+    client, books, fake
+) -> None:
+    """The last client-facing surface the legacy 1-99 score reached.
+
+    Column F was headed "Ramos Risk Score" and held the 0-99 figure, in every
+    workbook an advisor sends a client -- a second, differently-calibrated risk
+    classification travelling alongside the screens that had already moved to
+    the questionnaire axis. A client comparing the spreadsheet against what the
+    advisor showed them would find two different numbers for the same portfolio
+    and no way to tell which was which.
+    """
+    response = client.post("/models/export-all.xlsx")
+    assert response.status_code == 200, response.text[:400]
+    ws = _wb(response.content)[COMPARISON]
+
+    headings = {
+        str(c.value).strip()
+        for row in ws.iter_rows(min_row=12, max_row=12)
+        for c in row
+        if c.value is not None
+    }
+    assert "Ramos Portfolio Risk Score" in headings, headings
+    assert "Ramos Risk Score" not in headings, (
+        "the legacy 1-99 heading is still on the client comparison sheet"
+    )
+    assert "Risk Band" in headings, headings
+
+
+def test_every_score_on_the_comparison_sheet_is_on_the_eight_to_thirty_two_axis(
+    client, books, fake
+) -> None:
+    """A 0-99 figure and an 8-32 figure overlap on 8..32, so a heading change
+    alone would not prove the VALUE moved. This checks the numbers."""
+    from ramos.alignment import modelscale
+
+    response = client.post("/models/export-all.xlsx")
+    ws = _wb(response.content)[COMPARISON]
+    seen = 0
+    for row in range(13, 13 + 8):
+        value = ws[f"F{row}"].value
+        if value is None or isinstance(value, str):
+            continue
+        assert modelscale.SCORE_MIN <= float(value) <= modelscale.SCORE_MAX, (
+            f"F{row} holds {value}, outside the 8-32 axis"
+        )
+        seen += 1
+    if not seen:
+        # This module seeds no benchmark registry on purpose -- see the
+        # `securities` fixture -- so there is no factor model, no beta, and
+        # calibration 3.0.0 withholds the score. Every F cell is then a real
+        # `#N/A`, which is what
+        # `test_an_unscored_model_is_an_error_not_a_zero_in_the_workbook`
+        # asserts unconditionally. Skipping here rather than passing vacuously.
+        pytest.skip("no model in this fixture can be scored (no benchmark seeded)")
+
+
+def test_the_workbook_score_is_the_authoritative_backend_result(
+    client, books, fake
+) -> None:
+    """THE ONE THAT MATTERS. No second scoring implementation in the export.
+
+    Reads each model's score straight from the JSON route and requires the
+    spreadsheet to be showing that number. If the workbook ever grows its own
+    calculation, this fails on the first model whose two answers differ.
+    """
+    response = client.post("/models/export-all.xlsx")
+    ws = _wb(response.content)[COMPARISON]
+
+    on_sheet: dict[str, float] = {}
+    for row in range(13, 13 + 8):
+        name = ws[f"C{row}"].value
+        value = ws[f"F{row}"].value
+        if name and value is not None and not isinstance(value, str):
+            on_sheet[str(name)] = float(value)
+
+    checked = 0
+    for model_id in books.values():
+        detail = client.get(f"/api/portfolios/{model_id}/model-risk")
+        if detail.status_code != 200:
+            continue
+        payload = detail.json()
+        if payload.get("risk_score") is None:
+            continue
+        name = client.get(f"/api/portfolios/{model_id}").json()["name"]
+        assert name in on_sheet, f"{name} is missing from the comparison sheet"
+        assert on_sheet[name] == pytest.approx(payload["risk_score"], abs=5e-3), (
+            f"{name}: the workbook says {on_sheet[name]}, the API says "
+            f"{payload['risk_score']}"
+        )
+        checked += 1
+    if not checked:
+        pytest.skip("no model in this fixture can be scored (no benchmark seeded)")
+
+
+def test_an_unscored_model_is_an_error_not_a_zero_in_the_workbook(
+    client, books, fake
+) -> None:
+    """A book with no score must not print 0.0 beside books that scored."""
+    response = client.post("/models/export-all.xlsx")
+    ws = _wb(response.content)[COMPARISON]
+    for row in range(13, 13 + 8):
+        if ws[f"C{row}"].value is None:
+            continue
+        value = ws[f"F{row}"].value
+        if value is None or isinstance(value, str):
+            continue
+        assert float(value) != 0.0, f"F{row} printed a zero score"

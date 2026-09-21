@@ -237,3 +237,200 @@ def equity_grid(as_of: str = "2026-06-30", *, weights: Iterable[float] = ()) -> 
             ]
         )
     return rows
+
+
+# ===================================================================
+# THE KEYED MULTI-BLOCK SPILL
+#
+# What the firm's own refreshed `_BQL_NVDY` sheet actually contains, and what
+# `treasury_grid` and `equity_grid` above deliberately do NOT: a `holdings()`
+# result is not one rectangular table. Bloomberg answers a multi-item query as
+# a set of KEYED BLOCKS stacked vertically, joined by the identifier.
+#
+# The observed NVDY sheet is 46 columns:
+#   rows  2-18  constituents, every attribute populated, `DATES` **blank**
+#   rows 19-35  identifier + `DATES` only, every attribute blank
+# and the `*.ID_DATE` provenance companions in the FIRST block carry a
+# different date (9/18) from `DATES` in the second (9/17), which is what proves
+# the two are different quantities.
+#
+# Read as one table, every row of the second block became a nameless,
+# weightless constituent keyed by its Bloomberg id: five holdings from three.
+# ===================================================================
+
+
+#: The 46 headers, DELIBERATELY NOT in the order the items were requested.
+#: A BQL result may order its columns however it likes -- that is the entire
+#: reason the importer matches by name -- so a fixture that echoed the request
+#: order back would be testing the one arrangement that cannot break.
+MULTIBLOCK_HEADERS: list[str] = [
+    "crncy.SOURCE", "crncy.POSITION_TYPE", "crncy.ID_DATE", "crncy",
+    "DATES",
+    "security_typ2.SOURCE", "security_typ2.POSITION_TYPE",
+    "security_typ2.ID_DATE", "security_typ2",
+    "id().reported_mkt_val",
+    "name.SOURCE", "name.POSITION_TYPE", "name.ID_DATE", "name",
+    "classification_name(BICS,1).SOURCE",
+    "classification_name(BICS,1).POSITION_TYPE",
+    "classification_name(BICS,1).ID_DATE", "classification_name(BICS,1)",
+    "id().position",
+    "ticker.SOURCE", "ticker.POSITION_TYPE", "ticker.ID_DATE", "ticker",
+    "ID",
+    "maturity.SOURCE", "maturity.POSITION_TYPE", "maturity.ID_DATE", "maturity",
+    "weights",
+    "country_iso.SOURCE", "country_iso.POSITION_TYPE",
+    "country_iso.ID_DATE", "country_iso",
+    "classification_name(GICS,1).SOURCE",
+    "classification_name(GICS,1).POSITION_TYPE",
+    "classification_name(GICS,1).ID_DATE", "classification_name(GICS,1)",
+    "srch_asset_class.SOURCE", "srch_asset_class.POSITION_TYPE",
+    "srch_asset_class.ID_DATE", "srch_asset_class",
+    "id().value",
+    "security_typ.SOURCE", "security_typ.POSITION_TYPE",
+    "security_typ.ID_DATE", "security_typ",
+]
+
+#: `(bloomberg id, name, ticker, weight %, position, market value)`.
+#:
+#: The second holding's position is **exactly 0** and the third's weight is
+#: **exactly 0.0**. Both are real readings a fund publishes -- a position
+#: closed to nothing, a collateral line at zero weight -- and both are what a
+#: truthiness test (`if cell:`) silently discards. The discriminator uses
+#: `etf._clean`, under which `0` and `0.0` are PRESENT.
+MULTIBLOCK_HOLDINGS: list[tuple] = [
+    ("BBG000BBQCY0", "NVIDIA CORP", "NVDA", 8.177, 1200.0, 987654.25),
+    ("BBG000B9XRY4", "APPLE INC", "AAPL", 7.25, 0, 0.0),
+    ("BBG00LENDCOL", "SECURITIES LENDING COLLATERAL", None, 0.0, None, None),
+]
+
+#: The id of the holding the date block deliberately does NOT cover.
+MULTIBLOCK_UNDATED_ID = "BBG000B9XRY4"
+#: An identifier that appears in the date block and in no constituent.
+MULTIBLOCK_ORPHAN_ID = "BBG00UNKNOWNX"
+
+
+def multiblock_grid(
+    *,
+    as_of: str = "2026-09-17",
+    provenance_date: str = "2026-09-18",
+    date_block_first: bool = False,
+    reverse_holdings: bool = False,
+    reverse_dates: bool = False,
+    tickerless: bool = False,
+    extra_date_rows: Sequence[tuple[str, str]] = (),
+) -> list[list[Any]]:
+    """A 46-column, two-block `holdings()` spill.
+
+    Composition, stated because §8's arithmetic is easy to misread: **three**
+    constituents and **three** rows in the identifier+`DATES` block -- two that
+    match a constituent, one orphan. The third constituent
+    (`MULTIBLOCK_UNDATED_ID`) is covered by no date row at all, which is how a
+    `report_date=None` is reached without inventing one.
+
+    `provenance_date` differs from `as_of` on purpose. It fills every
+    `*.ID_DATE` companion, so a parser that fell back to one would produce a
+    visibly wrong snapshot date rather than a plausible one.
+
+    The reordering flags swap the blocks and the rows within them. The join is
+    by identifier, so every arrangement has to produce an identical result --
+    which is the only way to show that "rows 19-35" is not being read anywhere.
+
+    `tickerless=True` is the dangerous shape and it is the one this repo
+    already models: `treasury_grid` gives every bill an id and a `None` ticker,
+    because a Treasury bill's Bloomberg id is not a quote-symbology ticker.
+    `holding_key` then falls back to the id -- and a date row for that holding
+    carries the same id, no ticker and no name, so it produces the SAME key.
+    `etf_holding`'s primary key is `(fund, as_of, constituent_ticker)` and the
+    upsert is `ON CONFLICT ... DO UPDATE SET` over every value column, so the
+    date row does not add a phantom beside the real constituent: it OVERWRITES
+    it with nulls, and the stored row count does not move. That is worse than
+    the phantom case in the only way that matters -- nothing about the output
+    looks wrong.
+    """
+    index = {h: i for i, h in enumerate(MULTIBLOCK_HEADERS)}
+
+    def blank() -> list[Any]:
+        return [None] * len(MULTIBLOCK_HEADERS)
+
+    def constituent(id_bb, name, ticker, weight, position, market_value):
+        r = blank()
+        r[index["ID"]] = id_bb
+        r[index["id().value"]] = id_bb
+        r[index["name"]] = name
+        r[index["ticker"]] = ticker
+        r[index["weights"]] = weight
+        r[index["id().position"]] = position
+        r[index["id().reported_mkt_val"]] = market_value
+        r[index["crncy"]] = "USD"
+        r[index["country_iso"]] = "US"
+        r[index["srch_asset_class"]] = "Equities"
+        r[index["security_typ"]] = "Common Stock"
+        r[index["classification_name(BICS,1)"]] = "Technology"
+        r[index["classification_name(GICS,1)"]] = "Information Technology"
+        for stem in ("name", "ticker", "crncy", "country_iso", "security_typ2"):
+            r[index[f"{stem}.SOURCE"]] = "BLOOMBERG"
+            r[index[f"{stem}.POSITION_TYPE"]] = "HOLDING"
+            r[index[f"{stem}.ID_DATE"]] = provenance_date
+        # A real sentinel where Bloomberg has nothing: a share has no maturity.
+        r[index["maturity.SOURCE"]] = "#N/A Field Not Applicable"
+        r[index["maturity.ID_DATE"]] = provenance_date
+        # `DATES` is BLANK on every constituent row. That is the observed shape.
+        return r
+
+    def dated(id_bb: str, day: str, *, bare_id: bool = True) -> list[Any]:
+        r = blank()
+        # One date row populates only `id().value` and leaves the bare `ID`
+        # column empty, because nothing guarantees a companion block fills the
+        # same identifier column the primary block did.
+        r[index["ID"]] = id_bb if bare_id else None
+        r[index["id().value"]] = id_bb
+        r[index["DATES"]] = day
+        return r
+
+    holdings = [
+        constituent(h[0], h[1], None if tickerless else h[2], *h[3:])
+        for h in MULTIBLOCK_HOLDINGS
+    ]
+    if reverse_holdings:
+        holdings.reverse()
+
+    dates = [
+        dated(MULTIBLOCK_HOLDINGS[2][0], as_of),
+        dated(MULTIBLOCK_ORPHAN_ID, as_of),
+        dated(MULTIBLOCK_HOLDINGS[0][0], as_of, bare_id=False),
+    ]
+    dates += [dated(i, d) for i, d in extra_date_rows]
+    if reverse_dates:
+        dates.reverse()
+
+    blocks = [dates, holdings] if date_block_first else [holdings, dates]
+    # A separator row between the blocks, which Excel produces and which must
+    # classify as BLANK rather than as anything.
+    return [list(MULTIBLOCK_HEADERS), *blocks[0], blank(), *blocks[1]]
+
+
+def sheet_from_grid(grid: Sequence[Sequence[Any]], ticker: str = "NVDY"):
+    """`(formula_book, value_book, sheet_name)` for `workbook._read_helper_sheet`.
+
+    Two books because the importer needs both views: openpyxl gives a formula
+    OR a value, never both, and the reader has to tell "a formula that has
+    never been calculated" from "a cell that is genuinely empty".
+    """
+    from ramos.enrichment import etf as _etf
+
+    name = _etf.helper_sheet_name(ticker)
+    values = openpyxl.Workbook()
+    formulas = openpyxl.Workbook()
+    for book, is_value in ((values, True), (formulas, False)):
+        ws = book.active
+        ws.title = name
+        if not is_value:
+            ws["A1"] = _etf.holdings_formula(ticker)
+    ws = values[name]
+    for r, cells in enumerate(grid, start=1):
+        for c, value in enumerate(cells, start=1):
+            if value is not None:
+                ws.cell(row=r, column=c, value=value)
+    if ws["A1"].value is None:
+        ws["A1"] = "spilled"
+    return formulas, values, name

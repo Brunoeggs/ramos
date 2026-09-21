@@ -226,6 +226,17 @@ def _workbook_layout_is_old(path: Path) -> bool:
         return True
 
 
+#: The public name for the staleness check above.
+#:
+#: `download_master` needs it for the reason recorded there: the file on disk is
+#: written by whichever release last synced, so after a layout bump the download
+#: button was handing operators a workbook this application's own importer
+#: refuses. Exported rather than reaching into the private name, so the one
+#: definition of "old layout" stays one definition -- two answers to that
+#: question is how a generator and an importer drift apart in the first place.
+workbook_layout_is_stale = _workbook_layout_is_old
+
+
 def _diff(
     live: Sequence[Mapping[str, Any]], recorded: Sequence[Mapping[str, Any]]
 ) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
@@ -1289,6 +1300,67 @@ def _import_etf_layer(conn: Any, read: wb.Read) -> EtfImportResult:
                 f"{sheet.ticker}: the holdings result carried column(s) Ramos "
                 f"has no name for and did not store: "
                 f"{', '.join(sheet.unmatched_headers[:6])}."
+            )
+        # A column this fund's query did not ask for. Reported because the
+        # STORED value is NULL either way, and only this sentence separates
+        # "Ramos did not ask" from "Bloomberg had nothing to say" -- which are
+        # a fact about this application and a fact about the vendor, and the
+        # first is fixable while the second is not. The sheet phrases it from
+        # its own formula, so a workbook refreshed under an older table still
+        # reports what it actually asked.
+        notes.extend(sheet.omission_notes)
+        # The keyed multi-block audit. Every one of these is an absence or a
+        # disagreement the SNAPSHOT cannot carry -- `etf_holding` has one
+        # `as_of` and no per-constituent date column -- so if they are not said
+        # here they are not said anywhere, and this pass exists because a
+        # per-holding fact that nobody prints is indistinguishable from one
+        # that was never true.
+        if sheet.date_rows:
+            # The accounting, so the counts close. `date_rows` was a field
+            # nobody printed, and the rows it counts that reach neither
+            # `keyed` nor `orphan_date_ids` -- a companion Ramos could not key
+            # or could not date -- would otherwise leave no trace whatever.
+            joined = len(sheet.rows) - len(sheet.undated_constituents)
+            notes.append(
+                f"{sheet.ticker}: Bloomberg answered in more than one block. "
+                f"{sheet.date_rows} row(s) carried a report date and no "
+                f"constituent data; {joined} joined onto a holding, "
+                f"{len(sheet.orphan_date_ids)} matched none, and "
+                f"{sheet.unkeyed_date_rows} could not be read."
+            )
+        if sheet.unreadable_rows:
+            notes.append(
+                f"{sheet.ticker}: {sheet.unreadable_rows} row(s) carried a "
+                "value but no name, ticker or identifier, so there was "
+                "nothing to store them under. They were not counted as "
+                "constituents."
+            )
+        if sheet.undated_constituents:
+            named = ", ".join(sheet.undated_constituents[:8])
+            extra = len(sheet.undated_constituents) - 8
+            notes.append(
+                f"{sheet.ticker}: Bloomberg returned no report date for "
+                f"{len(sheet.undated_constituents)} of {len(sheet.rows)} "
+                f"constituents ({named}{f' and {extra} more' if extra > 0 else ''}). "
+                f"They are stored under the snapshot's own date, {sheet.as_of}, "
+                "which is the only date this table holds; nothing claims "
+                "Bloomberg dated them individually."
+            )
+        if sheet.conflicting_date_ids:
+            notes.append(
+                f"{sheet.ticker}: Bloomberg gave more than one report date for "
+                + ", ".join(sheet.conflicting_date_ids[:8])
+                + ". Neither was used -- a contradiction is not evidence -- so "
+                "those constituents carry no report date."
+            )
+        if sheet.orphan_date_ids:
+            notes.append(
+                f"{sheet.ticker}: the holdings result carried report dates for "
+                + ", ".join(sheet.orphan_date_ids[:8])
+                + ", which match no constituent it returned. Reported rather "
+                "than merged: an unmatched identifier on one side and an "
+                "undated holding on the other is how a symbology mismatch "
+                "looks, and guessing at one writes a confident wrong date."
             )
 
         security_id = ids.get(sheet.ticker)

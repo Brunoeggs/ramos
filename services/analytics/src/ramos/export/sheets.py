@@ -83,7 +83,7 @@ FIRST_ROW = 13
 
 #: The rightmost column either authored sheet uses. Every row is filled out to
 #: here, for the reason in the module docstring.
-LAST_COL = "N"
+LAST_COL = "O"
 
 TITLE = "MODEL COMPARISON"
 DETAILS_TITLE = "EXPORT DETAILS"
@@ -197,7 +197,13 @@ COLUMNS: tuple[Column, ...] = (
     # total returns over different windows do not compare, and a comparison
     # sheet is the worst place to put a figure that cannot be compared.
     Column("E", "Since", "since", S_DATE),
-    Column("F", "Ramos Risk Score", "score", S_INT),
+    # The questionnaire axis, not the legacy 1-99 one. This column used to carry
+    # `Ramos Risk Score` on the 0-99 scale -- a second, differently-calibrated
+    # risk classification travelling to clients in the same workbook the
+    # advisor's own screens had already moved off. One client-facing score, and
+    # it is the one the firm's models and its client questionnaire are both
+    # defined on. `S_INT` is the General format, so 14.5 prints as 14.5.
+    Column("F", "Ramos Portfolio Risk Score", "score", S_INT),
     Column("G", "Modeled Volatility", "modeled_volatility", S_PCT1),
     Column("H", "Realized Volatility", "realized_volatility", S_PCT1),
     Column("I", "Max Drawdown", "max_drawdown", S_PCT1),
@@ -209,6 +215,12 @@ COLUMNS: tuple[Column, ...] = (
     Column("L", "Est. Annual Income", "annual_income", S_MONEY, detail_cell="Q3"),
     Column("M", "Annual Yield", "annual_yield", S_PCT2, detail_cell="Q7"),
     Column("N", "Fund Expense", "fund_expense", S_PCT2),
+    # APPENDED rather than inserted beside the score, deliberately: every column
+    # letter here is written into the sheet directly, so slotting a column in
+    # the middle would renumber every one after it for a label. The band is the
+    # score's own words -- "Model 4 - Moderate High Growth & Income" -- and
+    # without it a reader has a number on an axis the workbook never explains.
+    Column("O", "Risk Band", "band", S_TEXT),
 )
 
 BANDS: tuple[Band, ...] = (
@@ -216,6 +228,11 @@ BANDS: tuple[Band, ...] = (
     Band("Risk", "F", "J"),
     Band("Performance", "K", "K"),
     Band("Income & Cost", "L", "N"),
+    # Its own group rather than folded into "Risk": the band is the
+    # questionnaire's word for the score, not another risk measurement, and
+    # putting it under "Income & Cost" -- the group it physically abuts -- would
+    # file it under the wrong heading.
+    Band("Alignment", "O", "O"),
 )
 
 #: Column widths. A, B, C and D are the template's own, to the decimal, because
@@ -228,14 +245,17 @@ WIDTHS: tuple[tuple[int, int, float], ...] = (
     (3, 3, 9.6328125),  # template
     (4, 4, 22.08984375),  # template
     (5, 5, 11.5),  # E  Since
-    (6, 6, 10.5),  # F  Ramos Risk Score
+    (6, 6, 13.5),  # F  Ramos Portfolio Risk Score
     (7, 8, 11.5),  # G,H Modeled / Realized Volatility
     (9, 9, 11.5),  # I  Max Drawdown
     (10, 10, 7.5),  # J  Beta
     (11, 11, 11.5),  # K  Annualized Return
     (12, 12, 14.5),  # L  Est. Annual Income
     (13, 14, 11.5),  # M,N Annual Yield / Fund Expense
-    (15, 16384, 12.81640625),  # the template's default
+    # O carries words rather than a figure -- "Model 4 - Moderate High Growth &
+    # Income" -- so it is the one wide column on the sheet.
+    (15, 15, 34.0),  # O  Risk Band
+    (16, 16384, 12.81640625),  # the template's default
 )
 
 #: The details sheet is a list of sentences, so it needs one label column and one
@@ -277,6 +297,10 @@ class Row:
     annual_income: float | None = None
     annual_yield: float | None = None
     fund_expense: float | None = None
+    #: The questionnaire band this row's score falls in, as words. A string
+    #: rather than a number because that is what it is; an empty string is the
+    #: absence, matching how the other text cell on this sheet reports one.
+    band: str = ""
     #: The tab this row's detail sheet is on, so a reader can find it. Not a
     #: hyperlink: that needs a relationship part per sheet, and the tab name is
     #: already the whole answer.
@@ -514,6 +538,19 @@ def sheet_xml(
                 written["D"] = _cell(f"D{r}", column.style)
             elif value is None:
                 written[column.letter] = _cell(ref, column.style, na=True)
+            elif isinstance(value, str):
+                # A TEXT column other than the model name -- the risk band is
+                # the first. An empty string is an absence and is written as a
+                # real `#N/A` rather than a blank, for the reason every numeric
+                # cell here does: Excel reads a blank as nothing-in-particular,
+                # and a model with no score must not look like a model whose
+                # band merely failed to render. A book that cannot be scored
+                # then shows `#N/A` in both F and O, which agrees with itself.
+                written[column.letter] = (
+                    _cell(ref, column.style, text=value)
+                    if value
+                    else _cell(ref, column.style, na=True)
+                )
             elif isinstance(value, date):
                 written[column.letter] = _cell(
                     ref, column.style, number=float(_excel_date(value))

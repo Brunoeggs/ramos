@@ -86,13 +86,12 @@ class Column:
 #: map to them. The four that are not here are named in the module docstring of
 #: `comparison/extras.py`: ROMAD is the existing Calmar, and a grade is refused.
 COLUMNS: tuple[Column, ...] = (
-    # --- the default seven
-    Column(
-        "risk_score", "Ramos Risk Score", "Risk", "score",
-        unit="score", default=True,
-        note="Phase 5's 1-99 reading of the 95% six-month probable decline. "
-        "Computed for a model; a benchmark has no risk profile to score.",
-    ),
+    # The legacy 1-99 "Ramos Risk Score" column was here and was DEFAULT-ON, so
+    # every reader of the Modeled Performance table got a second portfolio risk
+    # classification beside the questionnaire one without asking for it. Removed
+    # with the gauge above it for the same reason; the computation it read is
+    # untouched and still serves the Diversification Effect, the Alignment
+    # screen, the Reports section and any standing monitor rule.
     Column(
         "beta", "Beta", "Relative", "relative", "beta", unit="ratio", default=True,
         note="OLS slope of the subject's daily returns on the benchmark's.",

@@ -51,6 +51,7 @@ from ramos.db import enrichment as store
 from ramos.db.engine import DatabaseNotConfigured, session
 from ramos.deliverables.format import long_day, stamp
 from ramos.enrichment.types import Field, Status
+from ramos.enrichment import workbook
 from ramos.enrichment.workbook import WorkbookLocked, WorkbookUnreadable
 from ramos.pipeline import enrichment as pipeline
 
@@ -122,9 +123,22 @@ def enrichment_screen(request: Request, error: str = "", done: str = "") -> Resp
             )
         ),
     )
+    # Read ONCE, here, and passed down. The screen has to be able to say the
+    # workbook on disk is older than this Ramos can read -- which is the whole
+    # of the production incident: the file was layout 3, Download correctly
+    # refused it, and nothing on this page ever mentioned the mismatch. The
+    # operator's browser saved the refusal's HTML as `enrichment.htm`, which
+    # looks like a broken download rather than an instruction, and the
+    # condition was ultimately cleared from a shell.
+    stale = pipeline.workbook_layout_is_stale(path)
+    stamped = _stamped_version(path)
+
     body += _banner(error, done)
+    body += _layout_section(
+        request, stale=stale, stamped=stamped, exists=path.exists()
+    )
     body += _state_section(state, workbook_exists=path.exists())
-    body += _controls(request, path=str(path), exists=path.exists())
+    body += _controls(request, path=str(path), exists=path.exists(), stale=stale)
     body += _waiting_section(waiting, path=str(path))
     body += _coverage_section(active, values)
     body += _sources_section()
@@ -260,7 +274,97 @@ def _banner(error: str, done: str) -> str:
     return ""
 
 
-def _controls(request: Request, *, path: str, exists: bool) -> str:
+def _stamped_version(path: Any) -> int | None:
+    """The layout a file claims, or `None` when it will not say.
+
+    `workbook.stamped_version` opens the workbook, and openpyxl raises on a file
+    it cannot parse -- a truncated write, a half-finished `os.replace`, a
+    synced folder caught mid-copy. `workbook_layout_is_stale` already swallows
+    that and answers `True`, but the screen called `stamped_version` a SECOND
+    time, directly and unguarded, so a corrupt file would have raised straight
+    out of the one route whose entire job is to say the workbook is broken and
+    offer the repair. The screen would 500 in exactly the state it exists for.
+
+    `None` is the same answer the caller already renders as "unreadable", so the
+    corrupt case and the no-version-cell case converge on one honest word.
+    """
+    try:
+        if not path.exists():
+            return None
+        return workbook.stamped_version(path)
+    except Exception as exc:  # noqa: BLE001 - unreadable is a state, not a crash
+        log.info("enrichment: could not read %s's layout version: %s", path, exc)
+        return None
+
+
+def _layout_section(
+    request: Request, *, stale: bool, stamped: int | None, exists: bool
+) -> str:
+    """Say so, on the page, when the workbook on disk cannot be read.
+
+    Rendered only when something is wrong, for the reason `_state_section` gives
+    about announcing normality. When something IS wrong this is the first thing
+    under the banner, because every other control on the screen is either
+    unusable or misleading until it is fixed:
+
+      * Download refuses, and a refused download is a redirect the browser saves
+        as an HTML file -- the exact shape of the production report.
+      * Import refuses, naming a sheet the operator cannot add by hand.
+      * Sync is the remedy but is named for the universe rather than for the
+        workbook, so nothing on the page connects it to the problem.
+
+    The button posts `force=1` so the repair is deterministic rather than
+    conditional on the universe having also changed.
+    """
+    if not stale:
+        return ""
+
+    if not exists:
+        headline = "There is no master workbook for this workspace yet."
+        detail = (
+            "Nothing has written one. Build it now -- it takes a moment and "
+            "changes nothing else."
+        )
+    else:
+        version = stamped if stamped is not None else "unreadable"
+        headline = (
+            f"The master workbook on disk is layout {version}; this Ramos "
+            f"writes and reads layout {workbook.SCHEMA_VERSION}."
+        )
+        detail = (
+            "Download and Import are refused while that is true, because the "
+            "file cannot be imported and a refused download arrives as a web "
+            "page rather than a workbook. Rebuilding replaces it with the "
+            "current layout. Values already imported are kept: they are written "
+            "back into the new file, so no Bloomberg refresh is lost."
+        )
+
+    button = (
+        f'<form method="post" action="{PATH}/sync" class="inline-form"'
+        ' data-pending-message="Rebuilding the master workbook at the current'
+        ' layout. This may take a moment.">'
+        f"{_csrf(request)}"
+        '<input type="hidden" name="force" value="1">'
+        '<button type="submit" class="btn primary" '
+        'data-pending-label="Rebuilding...">'
+        f'{icon("refresh")}<span class="btn-label">'
+        f"Rebuild workbook (layout {workbook.SCHEMA_VERSION})</span></button>"
+        '<span class="u-sr" role="status" data-pending-status></span>'
+        "</form>"
+    )
+    return d.section(
+        d.callout(
+            f"<p><strong>{esc(headline)}</strong></p><p>{esc(detail)}</p>{button}",
+            tone="warn",
+            icon_name="alert",
+        ),
+        heading="Workbook layout",
+    )
+
+
+def _controls(
+    request: Request, *, path: str, exists: bool, stale: bool = False
+) -> str:
     """The two buttons, and the four steps between them.
 
     The steps are on the screen rather than in a manual because the middle two
@@ -317,9 +421,18 @@ def _controls(request: Request, *, path: str, exists: bool) -> str:
     # A link, not a form. A download changes nothing on the server, so it is a
     # GET; making it a POST for symmetry with the other two would mean a CSRF
     # token on a route that reads a file.
+    # `stale` disables it for the same reason `exists` does, and it is the
+    # more important of the two: a stale-layout download does not fail
+    # visibly, it returns a redirect the browser saves as `enrichment.htm`.
+    # Offering the control in that state is offering a download that cannot
+    # work.
     fetch = (
         f'<a class="btn" href="{PATH}/master" download'
-        + ("" if exists else ' aria-disabled="true" aria-describedby="import-why"')
+        + (
+            ""
+            if (exists and not stale)
+            else ' aria-disabled="true" aria-describedby="import-why"'
+        )
         + ">"
         f'{icon("download")}'
         '<span class="btn-label">Download master workbook</span>'
@@ -746,8 +859,21 @@ def _grid(headers: list[str], rows: list[list[str]], *, caption: str) -> str:
 
 
 @router.post(f"{PATH}/sync")
-def sync_universe(request: Request) -> Response:
+async def sync_universe(request: Request) -> Response:
     """Recompute the universe and rewrite the workbook if it changed.
+
+    **`force=1` makes it rewrite regardless**, and that is what the repair
+    button on the screen posts. `_sync` already rebuilds a stale-layout file
+    without it -- `workbook_layout_is_stale` is the first term of its
+    `unchanged` gate -- so force is not what fixes the upgrade case. It is what
+    makes the repair DETERMINISTIC: an operator told to press a button to fix a
+    broken workbook must not have to reason about whether the universe also
+    changed, and must not be told 'the workbook was left alone' by the one
+    control offered as the remedy.
+
+    Still a POST carrying a CSRF token. The RC4 property that a GET never
+    mutates the workbook is untouched; this is the explicit state-changing
+    action that property assumed would exist.
 
     Every failure comes back as a message on the screen, never as a stack trace
     and never as a JSON body — this route answers a form submission, so an
@@ -756,10 +882,12 @@ def sync_universe(request: Request) -> Response:
     `api/monitoring.py` established and the export routes follow.
     """
     who = require_principal(request)
+    form = await request.form()
+    force = str(form.get("force") or "").strip() in ("1", "true", "yes", "on")
     try:
         with session() as conn:
             result = pipeline.sync(
-                conn, user_id=who.user_id, tenant_id=who.tenant_id
+                conn, user_id=who.user_id, tenant_id=who.tenant_id, force=force
             )
     except DatabaseNotConfigured as exc:
         return _back(str(exc), ok=False)
@@ -856,24 +984,98 @@ def download_master(request: Request) -> Response:
     stamped with a generation the *screen* did not show, and an operator who
     downloaded twice would get two workbooks with different stamps for the same
     universe. `Sync security universe` is the one thing that writes it.
+
+    **With one exception, and it is the whole reason this function is not three
+    lines: a STALE LAYOUT is regenerated first.** The file on disk was written by
+    whichever release last ran a sync, and a layout upgrade does not reach back
+    and rewrite it. So after the v4 release the button handed the operator a v3
+    workbook -- `Control` and `Universe`, no `ETF_Master` -- which this
+    application's own importer then correctly refused, naming a sheet the
+    operator had no way to add. Reported from production exactly that way.
+
+    `sync` already knows how to fix it: `_workbook_layout_is_old` is in its
+    `unchanged` predicate precisely so a layout bump forces a rewrite. What was
+    missing is that nothing *called* it -- the mutating handlers fire
+    `sync_quietly` only when a model changes, and a workspace whose models are
+    settled never rewrote. Downloading is the one moment the freshness of that
+    file provably matters, so it is checked here and delegated to `sync`, which
+    stays the only writer.
+
+    The generation-stamp argument above is untouched by this: a current-layout
+    workbook is still streamed exactly as it sits. A stale-layout one had no
+    usable stamp to preserve, because it could not be imported at all.
     """
     who = require_principal(request)
     try:
         path = pipeline.workbook_path(who.tenant_id)
+        # Order matters. `workbook_layout_is_stale` answers True for a MISSING
+        # file as well as a wrong-version one, so testing it first made the
+        # never-synced case fall into the version-mismatch branch and told the
+        # operator their workbook was "layout unreadable" -- asserting a broken
+        # file exists when none was ever written, and leaving the accurate
+        # message below unreachable. `_layout_section` distinguishes the two;
+        # this now does too.
         if not path.exists():
             return _back(
                 "There is no master workbook yet. Run Sync security universe "
                 "first -- it writes the file this downloads.",
                 ok=False,
             )
+        if pipeline.workbook_layout_is_stale(path):
+            # REFUSED, not rebuilt, and the refusal is the fix. Three reasons,
+            # each of which alone would be enough:
+            #
+            # 1. This is a GET. `export.xlsx` was moved to POST precisely
+            #    because a GET with side effects is triggerable by any page
+            #    through an `<img>` or a prefetch and the middleware asks for no
+            #    CSRF token on a method it treats as safe. Rebuilding here would
+            #    put a database and filesystem write back on exactly that
+            #    footing, for the highest-privilege role in the system.
+            # 2. `sync` does not raise when it cannot write. A lost
+            #    `store.claim` -- ordinary contention with the workstation agent
+            #    or with the background sync any model edit fires -- comes back
+            #    as `SyncResult(status="locked")`. A rebuild-then-stream would
+            #    have read that as success and served the stale file anyway,
+            #    which is the production defect verbatim.
+            # 3. `wb.save` replaces the file. If the operator has the workbook
+            #    open mid-refresh, a rebuild triggered by their own download
+            #    click can discard the refresh they are part-way through.
+            #
+            # So the operator is TOLD instead. That is the whole of the original
+            # bug: they downloaded a v3 workbook, the importer refused it naming
+            # a sheet they had no way to add, and nothing connected the two.
+            version = _stamped_version(path)
+            return _back(
+                f"This workspace's master workbook is layout "
+                f"{version if version is not None else 'unreadable'}, and this "
+                f"Ramos writes and reads layout {workbook.SCHEMA_VERSION}. "
+                "Downloading it would hand you a file the import step then "
+                "refuses. Run Sync security universe -- it rewrites the "
+                "workbook at the current layout -- and download it again.",
+                ok=False,
+            )
         data = path.read_bytes()
     except DatabaseNotConfigured as exc:
+        return _back(str(exc), ok=False)
+    except (WorkbookLocked, WorkbookUnreadable) as exc:
         return _back(str(exc), ok=False)
     except OSError as exc:
         rid = request_id_of(request)
         log.exception("enrichment: could not read the master (request %s)", rid)
         return _back(
             f"The master workbook could not be read. Reference {rid}. "
+            f"({type(exc).__name__})",
+            ok=False,
+        )
+    except Exception as exc:  # noqa: BLE001 - reported, never a stack trace
+        # The tail every other handler in this module has, and this one lacked.
+        # A route that answers a click must not hand the operator a framework
+        # error page; `sync_universe`, `import_refreshed` and `upload_master`
+        # all end their chain this way and this one now does too.
+        rid = request_id_of(request)
+        log.exception("enrichment: the master download failed (request %s)", rid)
+        return _back(
+            f"The master workbook could not be prepared. Reference {rid}. "
             f"({type(exc).__name__})",
             ok=False,
         )

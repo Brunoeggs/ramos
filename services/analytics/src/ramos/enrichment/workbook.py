@@ -45,12 +45,12 @@ from __future__ import annotations
 import logging
 import os
 import shutil
-from dataclasses import dataclass, field as dc_field
+from dataclasses import dataclass, field as dc_field, replace as dc_replace
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
-from ramos.enrichment import etf
+from ramos.enrichment import etf, profiles
 from ramos.enrichment.etf import FundField, HoldingColumn
 from ramos.enrichment.types import (
     Field,
@@ -154,7 +154,34 @@ CONTROL_CELLS: dict[str, str] = {
 #: as un-asked. Two Control cells move with it (`etf_candidates`,
 #: `categories`), which is exactly the kind of change
 #: `layout_fingerprint` was extended to be able to see.
-SCHEMA_VERSION = 4
+#: Bumped 4 -> 5 by the BQL holdings correction.
+#:
+#: A version 4 workbook is not merely older, it is UNUSABLE: its `_BQL_` sheets
+#: carry `as_of_date` and `market_value`, which Bloomberg rejects outright with
+#: `#N/A Invalid Parameter: Undefined item: as_of_date`. An operator who kept a
+#: v4 file and pressed Refresh All would get `#N/A` across every fund sheet --
+#: the exact production symptom this release fixes.
+#:
+#: So the bump is not bookkeeping. It is what makes `workbook_layout_is_stale`
+#: true for those files, which routes the operator to regenerate and get a
+#: query Bloomberg will actually answer. Importing a v4 file would not corrupt
+#: anything -- the header aliases still resolve and the quantities are the same
+#: -- it would simply import nothing, silently, for the second time.
+#:
+#: Bumped 5 -> 6 once the holdings BQL was validated against Bloomberg itself
+#: rather than reasoned about, and for the same reason as 4 -> 5: a version 5
+#: sheet asks for a bare `position`, which is an item of exactly the shape
+#: Bloomberg had already rejected by name twice. A v5 file is therefore not
+#: merely older either -- its `Position` column is the one thing a refreshed
+#: sheet would come back without, and a partially answered query is worse than
+#: a refused one because it looks like an answer.
+#:
+#: The bump is also what carries the per-fund omissions. `layout_fingerprint`
+#: pins the formula for a PROBE ticker, so it moves with the expression list
+#: and not with the table -- which is right: adding a fund to
+#: `profiles.OMISSIONS` changes one fund's sheet, and `record_generation`
+#: already advances a generation when the universe or the layout changes.
+SCHEMA_VERSION = 6
 
 
 def stamped_version(path: Path) -> int | None:
@@ -806,16 +833,20 @@ def _write_helper_sheets(
         names.append(sheet_name)
 
     for row in funds:
+        # Applied unconditionally, and empty for every fund but the declared
+        # exceptions. The decision lives in `profiles`, which is the one module
+        # in this path allowed to name a fund; nothing here branches on one.
+        omit = profiles.omitted_columns(row.ticker)
         add(
             row.ticker,
             etf.helper_sheet_name(row.ticker),
-            etf.holdings_formula(row.ticker),
+            etf.holdings_formula(row.ticker, omit=omit),
         )
         for day in history.get(row.ticker.upper(), ()):
             add(
                 f"{row.ticker}@{day.isoformat()}",
                 etf.helper_sheet_name(f"{row.ticker}_{day:%Y%m%d}"),
-                etf.holdings_formula(row.ticker, as_of=day),
+                etf.holdings_formula(row.ticker, as_of=day, omit=omit),
             )
     return names
 
@@ -857,10 +888,94 @@ class HoldingsSheet:
     uncalculated: bool = False
     unmatched_headers: tuple[str, ...] = ()
     requested_as_of: date | None = None
+    #: Columns this sheet's own formula did not ask Bloomberg for.
+    #:
+    #: Read off the anchor formula rather than recomputed from `profiles`, so
+    #: it describes the file in front of the importer rather than what this
+    #: release would have written. A workbook refreshed before a fund was added
+    #: to the table, or after it was removed, therefore reports what it
+    #: actually asked -- which is the only thing that explains the answer it
+    #: came back with.
+    not_requested: tuple[HoldingColumn, ...] = ()
+    #: The anchor held something this code could not read as a holdings query,
+    #: so what was asked for is UNKNOWN -- a third state, and the one an empty
+    #: `not_requested` would otherwise be silently doing duty for.
+    #:
+    #: `etf.requested_columns` answers `None` rather than `()` precisely
+    #: because an empty tuple asserts that nothing was omitted, and that is a
+    #: claim. Collapsing the two here would put the claim back one layer down:
+    #: every omission note would vanish, the absences they explain would stay,
+    #: and nothing anywhere would say why. Reachable through a hand-edited
+    #: formula -- wrapping the call in `IFERROR` is an ordinary spreadsheet
+    #: reflex -- or a sheet restored from an older layout.
+    request_unreadable: bool = False
+    #: BQL's provenance companions (`name.ID_DATE`, `weights.SOURCE`, ...).
+    #: Carried separately from `unmatched_headers` so that list stays short
+    #: enough to act on. Never matched to a column -- see `etf.metadata_owner`.
+    metadata_headers: tuple[str, ...] = ()
+    #: How many rows of this spill were a KEYED COMPANION block rather than
+    #: constituents. Non-zero says Bloomberg answered in more than one block,
+    #: which is a fact about the shape of the result and worth reporting.
+    date_rows: int = 0
+    #: Every DISTINCT report date the joined constituents resolved to. One is
+    #: the ordinary case and becomes `as_of`; more than one is a refusal, and
+    #: this is what names them.
+    report_dates: tuple[date, ...] = ()
+    #: `HoldingRow.key` for every constituent Bloomberg supplied no date for.
+    #: They are still constituents and are still stored -- under the snapshot's
+    #: own `as_of`, which is the only date `etf_holding` has room for. What is
+    #: NOT asserted is that Bloomberg dated them, and this is where that is
+    #: said. See `HoldingRow.report_date`.
+    undated_constituents: tuple[str, ...] = ()
+    #: Identifiers that appeared in a date block and matched no constituent.
+    #: Reported rather than dropped: an orphan on one side and an undated
+    #: holding on the other is the signature of a symbology mismatch, and
+    #: `etf.identifier_key` deliberately does not paper over one.
+    orphan_date_ids: tuple[str, ...] = ()
+    #: Companion rows Ramos could not key or could not date, and rows that
+    #: classified as constituents and named nothing. Neither can appear in any
+    #: other field, so without these two counts they leave no trace at all.
+    unkeyed_date_rows: int = 0
+    unreadable_rows: int = 0
+    #: Identifiers a date block gave MORE THAN ONE date for. Those holdings
+    #: keep `report_date=None` rather than taking the newer: a contradiction is
+    #: not evidence, and picking from it silently is the behaviour this whole
+    #: pass exists to remove.
+    conflicting_date_ids: tuple[str, ...] = ()
 
     @property
     def ok(self) -> bool:
         return self.problem is None and not self.uncalculated and bool(self.rows)
+
+    @property
+    def omission_notes(self) -> tuple[str, ...]:
+        """One sentence per column this sheet did not ask about.
+
+        Phrased from the SHEET, not from the table, for the reason above. A
+        column with no recorded reason still gets a sentence: "not asked" is
+        the fact that matters to a reader looking at a blank sector, and it is
+        a very different statement from "Bloomberg had nothing to say".
+        """
+        if self.request_unreadable:
+            # The absences are still there; only the explanation is missing.
+            # Saying so is the whole point -- an operator who reads no omission
+            # note concludes every column was asked for, which is exactly the
+            # unearned confidence `requested_columns` refuses to hand out.
+            return (
+                f"{self.ticker}: the holdings query on this sheet is not in the "
+                "form Ramos writes, so which columns it asked Bloomberg for "
+                "could not be established. Any blank column below is "
+                "unexplained rather than expected. Re-run Sync security "
+                "universe to rebuild the sheet.",
+            )
+        out: list[str] = []
+        for column in self.not_requested:
+            why = profiles.omission_reason(self.ticker, column)
+            out.append(
+                f"{column.spec.label} was not requested for {self.ticker}"
+                + (f": {why}." if why else ".")
+            )
+        return tuple(out)
 
 
 def _read_etf_master(
@@ -965,58 +1080,216 @@ def _read_helper_sheet(
         return refuse("the holdings query returned no rows")
 
     columns, unmatched, missing = etf.match_headers(grid[0])
+    companions = etf.metadata_headers(grid[0])
+
+    # What this sheet ASKED for, from the sheet's own formula. `None` when the
+    # anchor is not a holdings formula this code recognises -- in which case
+    # nothing is claimed about the request, rather than an empty tuple claiming
+    # that nothing was requested.
+    asked = etf.requested_columns(anchor_formula)
+    unreadable_request = asked is None
+    not_requested = (
+        tuple(
+            c
+            for c in etf.COLUMN_ORDER
+            if c not in asked and c not in columns
+        )
+        if asked is not None
+        else ()
+    )
+    # `and c not in columns` is load-bearing, not belt-and-braces. This field
+    # exists to EXPLAIN a blank cell, so a column the spill actually carried
+    # has nothing to explain -- and saying "not requested" about a column whose
+    # value is sitting in the database would be a false sentence of exactly the
+    # kind the field was added to prevent. Bloomberg answering something it was
+    # not asked for is not expected; a sheet refreshed under an older omission
+    # table, or edited by hand, reaches it.
     if missing:
-        carried = [str(h) for h in grid[0] if h is not None]
+        # The VALUE headers, with the provenance companions counted rather
+        # than listed. A corrected query comes back forty-four columns wide of
+        # which twenty-seven say nothing about a constituent, and a refusal
+        # that pastes all forty-four is a refusal nobody reads to the end --
+        # which is the same as not reporting the fourteen that matter.
+        carried = [
+            str(h)
+            for h in grid[0]
+            if h is not None and etf.metadata_owner(h) is None
+        ]
         return refuse(
             "the holdings result is missing required column(s): "
             + ", ".join(c.spec.label for c in missing)
-            + f"; it carried {carried}",
+            + f"; it carried {carried}"
+            + (
+                f" and {len(companions)} provenance companion column(s)"
+                if companions
+                else ""
+            ),
             unmatched_headers=unmatched,
+            metadata_headers=companions,
+            not_requested=not_requested,
+            request_unreadable=unreadable_request,
         )
 
-    rows: list[etf.HoldingRow] = []
-    dates: list[date] = []
+    # ---- PASS ONE: classify, parse constituents, collect the keyed dates.
+    #
+    # A `holdings()` spill is a set of KEYED BLOCKS stacked vertically, not one
+    # rectangular table -- see `etf.RowKind`. Every row is classified from the
+    # columns that carry a value before any of it is parsed, so the second block
+    # cannot become constituents and no row index is ever consulted.
+    id_indices = etf.identifier_indices(grid[0])
     date_index = columns.get(HoldingColumn.REPORT_DATE)
-    for i, cells in enumerate(grid[1:], start=1):
-        parsed = etf.parse_row(cells, columns, index=i)
-        if parsed is None:
-            continue
-        rows.append(parsed)
-        if date_index is not None and date_index < len(cells):
-            day = etf.as_date(cells[date_index])
-            if day is not None:
-                dates.append(day)
 
-    if not rows:
+    # PASS ZERO: the sheet's SHAPE, before any row is classified. A dated,
+    # attribute-less row is a companion only where the sheet shows companion
+    # structure -- otherwise a constituent Bloomberg answered nothing about
+    # would be dropped from an ordinary single-block spill. Measured before
+    # this guard existed: `treasury_grid` with one line sentineled went in
+    # with six constituents and came out with five, and the only trace was an
+    # orphan note blaming a symbology mismatch that did not exist.
+    shape = etf.spill_shape(grid[1:], columns, id_indices=id_indices)
+
+    constituents: list[etf.HoldingRow] = []
+    #: identifier -> every date a companion block gave it. A SET, because two
+    #: dates for one line is a contradiction to report rather than a choice to
+    #: make quietly.
+    keyed: dict[str, set[date]] = {}
+    date_rows = 0
+    unkeyed_date_rows = 0
+    unreadable_rows = 0
+
+    for i, cells in enumerate(grid[1:], start=1):
+        kind = etf.classify_row(
+            cells, columns, id_indices=id_indices, shape=shape
+        )
+        if kind is etf.RowKind.BLANK:
+            continue
+        if kind is etf.RowKind.REPORT_DATE:
+            date_rows += 1
+            day = (
+                etf.as_date(cells[date_index])
+                if date_index is not None and 0 <= date_index < len(cells)
+                else None
+            )
+            key = etf.identifier_key(etf.row_identifier(cells, id_indices))
+            if day is not None and key is not None:
+                keyed.setdefault(key, set()).add(day)
+            else:
+                # A companion row Ramos cannot key or cannot date. It can never
+                # become an orphan either, because it never enters `keyed` --
+                # so without this counter it would leave no trace anywhere at
+                # all, which is the shape of silence this pass exists to end.
+                unkeyed_date_rows += 1
+            continue
+        parsed = etf.parse_row(cells, columns, index=i, id_indices=id_indices)
+        if parsed is not None:
+            constituents.append(parsed)
+        else:
+            # Classified a constituent and named nothing -- no name, no ticker,
+            # no identifier. Pre-existing behaviour, and it was an untraced
+            # `continue`; it is counted now for the same reason as above.
+            unreadable_rows += 1
+
+    if not constituents:
         return refuse(
             "the holdings result carried headers and no constituents",
             unmatched_headers=unmatched,
+            metadata_headers=companions,
+            not_requested=not_requested,
+            request_unreadable=unreadable_request,
+            date_rows=date_rows,
         )
-    if not dates:
+
+    # ---- PASS TWO: join the dates onto the constituents BY IDENTIFIER.
+    #
+    # Identifier, never position: the two blocks may be written in any order and
+    # a reordered spill has to produce an identical result. A constituent's OWN
+    # date wins where it has one -- that is a single-block spill, and every
+    # fixture in this suite -- so the join only ever fills an absence.
+    rows: list[etf.HoldingRow] = []
+    matched: set[str] = set()
+    undated: list[str] = []
+    conflicting: set[str] = set()
+
+    for row in constituents:
+        key = etf.identifier_key(row.id_bb)
+        if key is not None and key in keyed:
+            matched.add(key)
+        if row.report_date is not None:
+            rows.append(row)
+            continue
+        days = keyed.get(key) if key is not None else None
+        if days and len(days) == 1:
+            rows.append(dc_replace(row, report_date=next(iter(days))))
+            continue
+        if days:
+            # Two dates for one line. Neither is evidence, so the holding keeps
+            # no date at all rather than the newer of two contradictions.
+            conflicting.add(key)
+        undated.append(row.key)
+        rows.append(row)
+
+    orphans = tuple(sorted(set(keyed) - matched))
+
+    # ---- The snapshot's own date, derived rather than maximised.
+    #
+    # `max()` over every date anywhere in the spill was the accidental
+    # behaviour this replaces: it happened to give the right answer on the
+    # observed NVDY sheet precisely because the only dated rows were the ones
+    # that should never have been constituents.
+    resolved = tuple(sorted({r.report_date for r in rows if r.report_date is not None}))
+    audit: dict[str, Any] = dict(
+        unmatched_headers=unmatched,
+        metadata_headers=companions,
+        not_requested=not_requested,
+        request_unreadable=unreadable_request,
+        date_rows=date_rows,
+        unkeyed_date_rows=unkeyed_date_rows,
+        unreadable_rows=unreadable_rows,
+        report_dates=resolved,
+        undated_constituents=tuple(undated),
+        orphan_date_ids=orphans,
+        conflicting_date_ids=tuple(sorted(conflicting)),
+    )
+
+    if not resolved:
         # No report date, no `as_of`, no snapshot. Dating it by the clock would
         # file today's composition under a date Bloomberg never asserted, and
         # `upsert_etf_holdings` has refused an undated snapshot since Phase 0.
         return HoldingsSheet(
             sheet=sheet_name, ticker=ticker, requested_as_of=requested,
-            rows=tuple(rows), unmatched_headers=unmatched,
+            rows=tuple(rows), **audit,
             problem=(
                 "the holdings result carries no report date; Ramos will not "
                 "date a snapshot from its own clock"
             ),
         )
 
-    # The latest date the result actually carries. A holdings query normally
-    # returns one report date for every constituent; taking the maximum rather
-    # than the first means a result straddling two report dates is filed under
-    # the newer one instead of under whichever constituent came back first,
-    # which is not a property of the fund.
+    if len(resolved) > 1:
+        # EXPLICIT, because `etf_holding` has one `as_of` and it is NOT NULL.
+        # One `holdings()` response describes a fund at one report date, so
+        # several is an anomaly rather than a case to resolve -- and every way
+        # of resolving it files some constituents under a date Bloomberg gave a
+        # different one. `max()` was the old behaviour and it is exactly the
+        # silent choice this refusal replaces. The dates are named so an
+        # operator can see what came back rather than being told it failed.
+        return HoldingsSheet(
+            sheet=sheet_name, ticker=ticker, requested_as_of=requested,
+            rows=tuple(rows), **audit,
+            problem=(
+                "the holdings result carries "
+                f"{len(resolved)} different report dates "
+                f"({', '.join(d.isoformat() for d in resolved)}); a snapshot is "
+                "filed under one date and Ramos will not choose between them"
+            ),
+        )
+
     return HoldingsSheet(
         sheet=sheet_name,
         ticker=ticker,
-        as_of=max(dates),
+        as_of=resolved[0],
         rows=tuple(rows),
-        unmatched_headers=unmatched,
         requested_as_of=requested,
+        **audit,
     )
 
 
@@ -1226,10 +1499,22 @@ def read(path: Path, *, known: Mapping[str, str] | None = None) -> Read:
     if not path.exists():
         raise WorkbookUnreadable(f"{path} does not exist")
 
+    formulas = None
     try:
         formulas = openpyxl.load_workbook(path, data_only=False)
         values = openpyxl.load_workbook(path, data_only=True)
     except Exception as exc:  # noqa: BLE001 - a corrupt file is not our bug to fix
+        # Two loads of the same file, and the SECOND can fail on its own -- a
+        # truncated read, a handle exhausted, the file replaced between them. If
+        # it does, the first workbook is still open and its handle leaks. On
+        # Windows that is exactly the handle that later blocks `os.replace` in
+        # `save()`, so the leak does not surface here: it surfaces as a workbook
+        # that "cannot be rewritten because Excel has it open" when nothing has.
+        if formulas is not None:
+            try:
+                formulas.close()
+            except Exception:  # noqa: BLE001 - closing must not mask the cause
+                pass
         raise WorkbookUnreadable(f"{path} could not be opened: {exc}") from exc
 
     try:

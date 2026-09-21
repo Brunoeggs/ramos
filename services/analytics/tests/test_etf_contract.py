@@ -301,6 +301,174 @@ def test_no_module_in_the_etf_path_branches_on_a_ticker():
             assert ticker not in source, f"{ticker} is named in {module.__name__} code"
 
 
+# ------------------------------- the one module that IS allowed to name a fund
+
+
+def _without_the_table(module, *names: str) -> str:
+    """A module's executable source with the named top-level assignments gone.
+
+    The exception table is the declared, reviewable part. Everything else is
+    the mechanism, and the mechanism is what must generalise -- so the test
+    excises the table and then applies the ordinary no-ticker rule to what is
+    left. A ticker surviving that is a ticker in a BRANCH.
+    """
+    import ast
+    import inspect
+
+    tree = ast.parse(inspect.getsource(module))
+    tree.body = [
+        node
+        for node in tree.body
+        if not (
+            isinstance(node, (ast.Assign, ast.AnnAssign))
+            and set(names)
+            & {
+                t.id
+                for t in (
+                    node.targets
+                    if isinstance(node, ast.Assign)
+                    else [node.target]
+                )
+                if isinstance(t, ast.Name)
+            }
+        )
+    ]
+    for node in ast.walk(tree):
+        if not isinstance(
+            node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+        ):
+            continue
+        body = node.body
+        if (
+            body
+            and isinstance(body[0], ast.Expr)
+            and isinstance(body[0].value, ast.Constant)
+            and isinstance(body[0].value.value, str)
+        ):
+            node.body = body[1:] or [ast.Pass()]
+    return ast.unparse(tree)
+
+
+def test_the_omission_mechanism_names_no_fund():
+    """§5, held at the only place this codebase relaxes it.
+
+    `enrichment/profiles.py` exists because one Bloomberg item is not
+    answerable for one fund's universe, and that fact has to be written down
+    somewhere. What must not happen is it leaking into logic: a `if ticker ==`
+    in `omitted_columns`, a second table keyed on something ticker-shaped, a
+    special case in the notes. Remove `OMISSIONS` and the module must be as
+    ticker-free as `etf.py` itself.
+    """
+    from ramos.enrichment import profiles
+
+    # Both names: the frozen public view AND the backing dict it wraps. The
+    # first version excised only `OMISSIONS`, so renaming the backing dict to
+    # `_OMISSIONS` while adding the freeze would have left every ticker in the
+    # scanned source -- which is to say the test would have failed loudly, and
+    # it did. A test that can be satisfied by renaming a variable is not a test.
+    source = _without_the_table(profiles, "OMISSIONS", "_OMISSIONS")
+    for ticker in FORBIDDEN_TICKERS:
+        assert ticker not in source, f"{ticker} is named outside the table"
+
+
+def test_the_omission_table_is_the_only_relaxation_and_it_is_small():
+    """A table nobody bounds is a list of special cases with extra steps.
+
+    Bounded here rather than in the module, because the bound is a property of
+    the DESIGN -- "this is an exception, not a configuration surface" -- and a
+    module that enforced its own size limit would just be asking to have it
+    raised.
+    """
+    from ramos.enrichment import profiles
+
+    assert len(profiles.OMISSIONS) <= 3, profiles.OMISSIONS
+    for ticker, entries in profiles.OMISSIONS.items():
+        assert ticker == ticker.strip().upper(), ticker
+        assert entries, f"{ticker} is in the table and omits nothing"
+        for column, why in entries.items():
+            # A required column cannot be omitted anywhere, and the table is
+            # the one place that could try.
+            assert not column.spec.required, f"{ticker}: {column.value} is required"
+            # Every entry carries its own reason, because the reason is what
+            # the workbook and the import log print to explain a blank cell.
+            assert isinstance(why, str) and len(why) > 40, (ticker, column)
+
+
+def test_the_omission_table_cannot_be_rewritten_at_runtime():
+    """A module constant in `__all__` is writable by everything that imports it.
+
+    The contract test above scans SOURCE for tickers, so it can only see a
+    table that is written down. It cannot see one edited at runtime -- and the
+    edit that does real damage is the easy one: adding a REQUIRED column to a
+    fund's set makes `holdings_formula` raise inside `_write_helper_sheets`'
+    per-fund loop, which aborts the entire master-workbook build for EVERY
+    fund, from a line nowhere near this module.
+
+    Frozen at BOTH levels, because a `MappingProxyType` around the outer dict
+    leaves every inner one writable -- the same mistake `@dataclass(frozen=True)`
+    makes about a payload, which is why `AnalysisSnapshot` wraps recursively.
+    """
+    from ramos.enrichment import profiles
+    from ramos.enrichment.etf import HoldingColumn
+
+    with pytest.raises((TypeError, AttributeError)):
+        profiles.OMISSIONS["ZZNEWFUND"] = {}
+    with pytest.raises((TypeError, AttributeError)):
+        profiles.OMISSIONS.pop("CLIP")
+    for entries in profiles.OMISSIONS.values():
+        with pytest.raises((TypeError, AttributeError)):
+            entries[HoldingColumn.NAME] = "injected"
+
+    # And the accessor hands out no writable reference of its own.
+    handed = profiles.omitted_columns("CLIP")
+    assert isinstance(handed, frozenset)
+
+
+def test_the_workbook_consults_the_table_rather_than_reimplementing_it():
+    """One decision point. Two would be two things to keep in step."""
+    from ramos.enrichment import workbook
+
+    source = _code_only(workbook)
+    for ticker in FORBIDDEN_TICKERS:
+        assert ticker not in source, f"{ticker} is named in workbook.py code"
+    assert "profiles.omitted_columns" in source
+
+
+def test_the_multi_block_audit_is_read_by_the_importer():
+    """A per-holding fact nobody prints is one that was never true.
+
+    `HoldingsSheet` gained four fields for the keyed multi-block result:
+    which constituents Bloomberg gave no report date for, which identifiers it
+    dated more than once, which dates matched no constituent, and how many rows
+    were a companion block. None of it can be stored -- `etf_holding` has one
+    `as_of` and no per-constituent date column -- so the import log is the only
+    place it can surface, and a field computed on every sheet read with no
+    reader is exactly the pattern this codebase keeps catching in itself.
+
+    Asserted against the EXECUTABLE source with docstrings and comments
+    stripped, so a comment promising to report them does not pass.
+    """
+    from ramos.pipeline import enrichment as pipeline
+
+    source = _code_only(pipeline)
+    for field in (
+        "undated_constituents",
+        "conflicting_date_ids",
+        "orphan_date_ids",
+    ):
+        assert f"sheet.{field}" in source, f"nothing reads HoldingsSheet.{field}"
+
+
+def test_the_row_discriminator_names_no_fund_either():
+    """The classifier is new executable code in `etf.py`, so it is in scope of
+    the same rule: a spill shape must never be decided by which fund it is."""
+    source = _code_only(etf)
+    for ticker in FORBIDDEN_TICKERS:
+        assert ticker not in source, f"{ticker} is named in enrichment/etf.py code"
+    # And it decides on columns, not on row positions.
+    assert "HOLDING_ATTRIBUTES" in source
+
+
 def test_an_unclassified_security_is_a_candidate():
     """The state the silent-equity-default repair leaves EGG in, and the state
     any future security the vendor declines to type will be in."""
@@ -565,3 +733,25 @@ def test_parse_row_keeps_an_implausible_weight_out_rather_than_refusing_the_fund
 def test_a_blank_spill_row_is_skipped():
     columns, _, _ = etf.match_headers(["NAME", "WEIGHTS", "AS_OF_DATE"])
     assert etf.parse_row([None, None, None], columns) is None
+
+
+def test_every_multi_block_audit_field_has_a_reader():
+    """The full set, not the three that were wired first.
+
+    `date_rows`, `unkeyed_date_rows` and `unreadable_rows` count rows that can
+    appear in NO other field -- a companion Ramos could not key, a row that
+    carried a value and named nothing. A counter nobody prints is worse than
+    no counter: it gives the impression the thing is tracked.
+    """
+    from ramos.pipeline import enrichment as pipeline
+
+    source = _code_only(pipeline)
+    for field in (
+        "undated_constituents",
+        "conflicting_date_ids",
+        "orphan_date_ids",
+        "date_rows",
+        "unkeyed_date_rows",
+        "unreadable_rows",
+    ):
+        assert f"sheet.{field}" in source, f"nothing reads HoldingsSheet.{field}"

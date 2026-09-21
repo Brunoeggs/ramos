@@ -534,9 +534,14 @@ def test_an_unavailable_metric_is_never_a_zero(perf) -> None:
                 assert metric.note, f"{row.label}/{key} is absent with no reason"
 
 
-def test_the_default_columns_are_the_seven_asked_for() -> None:
+def test_the_default_columns_are_the_six_that_remain() -> None:
+    """Seven until the legacy 1-99 "Ramos Risk Score" column was removed.
+
+    It was default-on, so every reader of the Modeled Performance table got a
+    second portfolio risk classification beside the questionnaire one without
+    asking. The other six are unchanged and still in their original order.
+    """
     assert performance_pipeline.DEFAULT_COLUMNS == (
-        "risk_score",
         "beta",
         "r_squared",
         "sharpe",

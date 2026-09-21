@@ -47,8 +47,11 @@ from ramos.api import workspace
 from ramos.api.design import esc
 from ramos.api.security import require_principal
 from ramos.db import portfolios as portfolio_store
+from ramos.alignment import modelscale
+from ramos.alignment.portfolio import ScoreStatus
 from ramos.db.engine import DatabaseNotConfigured, session
 from ramos.pipeline import enrichment as enrichment_pipeline
+from ramos.pipeline import modelrisk as modelrisk_pipeline
 from ramos.portfolio.types import PortfolioStatus
 
 log = logging.getLogger(__name__)
@@ -249,7 +252,70 @@ def _actions(row: dict) -> str:
     )
 
 
-def _row(row: dict) -> str:
+def _score_line(score: Any) -> str:
+    """The Ramos Portfolio Risk Score on a model card, or why there is none.
+
+    ONE score, from `pipeline.modelrisk`, which is the same call the model page
+    makes -- there is no second computation here and no arithmetic in this
+    module. The legacy 1-99 figure is deliberately never a fallback: an advisor
+    comparing rows must not be reading two different axes down one column, which
+    is precisely the confusion removing that card from the model page was for.
+
+    An absence says which absence it is. `Insufficient history` and `No risk
+    model` are different facts about a book and both are different from a low
+    score, so the cell names the one that applies rather than going blank.
+    """
+    # The figure is otherwise unlabelled: every other cell on the row says what
+    # it is in its own text ("8 holdings", "Quarterly"), and a bare "21.6 / 32"
+    # does not. There is no column header on this screen to lean on, so the
+    # label travels with the value. Colon and trailing space for the reason
+    # `design.absent` gives for its own: without a separator it is announced as
+    # one word.
+    label = '<span class="u-sr">Ramos Portfolio Risk Score: </span>'
+    if score is None or score.score is None:
+        note = (
+            (score.note or "").strip()
+            if score is not None
+            else "This model could not be scored."
+        )
+        # The reason, in the row's own words, from the status the scorer set.
+        # "Insufficient history" and "no risk model" are different facts about a
+        # book and neither is a low score.
+        word = "No risk score"
+        if score is not None:
+            if score.status is ScoreStatus.RISK_UNAVAILABLE:
+                word = "No risk model"
+            elif score.status is ScoreStatus.VOLATILITY_UNAVAILABLE:
+                word = "Insufficient history"
+            elif score.status is ScoreStatus.ERROR:
+                # A fault, not a property of the book. Named differently so a
+                # regression does not read as ordinary missing data.
+                word = "Score failed"
+        # `word` rather than the default dash: a dash in a score column reads as
+        # "nothing here", and the whole point is to say WHICH absence this is.
+        # The reason travels as the described node, so it reaches a keyboard and
+        # a screen reader rather than only a hovering mouse.
+        return (
+            '<span class="model-score is-absent">'
+            f'{label}{d.absent(note or "Not available.", word=word)}</span>'
+        )
+    band = score.band
+    band_text = ""
+    if band is not None:
+        band_text = (
+            f' <span class="model-score-band">{esc(band.label)}'
+            f" &mdash; {esc(band.profile)}</span>"
+        )
+    return (
+        '<span class="model-score">'
+        f'{label}'
+        f'<span class="u-num">{score.score:.1f}</span>'
+        f'<span class="rs-of"> / {int(modelscale.SCORE_MAX)}</span>'
+        f"{band_text}</span>"
+    )
+
+
+def _row(row: dict, score: Any = None) -> str:
     """One model, as a link, beside its actions.
 
     An anchor rather than a table row with `data-href`: the job of this screen is
@@ -272,6 +338,14 @@ def _row(row: dict) -> str:
         f'<span class="model-main">'
         f'<span class="model-name">{esc(row["name"])}</span> {description}'
         f"</span> "
+        # The trailing space is load-bearing, not formatting. Abutting inline
+        # elements get no whitespace synthesized into the accessible name, so
+        # without it the row announces as "...Moderate High Growth & Income8
+        # holdings" -- and "/ 32" running into "8 holdings" makes two numbers
+        # one token. `_meta_line`'s own docstring records this hazard for its
+        # internal joins; this is the same hazard one boundary over. Visually
+        # inert: these are flex children with their own gap.
+        f"{_score_line(score)} "
         f"{_meta_line(row)}"
         f'{d.icon("chevron-right", cls="model-go")}'
         f"</a>"
@@ -333,6 +407,31 @@ def models_index(
     except DatabaseNotConfigured as exc:
         return d.database_down(str(exc), title="Models", section_key="models")
 
+    # The Ramos Portfolio Risk Score for every row that will be drawn, in ONE
+    # pass, inside the connection already open. `scores_for` is the same
+    # computation the model page uses and deliberately skips Phase 2's payload,
+    # which cannot affect the score under calibration 2.0.0 -- see its docstring.
+    # Scored here rather than inside `_row` so the query count does not depend
+    # on how many rows the template happens to render.
+    shown_ids = [
+        str(r["id"])
+        for r in rows
+        if r["status"] == status
+    ]
+    scores: dict[str, Any] = {}
+    if shown_ids:
+        try:
+            with session() as conn:
+                scores = modelrisk_pipeline.scores_for(conn, shown_ids)
+        except DatabaseNotConfigured:
+            scores = {}
+        except Exception:  # noqa: BLE001 - a list must render without its scores
+            # The page is "find one and open it" first. Losing the score column
+            # costs a column; losing the page costs the only route into every
+            # model. Each row then renders its own absence with a reason.
+            log.exception("models: the risk scores could not be computed")
+            scores = {}
+
     counts = {
         ACTIVE: sum(1 for r in rows if r["status"] == ACTIVE),
         DRAFT: sum(1 for r in rows if r["status"] == DRAFT),
@@ -381,7 +480,11 @@ def models_index(
     )
 
     if shown:
-        body = f'<div class="model-list">{"".join(_row(r) for r in shown)}</div>'
+        body = (
+            '<div class="model-list">'
+            + "".join(_row(r, scores.get(str(r["id"]))) for r in shown)
+            + "</div>"
+        )
     elif status == DRAFT:
         body = d.empty(
             "No drafts",

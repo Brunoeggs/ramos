@@ -252,6 +252,59 @@ def _requests_for(count: int, funds: int) -> int:
 # ---------------------------------------------------------- the comparison row
 
 
+def _model_risk(bundle: Any, key: str) -> float | None:
+    """One field of the authoritative 8-32 score, or `None`.
+
+    Reads `bundle.model_risk` -- the dict `alignment.modelrisk.ModelScore`
+    serialized, which is the SAME object the model page, the Models list and
+    `/api/portfolios/{id}/model-risk` all render. There is no arithmetic in this
+    module and no second scoring path into the workbook: a client's spreadsheet
+    and the advisor's screen cannot disagree about a portfolio's risk, because
+    only one thing ever computed it.
+
+    `None` when the book could not be scored, which the sheet writes as a real
+    `#N/A` rather than a zero -- for the reason every other figure here does.
+    """
+    payload = getattr(bundle, "model_risk", None)
+    if not isinstance(payload, dict):
+        return None
+    value = payload.get(key)
+    return float(value) if isinstance(value, (int, float)) else None
+
+
+def _model_risk_band(bundle: Any) -> str:
+    """The band in the score's own words, or `""` when there is no score.
+
+    Empty rather than "Unknown": an unscored book has no band, and inventing a
+    word for that is how a reader comes to believe one was determined.
+    """
+    payload = getattr(bundle, "model_risk", None)
+    if not isinstance(payload, dict):
+        return ""
+    band = payload.get("band")
+    if not isinstance(band, dict):
+        return ""
+    label, profile = band.get("label") or "", band.get("profile") or ""
+    if not label:
+        return ""
+    return f"{label} - {profile}" if profile else label
+
+
+#: The one reading key this module must never reach through `_reading`.
+#:
+#: `Cockpit` carries BOTH `readings["risk_score"]` -- the legacy 1-99 figure --
+#: and `model_risk["risk_score"]` -- the 8-32 one -- under the same field name,
+#: on the same object, distinguished only by which attribute you ask. So
+#: `_reading(bundle, "risk_score")` is a valid call that silently returns a
+#: number on the wrong axis into the "Ramos Portfolio Risk Score" column, with
+#: no type error and nothing to notice it but one value-comparison test.
+#:
+#: That is the shape of defect this codebase keeps finding the hard way, so it
+#: is closed here rather than left to vigilance: the key is refused at the
+#: accessor, and the refusal names the function to call instead.
+_LEGACY_SCORE_KEY = "risk_score"
+
+
 def _reading(bundle: Any, key: str) -> float | None:
     """One cockpit reading's value, or `None` when it says it has none.
 
@@ -268,6 +321,12 @@ def _reading(bundle: Any, key: str) -> float | None:
     `#N/A` beside it. Two surfaces disagreeing about whether the same reading
     exists, with nothing on either to say so.
     """
+    if key == _LEGACY_SCORE_KEY:
+        raise AssertionError(
+            "`_reading(bundle, 'risk_score')` returns the LEGACY 1-99 score. "
+            "The comparison sheet is on the 8-32 questionnaire axis -- call "
+            "`_model_risk(bundle, 'risk_score')` instead."
+        )
     reading = (getattr(bundle, "readings", None) or {}).get(key)
     if reading is None:
         return None
@@ -368,7 +427,8 @@ def comparison_row(
     return authored.Row(
         name=workbook.model_name or "unnamed",
         since=_window_start(bundle),
-        score=_reading(bundle, "risk_score"),
+        score=_model_risk(bundle, "risk_score"),
+        band=_model_risk_band(bundle),
         modeled_volatility=_payload_value(
             getattr(bundle, "risk", None), "decomposition", "volatility"
         ),

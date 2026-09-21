@@ -71,7 +71,7 @@ __all__ = [
 #: Bumped when a change alters a score. Stamped on every result, so a stored
 #: figure can always be traced to the curve that produced it -- and so a 1-99
 #: value can never be silently read as an 8-32 one.
-CALIBRATION_VERSION = "8-32/2.0.0"
+CALIBRATION_VERSION = "8-32/3.0.0"
 
 #: The question-7 log ladder this replaced. Kept as a name so a stored
 #: figure carrying it is still identifiable and is never read as a 2.0.0
@@ -453,3 +453,147 @@ def anchor_regime(score: float) -> str:
         if score >= anchor_score:
             name = regime
     return name
+
+
+# ============================================================ calibration 3.0.0
+#
+# WHY 2.0.0 WAS REPLACED, measured rather than argued.
+#
+# 2.0.0 mapped annualized volatility onto the axis through external market
+# regimes. Against the firm's five real models it placed FOUR of five outside
+# their questionnaire interval -- Model 1 at 21.58, which production reported as
+# "21.6 / 32, Model 4 -- Moderate High Growth & Income" for the firm's most
+# conservative book. That is the defect this calibration exists to fix.
+#
+# THE DIAGNOSTIC THAT DECIDED THE SHAPE. Measured on the five models over their
+# shared window (2024-12-31..2026-09-17, 388-392 sessions, ~72% coverage):
+#
+#   measure        ordering                    monotone?
+#   beta           M1 < M2 < M3 < M4 < M5      YES
+#   volatility     M1 < M3 < M2 < M4 < M5      no -- M2/M3 inverted
+#   ES95           M1 < M3 < M2 < M4 < M5      no -- M2/M3 inverted
+#   downside dev   M1 < M3 < M2 < M4 < M5      no -- M2/M3 inverted
+#   max drawdown   M1 < M3 < M2 < M4 < M5      no -- M2/M3 inverted
+#   VaR95          M1 < M3 < M2 < M4 < M5      no -- M2/M3 inverted
+#   risk HHI       M5 < M3 < M4 < M1 < M2      no
+#
+# **Every realized-path measure inverts M2 against M3, and beta does not.** The
+# shared window is twenty-one months containing no severe bear market, so a
+# drawdown or an expected shortfall measured in it is a fact about which
+# securities happened to fall in 2025 rather than about how much market risk a
+# book carries. Beta is a market-sensitivity measure and orders the mandate
+# correctly. That is precisely the short-history artifact the brief asked to be
+# tested for, and it is real rather than suspected.
+#
+# WHY NOT BETA ALONE. A book can carry large idiosyncratic risk at a modest
+# beta -- one concentrated position, or a sector fund poorly correlated with the
+# index -- and beta alone would call it moderate. Volatility is what registers
+# that, so it stays in the index at a smaller weight. The cost is measured and
+# stated below: every unit of volatility weight SHRINKS the M2/M3 margin,
+# because volatility is the measure that inverts that pair.
+
+#: The reference book the index is expressed relative to: beta 1.0 and the
+#: broad-developed-equity volatility already anchored at R=25 above. A raw index
+#: of 1.0 therefore means "as risky as broad equity", which is a sentence rather
+#: than a scale factor.
+MARKET_BETA = 1.0
+MARKET_VOLATILITY = 0.1532
+
+#: The blend. Beta-dominant because beta is the only measure that orders the
+#: mandate; volatility retained so idiosyncratic risk is not invisible.
+#:
+#: Chosen from the full 0.0-1.0 grid in 0.1 steps over (beta, volatility, ES).
+#: 26 of 66 weightings preserve the ordering and EVERY ONE has w_beta >= 0.6.
+#: Margin -- the smallest consecutive gap as a fraction of the mean gap -- falls
+#: monotonically as volatility weight rises: 0.0781 at (1.0, 0.0), 0.0505 at
+#: (0.8, 0.2), 0.0367 at (0.7, 0.3), and the ordering breaks entirely at
+#: (0.5, 0.5). 0.8/0.2 is the most volatility this data admits while keeping the
+#: margin above 0.05.
+WEIGHT_BETA = 0.8
+WEIGHT_VOLATILITY = 0.2
+
+
+def raw_risk_index(beta: float, annual_volatility: float) -> float:
+    """The continuous quantitative risk index, in transferable units.
+
+    Deliberately NOT normalized against the five calibration portfolios. A
+    min-max over those five would leave the index undefined for a sixth
+    portfolio riskier than Model 5, and would bake the anchors into the
+    measurement rather than into the calibration -- which is the difference
+    between a scale and a lookup table.
+
+        raw = 0.8 * beta + 0.2 * (sigma / 0.1532)
+
+    Both terms equal 1.0 for a broad-equity book, so `raw` reads as a multiple
+    of broad-equity risk and a new portfolio is scoreable without knowing
+    anything about which model it is meant to resemble.
+    """
+    return (
+        WEIGHT_BETA * float(beta)
+        + WEIGHT_VOLATILITY * (float(annual_volatility) / MARKET_VOLATILITY)
+    )
+
+
+#: `(raw index, score)`. The five middle entries are the firm's own models at
+#: the MIDPOINT of their questionnaire interval; the floor is a riskless book.
+#:
+#: Midpoints rather than edges on purpose: a model placed at its band edge is
+#: one rounding away from the neighbouring band, and the interval is what the PM
+#: specified rather than a point estimate.
+#:
+#: **The M2/M3 segment is near-vertical, and that is a stated weakness rather
+#: than an oversight.** Its slope is ~285 score points per unit of raw index
+#: against 4-18 for every other segment, because the two models sit 0.014 apart
+#: on an index whose populated range is ~1.9. A portfolio landing between them
+#: moves several points on a beta change of about 0.01. The bootstrap in
+#: `docs/ramos-8-32-risk-score.md` is the reason to read that carefully: the
+#: M3-M2 beta difference is +0.024 with a 95% interval of [-0.081, +0.071],
+#: which contains zero, so the ordering this segment rests on is not
+#: statistically established. This calibration reproduces the mandate the PM
+#: specified; it cannot manufacture a separation the data does not contain.
+CALIBRATION_ANCHORS: tuple[tuple[float, float], ...] = (
+    (0.000000, 8.0),
+    (0.528235, 10.0),
+    (1.065351, 14.5),
+    (1.079374, 18.5),
+    (1.552138, 23.0),
+    (1.891119, 29.0),
+)
+
+CALIBRATION_WINDOW = "2024-12-31..2026-09-17 (388-392 sessions)"
+
+
+def score_for_raw_index(raw: float, *, clamp: bool = True) -> float:
+    """Map the raw risk index onto [8, 32]. Piecewise linear and monotone.
+
+    Continuous by construction: consecutive segments share an endpoint, so
+    evaluating at an anchor from either side returns that anchor exactly.
+
+    Above the top anchor the final segment's slope continues, so `clamp=False`
+    keeps saturation visible for the same reason it does on the volatility
+    ladder: without it a book far past Model 5 and one just past it both report
+    32 and nothing distinguishes them.
+    """
+    x = float(raw)
+    pts = CALIBRATION_ANCHORS
+    if x <= pts[0][0]:
+        if clamp:
+            return SCORE_MIN
+        x0, y0 = pts[0]
+        x1, y1 = pts[1]
+        return y0 + (x - x0) * (y1 - y0) / (x1 - x0)
+    for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+        if x <= x1:
+            return y0 + (x - x0) * (y1 - y0) / (x1 - x0)
+    x0, y0 = pts[-2]
+    x1, y1 = pts[-1]
+    slope = (y1 - y0) / (x1 - x0)
+    value = y1 + (x - x1) * slope
+    return min(SCORE_MAX, value) if clamp else value
+
+
+def score_for_beta_and_volatility(
+    beta: float, annual_volatility: float, *, clamp: bool = True
+) -> float:
+    """The calibration 3.0.0 score. One call, so no caller blends its own."""
+    return score_for_raw_index(raw_risk_index(beta, annual_volatility), clamp=clamp)

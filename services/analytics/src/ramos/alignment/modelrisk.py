@@ -341,12 +341,30 @@ def score(risk: dict[str, Any], analytics: dict[str, Any] | None = None) -> Mode
             "No score is reported rather than one built on a substitute.",
         )
 
+    # Beta is REQUIRED by calibration 3.0.0, and its absence is an absence
+    # rather than a zero. A book with no factor model -- a single holding, or a
+    # benchmark with no overlapping history -- has no market sensitivity to
+    # read, and beta 0.0 would score it as riskless cash. That is the one
+    # substitution this function must never make.
+    beta, beta_status = _metric(risk, "factor", "beta")
+    if beta is None:
+        return unscored(
+            ScoreStatus.VOLATILITY_UNAVAILABLE,
+            "Portfolio beta is not available for this book "
+            f"({beta_status}), and calibration 3.0.0 is a mapping of market "
+            "sensitivity and volatility together. No score is reported rather "
+            "than one built on a substitute.",
+        )
+
     downside = volatility * modelscale.HORIZON_FACTOR
-    # Calibration 2.0.0: the external volatility ladder. The decline above is
+    # Calibration 3.0.0: a beta-dominant raw index, mapped through a monotone
+    # ladder fitted to the firm's five model portfolios. The decline above is
     # still computed and still reported -- it is what the score MEANS in a
-    # sentence an advisor can use -- but it is no longer what the score is a
-    # mapping of. See `modelscale.VOLATILITY_ANCHORS`.
-    base = modelscale.score_for_volatility_ladder(volatility)
+    # sentence an advisor can use -- but it is not what the score is a mapping
+    # of. See `modelscale.CALIBRATION_ANCHORS` for the ladder and for the
+    # measured reason volatility alone could not carry it.
+    raw_index = modelscale.raw_risk_index(beta, volatility)
+    base = modelscale.score_for_raw_index(raw_index)
 
     components: list[Component] = [
         Component(
@@ -364,9 +382,32 @@ def score(risk: dict[str, Any], analytics: dict[str, Any] | None = None) -> Mode
             explanation=(
                 f"A modelled volatility of {volatility * 100:.2f}% implies a fall "
                 f"of about {downside * 100:.1f}% over six months in the worse "
-                f"one-in-twenty case, which is {base:.2f} on the 8-32 axis."
+                f"one-in-twenty case. Combined with a portfolio beta of "
+                f"{beta:.3f} this gives a raw risk index of {raw_index:.4f}, "
+                f"which is {base:.2f} on the 8-32 axis."
             ),
-        )
+        ),
+        Component(
+            key="market_sensitivity",
+            label="Portfolio beta",
+            kind="base",
+            raw=beta,
+            raw_label="beta vs the benchmark",
+            normalized=raw_index,
+            points=base,
+            included=True,
+            required_status="available",
+            found_status=beta_status,
+            reason="",
+            explanation=(
+                f"Beta {beta:.3f} carries {modelscale.WEIGHT_BETA:.0%} of the raw "
+                f"risk index and volatility the remaining "
+                f"{modelscale.WEIGHT_VOLATILITY:.0%}. Beta dominates because it is "
+                "the only measure that orders the firm's five models the way "
+                "their mandates do; every realized-path measure inverts two of "
+                "them over the short shared window."
+            ),
+        ),
     ]
 
     # NO ADJUSTMENTS on this axis, and that is a deliberate change in 2.0.0.
@@ -398,7 +439,7 @@ def score(risk: dict[str, Any], analytics: dict[str, Any] | None = None) -> Mode
     adjustment_points = 0.0
     # `raw` extrapolates past the ends so saturation is visible; `final`
     # clamps. A book beyond the scale must be reportable as one.
-    raw = modelscale.score_for_volatility_ladder(volatility, clamp=False)
+    raw = modelscale.score_for_raw_index(raw_index, clamp=False)
     final = max(modelscale.SCORE_MIN, min(modelscale.SCORE_MAX, raw))
 
     notes: list[str] = []

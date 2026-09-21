@@ -1692,6 +1692,49 @@ tr.sub > td {
   white-space: nowrap;
 }
 
+/* The Ramos Portfolio Risk Score on a model card. Mono for the figure, for the
+   same reason `.model-meta` is mono: the point of putting it here is that a
+   reader can run down the column and compare. Sits BEFORE the meta line in the
+   markup so it reads immediately after the model's name, which is the order the
+   question is asked in -- "which model, and how risky is it". */
+.model-score {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: baseline;
+  gap: var(--s-1);
+  margin-right: var(--s-3);
+  font-family: var(--mono);
+  font-size: var(--t-micro);
+  white-space: nowrap;
+  color: var(--ink);
+}
+
+/* The denominator is quieter than the figure but never hidden: `/ 32` is what
+   stops the number being read on the wrong axis, so it may not be decoration
+   that a narrow viewport drops. */
+.model-score .rs-of { color: var(--muted); }
+
+.model-score-band {
+  color: var(--muted);
+  font-family: var(--sans);
+}
+
+/* An absent score is muted but still occupies the column, so a row without one
+   is visibly a row without one rather than a row that failed to render. */
+.model-score.is-absent { color: var(--muted); }
+
+/* Below the mid breakpoint the band WRAPS rather than disappearing.
+   `display: none` removed it from the accessibility tree as well as the page,
+   and 52rem is reached by an ordinary laptop at 175% zoom -- well inside what
+   1.4.10 requires to reflow "without loss of information". The band is the one
+   thing that makes "21.6 / 32" interpretable, so it is the last thing that
+   should vanish. `white-space: normal` is required explicitly because the band
+   inherits `nowrap` from `.model-score`. */
+@media (max-width: 52rem) {
+  .model-score { flex-wrap: wrap; }
+  .model-score-band { flex: 1 1 100%; white-space: normal; }
+}
+
 .model-go { flex: 0 0 auto; color: var(--faint); transition: color var(--d-fast) ease; }
 
 @media (hover: hover) and (pointer: fine) {

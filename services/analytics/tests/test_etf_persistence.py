@@ -553,3 +553,395 @@ def test_the_fund_tables_that_are_shared_carry_no_policy():
         )
     assert rows["etf_holding"] == (False, False)
     assert rows["security_fund_profile"] == (False, False)
+
+
+# ================== RC6: what an omitted column looks like in the database
+
+
+def test_an_omitted_taxonomy_is_null_and_its_neighbour_survives(workspace):
+    """The four things an absent GICS must not become, at the storage grain.
+
+    A fund whose query omits `classification_name(GICS,1)` stores constituents
+    with no GICS sector. That absence must be a real NULL -- not an empty
+    string, which is a VALUE and would render as a blank classification under a
+    heading that reads as one; not the BICS label copied across, which is two
+    taxonomies merged into one column; and not a refusal, because the rest of
+    the composition is correct and storable.
+
+    Asserted with `IS NULL` rather than with a Python falsy check: `''` and
+    `NULL` are both falsy in Python and are different rows in Postgres, and it
+    is the row that every later reader sees.
+    """
+    row = etf.HoldingRow(
+        key="OMIT1",
+        name="US TREASURY BILL",
+        weight=0.75,
+        position=100000.0,
+        market_value=99875.0,
+        asset_class="Govt",
+        security_type="US GOVERNMENT",
+        gics_sector=None,
+        bics_sector="Government",
+        country="US",
+        currency="USD",
+    )
+    with unscoped_session() as conn:
+        written = risk_store.upsert_bloomberg_holdings(
+            conn,
+            workspace["ids"][FUND],
+            as_of=date(2026, 9, 30),
+            rows=[row],
+            disclosed_weight=0.75,
+            request_id="rc6-omit",
+        )
+        assert written == 1, "an omitted optional column must not refuse the import"
+
+        stored = conn.execute(
+            """
+            SELECT gics_sector IS NULL, gics_sector, bics_sector,
+                   position, market_value, currency
+              FROM etf_holding
+             WHERE etf_security_id = %s AND as_of = %s
+               AND constituent_ticker = %s
+            """,
+            (workspace["ids"][FUND], date(2026, 9, 30), "OMIT1"),
+        ).fetchone()
+
+    is_null, gics, bics, position, market_value, currency = stored
+    assert is_null is True, f"GICS stored as {gics!r}, not NULL"
+    assert gics != ""
+    assert bics == "Government"
+    assert gics != bics, "the neighbouring taxonomy was copied across"
+    assert currency == "USD"
+
+    # And the RC6 column itself. The whole defect was that `position` bound to
+    # nothing in the real spill and arrived here as NULL while the spill held
+    # the number -- so this pins the storage end of that path.
+    assert position is not None and float(position) == 100000.0
+    assert market_value is not None and float(market_value) == 99875.0
+
+
+# ============ RC6 §7: the phantom rows a previous import would have written
+
+
+PHANTOM_DAY = date(2026, 9, 17)
+
+
+def _corrected_rows():
+    """The multi-block spill, parsed by the CURRENT reader. Three holdings."""
+    import bloomberg_fixture as fixture
+    from ramos.enrichment import workbook as wb
+
+    sheet = wb._read_helper_sheet(
+        *fixture.sheet_from_grid(fixture.multiblock_grid())
+    )
+    assert sheet.problem is None, sheet.problem
+    assert len(sheet.rows) == 3, [r.key for r in sheet.rows]
+    return list(sheet.rows)
+
+
+def _as_previously_written(rows):
+    """Those three, plus the two the OLD parser would have added beside them.
+
+    Built from the fixture's own identifiers rather than invented, so this is
+    the exact row set a release before this one would have persisted: a
+    constituent per date row, keyed by its Bloomberg id, with name, ticker,
+    weight, position and market value all absent.
+    """
+    import bloomberg_fixture as fixture
+
+    phantoms = [
+        etf.HoldingRow(key=id_bb.upper())
+        for id_bb in (
+            fixture.MULTIBLOCK_HOLDINGS[0][0],
+            fixture.MULTIBLOCK_ORPHAN_ID,
+        )
+    ]
+    return list(rows) + phantoms
+
+
+def _stored(conn, security_id, day, source):
+    return {
+        r[0]
+        for r in conn.execute(
+            """
+            SELECT constituent_ticker FROM etf_holding
+             WHERE etf_security_id = %s AND as_of = %s AND source = %s
+            """,
+            (security_id, day, source),
+        ).fetchall()
+    }
+
+
+def test_a_corrected_reimport_removes_previously_persisted_phantom_rows(workspace):
+    """§7. Self-healing, proved rather than reasoned about.
+
+    `upsert_bloomberg_holdings` deletes on `(etf_security_id, as_of, source)`
+    before it inserts, so a workspace that imported the broken shape does not
+    need a cleanup migration -- the next corrected import of the same snapshot
+    replaces the whole set. That is worth a test precisely because it is a
+    property of a DELETE predicate somebody could narrow while tidying, and the
+    symptom would be seventeen nameless constituents that never go away.
+    """
+    fund = workspace["ids"][FUND]
+    corrected = _corrected_rows()
+
+    with unscoped_session() as conn:
+        # ---- the state a previous release left behind
+        before = risk_store.upsert_bloomberg_holdings(
+            conn, fund, as_of=PHANTOM_DAY,
+            rows=_as_previously_written(corrected),
+            disclosed_weight=0.15427, request_id="rc5-phantoms",
+        )
+        assert before == 5
+        stored = _stored(conn, fund, PHANTOM_DAY, BLOOMBERG)
+        assert len(stored) == 5
+        assert "BBG00UNKNOWNX" in stored, "the fixture's orphan reached storage"
+
+        # ---- the same snapshot, re-imported by the corrected parser
+        after = risk_store.upsert_bloomberg_holdings(
+            conn, fund, as_of=PHANTOM_DAY, rows=corrected,
+            disclosed_weight=0.15427, request_id="rc6-corrected",
+        )
+        assert after == 3
+        healed = _stored(conn, fund, PHANTOM_DAY, BLOOMBERG)
+
+    assert healed == {"NVDA", "AAPL", "BBG00LENDCOL"}
+    assert "BBG00UNKNOWNX" not in healed
+    assert len(healed) == 3, "a phantom outlived the corrected import"
+
+
+def test_the_corrected_reimport_leaves_other_snapshots_alone(workspace):
+    """The other half of the same predicate. Healing one snapshot must not
+    take the fund's history with it -- `etf_holding` has been keyed on the
+    report date since Phase 0 and that is what makes composition accumulate."""
+    fund = workspace["ids"][FUND]
+    older = date(2026, 6, 30)
+    corrected = _corrected_rows()
+
+    with unscoped_session() as conn:
+        risk_store.upsert_bloomberg_holdings(
+            conn, fund, as_of=older,
+            rows=_rows(("KEEPME", 1.0, "Equities")),
+            disclosed_weight=1.0, request_id="older",
+        )
+        risk_store.upsert_bloomberg_holdings(
+            conn, fund, as_of=PHANTOM_DAY,
+            rows=_as_previously_written(corrected),
+            disclosed_weight=0.15427, request_id="phantoms",
+        )
+        risk_store.upsert_bloomberg_holdings(
+            conn, fund, as_of=PHANTOM_DAY, rows=corrected,
+            disclosed_weight=0.15427, request_id="corrected",
+        )
+        kept = _stored(conn, fund, older, BLOOMBERG)
+        healed = _stored(conn, fund, PHANTOM_DAY, BLOOMBERG)
+
+    assert kept == {"KEEPME"}
+    assert len(healed) == 3
+
+
+def test_a_dateless_constituent_is_stored_under_the_snapshots_own_date(workspace):
+    """§6 and the storage grain, asserted rather than described.
+
+    `etf_holding` has ONE `as_of`, it is `NOT NULL` and it is in the primary
+    key, so a per-constituent report date has nowhere to live and this release
+    deliberately does not add one. What that means in practice: the holding the
+    date block did not cover is stored under the snapshot's date like every
+    other row -- the snapshot really is dated 2026-09-17 by Bloomberg -- while
+    `HoldingRow.report_date` stays `None` at the parse grain, where the absence
+    is carried and reported.
+
+    Nothing anywhere asserts that Bloomberg dated that line.
+    """
+    fund = workspace["ids"][FUND]
+    corrected = _corrected_rows()
+    undated = [r for r in corrected if r.report_date is None]
+    assert [r.key for r in undated] == ["AAPL"], corrected
+
+    with unscoped_session() as conn:
+        risk_store.upsert_bloomberg_holdings(
+            conn, fund, as_of=PHANTOM_DAY, rows=corrected,
+            disclosed_weight=0.15427, request_id="grain",
+        )
+        row = conn.execute(
+            """
+            SELECT as_of FROM etf_holding
+             WHERE etf_security_id = %s AND as_of = %s AND source = %s
+               AND constituent_ticker = %s
+            """,
+            (fund, PHANTOM_DAY, BLOOMBERG, "AAPL"),
+        ).fetchone()
+
+    assert row is not None, "a dateless constituent is still a constituent"
+    assert row[0] == PHANTOM_DAY
+
+    # And the column that would carry the distinction does not exist yet. If
+    # this ever fails, a migration added one and the parse grain can be
+    # persisted -- at which point `undated_constituents` should be written
+    # rather than only reported.
+    with unscoped_session() as conn:
+        columns = {
+            r[0]
+            for r in conn.execute(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_name = 'etf_holding'"
+            ).fetchall()
+        }
+    assert "report_date" not in columns
+    assert "constituent_report_date" not in columns
+
+
+# ===== the tickerless collision: the case where nothing LOOKS wrong
+#
+# Found by an adversarial review of this very change, and it is the one shape
+# the ticker-bearing fixture cannot show.
+#
+# A Treasury bill's Bloomberg id is not a quote-symbology ticker, so
+# `treasury_grid` gives every bill an id and a `None` ticker and `holding_key`
+# falls back to the id. A date row for that holding carries the SAME id, no
+# ticker and no name -- so it produces the SAME key. `etf_holding`'s primary
+# key is `(fund, as_of, constituent_ticker)` and `upsert_bloomberg_holdings`
+# is `ON CONFLICT ... DO UPDATE SET` over every value column, so the date row
+# does not land beside the real constituent. It lands ON it, with nulls.
+#
+# The stored row count does not move. For a ticker-bearing fund the phantoms
+# are at least visible as extra rows; here the count is right, the fund looks
+# the same size, and the weights, names, positions and market values are gone.
+
+
+TICKERLESS_DAY = date(2026, 9, 17)
+
+
+def _tickerless_sheet():
+    import bloomberg_fixture as fixture
+    from ramos.enrichment import workbook as wb
+
+    return wb._read_helper_sheet(
+        *fixture.sheet_from_grid(fixture.multiblock_grid(tickerless=True))
+    )
+
+
+def test_a_tickerless_date_row_can_no_longer_overwrite_its_own_constituent(
+    workspace,
+):
+    """THE STORED ROWS ARE THE ASSERTION, not the parsed count.
+
+    `len(sheet.rows)` does not discriminate here -- it is 4 before the fix and
+    3 after, but the STORED count is 3 either way, because the fourth row
+    collides rather than inserting. So this test reads back what is in the
+    table and requires the real constituent's own figures to be intact.
+    """
+    fund = workspace["ids"][FUND]
+    sheet = _tickerless_sheet()
+    assert sheet.problem is None, sheet.problem
+    assert len(sheet.rows) == 3, [r.key for r in sheet.rows]
+    # Every key IS a Bloomberg id, which is the precondition for the collision.
+    assert all(r.key.startswith("BBG") for r in sheet.rows), [r.key for r in sheet.rows]
+
+    with unscoped_session() as conn:
+        written = risk_store.upsert_bloomberg_holdings(
+            conn, fund, as_of=TICKERLESS_DAY, rows=list(sheet.rows),
+            disclosed_weight=0.15427, request_id="tickerless",
+        )
+        assert written == 3
+        stored = {
+            r[0]: r[1:]
+            for r in conn.execute(
+                """
+                SELECT constituent_ticker, constituent_name, weight, position,
+                       market_value, currency
+                  FROM etf_holding
+                 WHERE etf_security_id = %s AND as_of = %s AND source = %s
+                """,
+                (fund, TICKERLESS_DAY, BLOOMBERG),
+            ).fetchall()
+        }
+
+    assert len(stored) == 3, stored
+    name, weight, position, market_value, currency = stored["BBG000BBQCY0"]
+    assert name == "NVIDIA CORP", "the date row overwrote a real constituent"
+    assert weight is not None and float(weight) == pytest.approx(0.08177)
+    assert position is not None and float(position) == pytest.approx(1200.0)
+    assert market_value is not None and float(market_value) == pytest.approx(987654.25)
+    assert currency == "USD"
+
+
+def test_the_overwrite_is_what_the_previous_parser_would_have_done(workspace):
+    """The counter-example, so the test above is a regression and not a wish.
+
+    The same fund, stored the way a release before this one would have: the
+    three genuine constituents followed by the date rows, which share their
+    keys. The upsert's own `DO UPDATE SET` nulls the real values -- and the row
+    COUNT is identical, which is why nothing downstream could have caught it.
+    Then the corrected set is re-imported and the figures come back.
+    """
+    import bloomberg_fixture as fixture
+
+    fund = workspace["ids"][FUND]
+    genuine = list(_tickerless_sheet().rows)
+
+    # What the old parser emitted: a constituent per date row, keyed by the id,
+    # every value column absent. Two of the three fixture date rows match a
+    # holding; those two are the collisions.
+    shadows = [
+        etf.HoldingRow(key=k)
+        for k in (
+            fixture.MULTIBLOCK_HOLDINGS[0][0].upper(),
+            fixture.MULTIBLOCK_HOLDINGS[2][0].upper(),
+        )
+    ]
+
+    with unscoped_session() as conn:
+        risk_store.upsert_bloomberg_holdings(
+            conn, fund, as_of=TICKERLESS_DAY, rows=genuine + shadows,
+            disclosed_weight=0.15427, request_id="as-before",
+        )
+        spoiled = dict(
+            conn.execute(
+                """
+                SELECT constituent_ticker, weight FROM etf_holding
+                 WHERE etf_security_id = %s AND as_of = %s AND source = %s
+                """,
+                (fund, TICKERLESS_DAY, BLOOMBERG),
+            ).fetchall()
+        )
+
+    # Three rows, exactly as many as there are real constituents -- and two of
+    # them have lost their weight. Nothing about the count says so.
+    assert len(spoiled) == 3, spoiled
+    assert spoiled["BBG000BBQCY0"] is None, "the collision did not reproduce"
+    assert spoiled["BBG00LENDCOL"] is None
+    assert spoiled["BBG000B9XRY4"] is not None, "the uncollided row kept its weight"
+
+    with unscoped_session() as conn:
+        risk_store.upsert_bloomberg_holdings(
+            conn, fund, as_of=TICKERLESS_DAY, rows=genuine,
+            disclosed_weight=0.15427, request_id="corrected",
+        )
+        healed = dict(
+            conn.execute(
+                """
+                SELECT constituent_ticker, weight FROM etf_holding
+                 WHERE etf_security_id = %s AND as_of = %s AND source = %s
+                """,
+                (fund, TICKERLESS_DAY, BLOOMBERG),
+            ).fetchall()
+        )
+
+    assert len(healed) == 3
+    assert float(healed["BBG000BBQCY0"]) == pytest.approx(0.08177)
+    assert float(healed["BBG00LENDCOL"]) == pytest.approx(0.0)
+
+
+def test_the_tickerless_join_still_dates_the_right_holdings(workspace):
+    """The join is by identifier, and here the identifier is also the key --
+    which must not make the two the same thing. `AAPL`'s id has no date row and
+    keeps `None` even though its key now looks exactly like the others'."""
+    sheet = _tickerless_sheet()
+    dated = {r.key: r.report_date for r in sheet.rows}
+    assert dated["BBG000BBQCY0"] == TICKERLESS_DAY
+    assert dated["BBG00LENDCOL"] == TICKERLESS_DAY
+    assert dated["BBG000B9XRY4"] is None
+    assert sheet.undated_constituents == ("BBG000B9XRY4",)
+    assert sheet.as_of == TICKERLESS_DAY

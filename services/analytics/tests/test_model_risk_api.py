@@ -122,18 +122,32 @@ def test_the_score_agrees_with_the_risk_screens_volatility(scored, client):
 def test_the_score_is_the_calibration_applied_to_the_published_volatility(scored):
     """Recomputed independently from the published inputs.
 
-    Calibration 2.0.0 maps VOLATILITY through the external ladder; the 95%
-    decline is still published beside it as the score's meaning, but it is no
-    longer the quantity being mapped.
+    Calibration 3.0.0 maps a beta-dominant raw index through a monotone ladder.
+    Both inputs are published on the payload, so this recomputes the score from
+    the response alone -- if the API ever reported a figure its own published
+    inputs do not reproduce, this is what would catch it.
+
+    The 95% decline is still published beside the score as its meaning, but it
+    is not the quantity being mapped.
     """
     _, payload = scored
-    expected = modelscale.score_for_volatility_ladder(payload["volatility"])
+    beta = payload["components"]
+    market = next(c for c in beta if c["key"] == "market_sensitivity")
+    expected = modelscale.score_for_beta_and_volatility(
+        market["raw"], payload["volatility"]
+    )
     assert payload["base"] == pytest.approx(expected)
+    # And the published raw index is the one the score came from.
+    assert market["normalized"] == pytest.approx(
+        modelscale.raw_risk_index(market["raw"], payload["volatility"])
+    )
     # No adjustments on this axis -- tail, concentration and gross exposure are
     # diagnostics, so the reported score is the calibration and nothing else.
     assert payload["adjustment_points"] == 0.0
     assert payload["risk_score_raw"] == pytest.approx(
-        modelscale.score_for_volatility_ladder(payload["volatility"], clamp=False)
+        modelscale.score_for_beta_and_volatility(
+            market["raw"], payload["volatility"], clamp=False
+        )
     )
     assert payload["risk_score"] == pytest.approx(
         max(8.0, min(32.0, payload["risk_score_raw"]))
@@ -242,10 +256,28 @@ def test_the_screen_states_the_history_behind_the_score(scored, client):
         assert "756" in page
 
 
-def test_the_two_scores_are_never_presented_as_one_number(scored, client):
-    """§21's actual requirement. Both may appear; neither may be mistakable
-    for the other."""
+def test_the_model_page_carries_exactly_one_portfolio_risk_score(scored, client):
+    """The legacy 1-99 card is GONE from this page, and only the 8-32 remains.
+
+    This replaces `test_the_two_scores_are_never_presented_as_one_number`, which
+    asserted that both appeared and were separately denominated. That was the
+    right contract while the 8-32 axis was provisional and the 1-99 figure was
+    still the primary one; it stopped being right when the questionnaire score
+    became the answer. Two scores for one portfolio on one screen, differing in
+    scale, band vocabulary and calibration, leave an advisor with an
+    unanswerable question about which to read to a client.
+
+    Asserted on the rendered page, not on the template: the old block is
+    recognisable by its denominator and by its disclosure heading, and both must
+    be absent.
+    """
     model, _ = scored
     page = client.get(f"/models/{model['id']}").text
-    assert "of 99" in page          # the legacy card, clearly denominated
-    assert "/ 32" in page           # the alignment score, clearly denominated
+
+    assert "/ 32" in page, "the questionnaire score must still be here"
+    assert "Ramos Portfolio Risk Score" in page
+
+    assert "of 99" not in page, "the legacy 1-99 score is still on the model page"
+    assert "How the Ramos Risk Score is produced" not in page, (
+        "the legacy score's disclosure block is still on the model page"
+    )

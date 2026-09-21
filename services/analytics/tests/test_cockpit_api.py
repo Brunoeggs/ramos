@@ -498,31 +498,82 @@ def test_the_unrecovered_case_names_the_window_end_and_offers_no_estimate(correl
 
 
 def test_the_cockpit_answers_and_carries_the_shell(client, correlated):
+    """The shell, and the ONE score this page now carries.
+
+    `riskscale` / `rs-track` / `rs-mark` are the legacy 1-99 gauge and are no
+    longer asserted here: that block moved off this page when the questionnaire
+    score became the single portfolio risk score. The gauge is still drawn on
+    Stats, and `test_the_mark_never_leaves_the_track` follows it there rather
+    than passing vacuously against a page that no longer contains it.
+    """
     resp = client.get(f"/models/{correlated}")
     assert resp.status_code == 200, resp.text
     html = resp.text
     assert 'class="rail"' in html
-    assert "riskscale" in html
-    assert "rs-track" in html and "rs-mark" in html
+    # The section is always drawn. Whether it carries a FIGURE depends on the
+    # book: this module seeds no benchmark, so there is no factor model and no
+    # beta, and calibration 3.0.0 is a mapping of beta and volatility together.
+    # The honest answer for such a book is a stated absence, and
+    # `test_a_book_with_no_benchmark_says_so_instead_of_scoring` below is what
+    # holds that absence to being explained rather than blank.
+    assert "Ramos Portfolio Risk Score" in html
     assert "st-grid" in html
 
 
-def test_the_screen_quotes_the_score_the_pipeline_built(client, correlated):
-    """The screen and the payload must not be able to disagree."""
+def test_the_legacy_score_is_still_computed_but_no_longer_drawn_on_the_model_page(
+    client, correlated
+):
+    """The 1-99 reading survives in the bundle; only its PANEL left the page.
+
+    This test used to assert `f"{int(score.value)} of 99"` appeared on the model
+    screen. That contract changed deliberately: the model page now carries one
+    portfolio risk score and it is the questionnaire one.
+
+    What must NOT change is the computation, and that is the half worth keeping
+    a test on. `cockpit/diversification.py` is defined as a difference of two
+    1-99 readings, `alignment/engine.py` measures the investor gap with both
+    sides on that axis, Stats still draws the scale, and
+    `MonitorMetric.PORTFOLIO_RISK_SCORE` is a metric live alert rules may be
+    keyed on. So the reading is asserted to still be there and still be
+    available, while the page is asserted not to show it.
+    """
     built = _build(correlated, include_stress=False)
     score = built.reading("risk_score")
-    assert score is not None and score.available
+    assert score is not None and score.available, (
+        "the legacy reading was removed from the bundle, not just from the page"
+    )
+
     text = _text(client.get(f"/models/{correlated}").text)
-    assert f"{int(score.value)} of 99" in text
+    assert f"{int(score.value)} of 99" not in text
+    assert "of 99" not in text
 
 
-def test_the_mark_never_leaves_the_track(client, correlated, diversified, mixed):
-    for model_id in (correlated, diversified, mixed):
-        html = client.get(f"/models/{model_id}").text
-        for offset in re.findall(r'class="rs-mark" style="left:([0-9.]+)%', html):
-            assert 0.0 <= float(offset) <= 100.0, offset
-        for scaled in re.findall(r'class="rs-fill" style="--to:([0-9.]+)"', html):
-            assert 0.0 <= float(scaled) <= 1.0, scaled
+def test_a_book_with_no_benchmark_says_so_instead_of_scoring(client, correlated):
+    """THE COST OF CALIBRATION 3.0.0, pinned rather than left to be discovered.
+
+    3.0.0 maps beta AND volatility. This module seeds no benchmark, so these
+    books have no factor model and no beta -- and the score is withheld. That is
+    a real behaviour change from 2.0.0, which scored from volatility alone and
+    would have produced a figure here.
+
+    Withholding is the correct direction: beta 0.0 would score a book as
+    riskless cash, and falling back to the volatility ladder would put two books
+    on two different calibrations with nothing on the page saying which. What
+    must never happen is a blank or a zero, so the refusal is required to NAME
+    beta as the reason.
+    """
+    built = _build(correlated, include_stress=False)
+    payload = built.model_risk
+    assert payload is not None
+    assert payload["risk_score"] is None, (
+        "this fixture has no benchmark; a score here means beta came from "
+        "somewhere it should not have"
+    )
+    assert "beta" in (payload["note"] or "").lower()
+
+    text = _text(client.get(f"/models/{correlated}").text)
+    assert "Ramos Portfolio Risk Score" in text
+    assert "0.0 / 32" not in text and "0 / 32" not in text
 
 
 def test_the_selectors_round_trip_through_the_query_string(client, correlated):
@@ -546,7 +597,8 @@ def test_a_hand_edited_selector_does_not_break_the_screen(client, correlated):
         resp = client.get(f"/models/{correlated}{query}")
         assert resp.status_code == 200, query
         assert "<script>alert" not in resp.text
-        assert "riskscale" in resp.text
+        # The page still rendered its own content rather than an error page.
+        assert "Ramos Portfolio Risk Score" in resp.text
 
 
 def test_the_screen_never_shows_an_internal_key(client, correlated, mixed):
@@ -571,18 +623,45 @@ def test_an_absent_figure_says_what_is_missing_on_the_screen(client, correlated)
     assert "no funds" in text.lower()
 
 
-def test_the_score_disclosure_states_the_method_and_the_naming(client, correlated):
-    text = _text(client.get(f"/models/{correlated}").text)
-    assert "How this score is produced" in text
-    assert "Ramos Risk Score" in text
-    assert "not, and does not reproduce, any other product" in text
+def test_no_model_facing_screen_carries_the_legacy_score_any_more(client, correlated):
+    """The 1-99 score is gone from EVERY model-facing screen, not just one.
+
+    This replaces three tests that asserted its presence: the disclosure, the
+    "95% six-month range" line, and the gauge mark staying on its track. Those
+    were retargeted to Stats when the block left the model page, and then Stats
+    lost it too -- it was the last advisor-facing surface carrying a second,
+    differently-calibrated portfolio risk classification.
+
+    Asserted on the rendered pages by every marker the old block had, because a
+    partial removal that left one of them behind is exactly the regression worth
+    catching.
+    """
+    for path in (f"/models/{correlated}", f"/models/{correlated}/stats"):
+        text = _text(client.get(path).text)
+        html = client.get(path).text
+        assert "of 99" not in text, path
+        assert "How this score is produced" not in text, path
+        assert "95% six-month range" not in text, path
+        assert "riskscale" not in html, path
+        assert "rs-mark" not in html, path
 
 
-def test_the_range_is_stated_as_movement_and_not_as_a_forecast(client, correlated):
-    text = _text(client.get(f"/models/{correlated}").text)
-    assert "95% six-month range" in text
-    assert "assumes no drift" in text
-    assert "not a forecast" in text.lower() or "not which way" in text
+def test_the_legacy_computation_survives_even_though_nothing_draws_it(
+    client, correlated
+):
+    """Removing a panel must not delete the number four features still read.
+
+    `cockpit/diversification.py` is a difference of two 1-99 readings,
+    `alignment/engine.py` measures the investor gap on that axis, the Reports
+    section quotes it, and `MonitorMetric.PORTFOLIO_RISK_SCORE` is a metric live
+    alert rules may already be keyed on. If this reading disappears, those break
+    silently and this is what says so.
+    """
+    built = _build(correlated, include_stress=False)
+    score = built.reading("risk_score")
+    assert score is not None
+    assert score.available, "the legacy reading was deleted, not just undrawn"
+    assert 1 <= score.value <= 99
 
 
 def test_the_cockpit_works_with_scripting_off(client, correlated):

@@ -172,9 +172,27 @@ def test_the_mnemonics_are_the_templates_own():
 #: `_xll.` prefix is what the Universe formulas have used successfully since
 #: layout 1, `ShowHeaders=T` is what the importer locates columns with, and the
 #: expression order is what a reader of the generated workbook sees.
+#:
+#: CORRECTED FOR LAYOUT 5. Bloomberg rejected the previous item list outright
+#: -- `#N/A Invalid Parameter: Undefined item: as_of_date` -- so every fund
+#: sheet in the deployed workbook came back empty. `as_of_date` became
+#: `id().report_date`, `market_value` became `id().reported_mkt_val`, and
+#: `id().value` was added as the constituent identifier.
+#:
+#: That this literal had to change is the layout fingerprint working: it pins
+#: the expression list as TEXT rather than as a column count, precisely so a
+#: change to what is asked for cannot pass unnoticed.
+#:
+#: VERSION 6 MOVED ONE MORE ITEM, and it is the one that proves the mechanism:
+#: `position` became `id().position`. Same arity, same order, same column
+#: count, same sheet names, same anchor, same Control cells -- the ONLY thing
+#: that differs across the whole layout is this string, because a bare
+#: `position` is an item of exactly the shape Bloomberg had already rejected by
+#: name twice and the validated formula asks through the `id()` accessor.
 HOLDINGS_FORMULA = (
     "=_xll.BQL(\"holdings('TICKER US Equity')\","
-    '"name,ticker,weights,position,market_value,as_of_date,maturity,'
+    '"id().value,name,ticker,weights,id().position,id().reported_mkt_val,'
+    'id().report_date,maturity,'
     'srch_asset_class,security_typ,security_typ2,'
     'classification_name(GICS,1),classification_name(BICS,1),'
     'country_iso,crncy",'
@@ -212,8 +230,14 @@ def test_the_layout_version_is_pinned_to_the_layout_it_versions():
     count, because the importer matches headers by name precisely so Bloomberg
     may reorder them: a count would be identical across a reordering that
     changes what was asked for.
+
+    VERSION 6 IS WHAT THAT EXTENSION WAS FOR. The holdings correction replaced
+    one item with another of the same arity -- `position` became
+    `id().position` -- so the column count, the sheet names, the anchor and
+    every Control cell are byte-identical across it. Only the formula text
+    moved, and only because the formula text is what is pinned.
     """
-    assert wb.SCHEMA_VERSION == 4
+    assert wb.SCHEMA_VERSION == 6
     assert wb.layout_fingerprint() == (
         "10|B|3|Security ID|Ticker|Name|Type|Active|Active Models|Model Names"
         "|First Seen|Last Used|gics_industry:J:K|target_12m:L:M"
@@ -233,6 +257,7 @@ def test_the_layout_version_is_pinned_to_the_layout_it_versions():
         "|bloomberg_name:I|id_bb_unique:J|id_bb:K|expense_ratio:L"
         "|inception_date:M|currency:N|exchange:O|asset_class_focus:P"
         "|strategy:Q|total_assets:R"
+        # Versions 5 and 6 moved only what is inside this one string.
         "|" + HOLDINGS_FORMULA
     )
 

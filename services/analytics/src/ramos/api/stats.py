@@ -186,12 +186,19 @@ def _index(stats: Stats) -> str:
 
 def _summary(stats: Stats, *, trading_days: int) -> str:
     cockpit = stats.cockpit
-    # `wrapped=False`: this section already opened one. The cockpit calls the same
-    # function at the top level and needs its own frame; both wrappers together
-    # put an `<h2>Ramos Risk Score</h2>` inside the `<h2>Model summary</h2>`
-    # section, which reads to a screen reader as a sibling of the thing it is
-    # part of.
-    scale = ck.risk_scale(cockpit, wrapped=False)
+    # THE LEGACY 1-99 GAUGE IS NO LONGER DRAWN HERE. It was the last
+    # advisor-facing surface carrying a second, differently-calibrated portfolio
+    # risk classification -- "47 of 99, MODERATE" on a screen one click from a
+    # model page reading "10.0 / 32, Model 1 - Conservative". Two scores for one
+    # portfolio, on two axes, with nothing on either screen explaining that they
+    # are different measurements.
+    #
+    # `cockpit.risk_scale` is deliberately NOT deleted: `cockpit/diversification.py`
+    # is defined as a difference of two 1-99 readings, `alignment/engine.py`
+    # measures the investor gap with both sides on that axis, and
+    # `MonitorMetric.PORTFOLIO_RISK_SCORE` is a metric live alert rules may be
+    # keyed on. The computation stays; only this rendering of it goes.
+    scale = ""
     catalogue = assumption_catalogue.assumptions_for(trading_days)
     selected = next(
         (a for a in catalogue if a.key == stats.assumption_key), catalogue[0]

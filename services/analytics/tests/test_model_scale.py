@@ -193,8 +193,29 @@ def test_a_score_beyond_the_axis_is_classified_at_its_end():
 # ================================================= the portfolio score (H-M)
 
 
-def _risk(volatility: float, observations: int = 400, **over) -> dict:
-    """A minimal Phase 4 payload: the shape `score` reads, nothing more."""
+def _risk(
+    volatility: float,
+    observations: int = 400,
+    beta: float | None = None,
+    **over,
+) -> dict:
+    """A minimal Phase 4 payload: the shape `score` reads, nothing more.
+
+    **The factor block is not optional since calibration 3.0.0.** The score is a
+    mapping of beta AND volatility, so a payload without a beta is a payload the
+    scorer correctly refuses -- and a fixture that omitted it would be testing
+    the refusal path in every test that meant to test the score.
+
+    `beta` defaults to `volatility / MARKET_VOLATILITY`, i.e. the beta a book
+    would have if it were perfectly correlated with the market. That keeps every
+    monotonicity test here meaningful: raw index then reduces to
+    `0.8*(s/s_mkt) + 0.2*(s/s_mkt) = s/s_mkt`, which is strictly increasing in
+    volatility, so "more risk never scores lower" is still a real assertion
+    rather than an artifact of a frozen beta. Tests that care about beta
+    specifically pass their own.
+    """
+    if beta is None:
+        beta = volatility / modelscale.MARKET_VOLATILITY
     payload = {
         "status": "ok",
         "portfolio": {"id": "p", "version_no": 1},
@@ -203,14 +224,23 @@ def _risk(volatility: float, observations: int = 400, **over) -> dict:
         "decomposition": {
             "volatility": {"value": volatility, "status": "available"},
         },
+        "factor": {
+            "beta": {"value": beta, "status": "available"},
+        },
     }
     payload.update(over)
     return payload
 
 
 def test_the_score_never_falls_below_eight():
-    """§23-H."""
-    result = modelrisk.score(_risk(0.001))
+    """§23-H. The floor clamps, and the unclamped truth is still carried.
+
+    A NEGATIVE beta is what reaches below the floor on calibration 3.0.0 -- a
+    net-short or hedged book that moves against the market. A merely tiny
+    volatility does not: the floor anchor is a riskless book at raw index 0, and
+    a near-cash book sits just above it rather than under it, which is correct.
+    """
+    result = modelrisk.score(_risk(0.02, beta=-0.35))
     assert result.score == 8.0
     assert result.raw < 8.0          # and the truth is kept
 
@@ -708,16 +738,23 @@ def test_the_tail_adjustment_no_longer_moves_the_score():
 
 
 def test_the_diagnostics_are_still_returned():
-    """§27-L and §19. Not score inputs, but they must not disappear."""
+    """§27-L and §19. Not score inputs, but they must not disappear.
+
+    Two components are now `base` rather than one: calibration 3.0.0 maps beta
+    and volatility together, so `market_sensitivity` joins `probable_decline` as
+    an input the reader is entitled to see. Everything else must still be a
+    diagnostic that reaches the screen and reaches the score with zero points.
+    """
     result = modelrisk.score(_risk(0.15), {})
     keys = {c.key for c in result.components}
     assert "probable_decline" in keys
+    assert "market_sensitivity" in keys
     for diagnostic in (
         "tail_fatness", "risk_direction_concentration", "gross_exposure"
     ):
         assert diagnostic in keys, diagnostic
     for component in result.components:
-        if component.key == "probable_decline":
+        if component.key in ("probable_decline", "market_sensitivity"):
             assert component.included and component.kind == "base"
         else:
             assert not component.included
@@ -732,19 +769,35 @@ def test_the_decline_is_still_reported_even_though_it_is_not_the_mapping():
     assert result.volatility == pytest.approx(0.15)
 
 
-def test_the_superseded_calibration_stays_distinguishable():
-    """§27-Q and §25. A stored 1.0.0 figure must never be read as a 2.0.0 one:
-    on the same book the two disagree by several points."""
-    assert modelscale.CALIBRATION_VERSION == "8-32/2.0.0"
+def test_the_superseded_calibrations_stay_distinguishable():
+    """§27-Q and §25. A stored figure must never be read under a later version.
+
+    THREE calibrations now exist and all three disagree on the same book, which
+    is exactly why the stamp travels on every score:
+
+      1.0.0  the question-7 log ladder, retained as `score_for_downside`
+      2.0.0  the external volatility ladder, retained as
+             `score_for_volatility_ladder` and still used by the
+             Diversification Effect
+      3.0.0  the beta-dominant index fitted to the firm's five models
+
+    Each is still callable, because a figure quoted under an old version has to
+    remain reproducible.
+    """
+    assert modelscale.CALIBRATION_VERSION == "8-32/3.0.0"
     assert modelscale.CALIBRATION_VERSION_Q7 == "8-32/1.0.0"
     assert modelscale.CALIBRATION_VERSION != modelscale.CALIBRATION_VERSION_Q7
-    assert modelrisk.score(_risk(0.15)).calibration_version == "8-32/2.0.0"
+    assert modelrisk.score(_risk(0.15)).calibration_version == "8-32/3.0.0"
 
     # And they really do disagree, which is why the version matters.
     sigma = 0.2298
-    old = modelscale.score_for_downside(sigma * modelscale.HORIZON_FACTOR)
-    new = modelscale.score_for_volatility_ladder(sigma)
-    assert abs(old - new) > 5.0
+    beta = 0.9568
+    v1 = modelscale.score_for_downside(sigma * modelscale.HORIZON_FACTOR)
+    v2 = modelscale.score_for_volatility_ladder(sigma)
+    v3 = modelscale.score_for_beta_and_volatility(beta, sigma)
+    assert abs(v1 - v2) > 5.0
+    assert abs(v2 - v3) > 5.0
+    assert len({round(v1, 6), round(v2, 6), round(v3, 6)}) == 3
 
 
 def test_the_question_seven_ladder_is_retained_but_unused_for_scoring():

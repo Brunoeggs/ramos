@@ -61,7 +61,7 @@ import re
 from dataclasses import dataclass
 from datetime import date
 from enum import Enum
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Collection, Iterable, Mapping, Sequence
 
 from ramos.marketdata import sources as _sources
 
@@ -80,12 +80,24 @@ __all__ = [
     "bucket_for",
     "expense_ratio_fraction",
     "exposure_totals",
+    "HOLDING_ATTRIBUTES",
+    "RowKind",
+    "classify_row",
+    "SpillShape",
     "helper_sheet_name",
     "holding_key",
+    "holdings_columns",
     "holdings_formula",
+    "identifier_indices",
+    "identifier_key",
     "is_fund_candidate",
     "master_formula",
+    "metadata_headers",
+    "metadata_owner",
     "normalize_header",
+    "requested_columns",
+    "row_identifier",
+    "spill_shape",
     "top_holdings",
     "weight_fraction",
 ]
@@ -436,8 +448,21 @@ class HoldingColumn(str, Enum):
 
 
 _COLUMN_SPECS: dict[HoldingColumn, ColumnSpec] = {
+    # `id().value` rather than `id()`. Bloomberg rejects a bare `id()` as an
+    # item here, and this is the constituent identifier the corrected query
+    # asks for explicitly.
+    #
+    # It also deliberately claims the ambiguous `value` header. `HoldingColumn`
+    # is iterated in declaration order to build `_HEADER_INDEX` and ID is first,
+    # so with `setdefault` the first claimant wins -- and if Bloomberg answers
+    # the identifier column with a bare "Value" header, it must resolve to the
+    # IDENTIFIER, not to the market value. Market value gave that alias up for
+    # exactly this reason; see its spec below.
     HoldingColumn.ID: ColumnSpec(
-        "Bloomberg ID", "id()", ("id", "ids", "security", "constituent")
+        "Bloomberg ID",
+        "id().value",
+        ("id", "ids", "security", "constituent", "idvalue", "value",
+         "bbid", "bbgid", "id_bb_global"),
     ),
     HoldingColumn.NAME: ColumnSpec(
         "Name", "name", ("longname", "security_name", "name()"), required=True
@@ -449,14 +474,52 @@ _COLUMN_SPECS: dict[HoldingColumn, ColumnSpec] = {
         "Weight %", "weights", ("weight", "pct_weight", "portfolio_weight"),
         required=True,
     ),
-    HoldingColumn.POSITION: ColumnSpec("Position", "position", ("shares", "quantity")),
-    HoldingColumn.MARKET_VALUE: ColumnSpec(
-        "Market Value", "market_value", ("reported_mv", "mv", "value")
+    # `position` is NOT a valid standalone `holdings()` item. Bloomberg's own
+    # validated formula asks for `id().position` -- the same `id()` accessor the
+    # identifier, the reported market value and the report date come through,
+    # and for the same reason: a holding's position is a property of the
+    # HOLDING, not a field on the constituent security. A bare `position`
+    # shares the shape of the two items Bloomberg already rejected by name.
+    #
+    # The bare spelling stays in the ALIASES rather than being deleted. Ramos no
+    # longer asks for it, but Bloomberg heads the answering column `Position` in
+    # the spill, and an older workbook's sheet still carries the old expression
+    # as its own header text. Neither collides with BQL's `POSITION_TYPE`
+    # provenance companions: `name.POSITION_TYPE` normalizes to
+    # `namepositiontype`, and metadata headers are excluded before any lookup.
+    HoldingColumn.POSITION: ColumnSpec(
+        "Position", "id().position", ("position", "shares", "quantity")
     ),
+    # `market_value` is NOT a valid standalone `holdings()` item -- Bloomberg
+    # answers `#N/A Invalid Parameter`. The reported market value comes back
+    # through `id().reported_mkt_val`.
+    #
+    # **The bare `value` alias is deliberately gone.** It normalized to the same
+    # key an identifier column headed "Value" would, so the constituent id could
+    # have been imported AS the market value -- a wrong number in the right
+    # column, which no schema check would have caught. The remaining aliases all
+    # name a market value unambiguously.
+    HoldingColumn.MARKET_VALUE: ColumnSpec(
+        "Market Value",
+        "id().reported_mkt_val",
+        ("reported_mv", "mv", "reportedmktval", "reported_mkt_val",
+         "marketvalue", "market_value", "mktval", "reportedmarketvalue"),
+    ),
+    # `as_of_date` is NOT a valid `holdings()` item -- it is the exact string
+    # Bloomberg named in `#N/A Invalid Parameter: Undefined item: as_of_date`,
+    # which is what made every fund sheet in the production workbook unusable.
+    #
+    # `id().report_date` is OUTPUT PROVENANCE: the filing/snapshot date
+    # Bloomberg attaches to the holdings it returned. It is emphatically not a
+    # request parameter and must never be replaced by the clock -- the query
+    # still asks for the latest holdings and lets Bloomberg say which date that
+    # turned out to be. The old spelling stays in the aliases because it names
+    # the same quantity, so a header Bloomberg echoes either way still resolves.
     HoldingColumn.REPORT_DATE: ColumnSpec(
-        "Report Date", "as_of_date",
-        ("date", "dates", "report_date", "asofdate", "period_end_date",
-         "holdings_date", "as_of"),
+        "Report Date",
+        "id().report_date",
+        ("date", "dates", "report_date", "reportdate", "asofdate", "as_of_date",
+         "period_end_date", "holdings_date", "as_of"),
         required=True,
     ),
     HoldingColumn.MATURITY: ColumnSpec(
@@ -501,10 +564,21 @@ COLUMN_ORDER: tuple[HoldingColumn, ...] = (
     HoldingColumn.CURRENCY,
 )
 
-#: `id()` is requested through the `ShowIDs` option rather than as an
-#: expression, so it is excluded from the expression list. Kept in
-#: `COLUMN_ORDER` because the importer still has to find its column.
-_OPTION_SOURCED = frozenset({HoldingColumn.ID})
+#: Columns Ramos does NOT ask for as expressions.
+#:
+#: EMPTY since the BQL correction. `id()` used to be excluded here on the
+#: grounds that `ShowIDs=T` already produced it -- but Bloomberg rejected the
+#: query outright, and the corrected form names `id().value` explicitly as its
+#: first item. `ShowIDs=T` is still set -- Bloomberg's corrected formula keeps
+#: it -- so a spill can carry TWO identifier-shaped columns: the one the option
+#: produces and the one `id().value` asks for. `match_headers` takes the first
+#: and REPORTS the second among its unmatched headers, so the ambiguity is
+#: visible rather than decided silently by Bloomberg's column order.
+#:
+#: Kept as a named, empty set rather than deleted: the expression list is built
+#: by subtracting it, and a future column that is genuinely option-sourced
+#: belongs here rather than in a new conditional.
+_OPTION_SOURCED: frozenset[HoldingColumn] = frozenset()
 
 
 def helper_sheet_name(ticker: str) -> str:
@@ -520,7 +594,42 @@ def helper_sheet_name(ticker: str) -> str:
     return f"{HELPER_PREFIX}{safe}"[:31]
 
 
-def holdings_formula(ticker: str, *, as_of: date | None = None) -> str:
+def holdings_columns(
+    *, omit: Collection[HoldingColumn] = ()
+) -> tuple[HoldingColumn, ...]:
+    """The columns one fund's query asks for, in the order it asks for them.
+
+    `omit` is per fund and exists because one Bloomberg item is not answerable
+    for every universe. It is a QUERY decision and never a storage one: a
+    column left out here is absent from that fund's snapshot, and
+    `requested_columns` is what lets the importer tell that absence apart from
+    a column Bloomberg had nothing to say about. Who is omitted from what is
+    declared in `enrichment.profiles`, which is the only module in this path
+    that may name a fund.
+
+    A REQUIRED column cannot be omitted, and the refusal lives HERE rather than
+    only in `holdings_formula`. This is the public, general-purpose function --
+    it is in `__all__` and its own docstring invites callers -- so a guarantee
+    enforced one layer up is a guarantee a direct caller does not get. It would
+    hand back a column tuple quietly missing the name or the weight, which is
+    the shape of answer this module exists to refuse.
+    """
+    dropped = frozenset(omit)
+    refused = sorted(c.spec.label for c in dropped if c.spec.required)
+    if refused:
+        raise ValueError(
+            "a required holdings column cannot be omitted from the query: "
+            + ", ".join(refused)
+        )
+    return tuple(c for c in COLUMN_ORDER if c not in dropped | _OPTION_SOURCED)
+
+
+def holdings_formula(
+    ticker: str,
+    *,
+    as_of: date | None = None,
+    omit: Collection[HoldingColumn] = (),
+) -> str:
     """The one BQL that fetches a fund's whole composition.
 
     `holdings()` accepts one ETF per query -- Bloomberg's limitation, confirmed
@@ -531,19 +640,80 @@ def holdings_formula(ticker: str, *, as_of: date | None = None) -> str:
     `ShowHeaders=T` is not optional. The importer locates every column by its
     header, and without headers there is nothing to locate them by -- see the
     module docstring for why position is not an acceptable substitute.
+
+    A REQUIRED column cannot be omitted, and that is a refusal rather than a
+    silent narrowing. Dropping the name, the weight or the report date produces
+    a query whose answer this module would then refuse to parse -- so the
+    operator would meet the failure one step later, in a workbook they had
+    already spent a Bloomberg session refreshing. The refusal itself is
+    `holdings_columns`', raised below before any formula text is built.
     """
+    columns = holdings_columns(omit=omit)
+
     inner = f"'{ticker.strip().upper()} {YELLOW_KEY}'"
     if as_of is not None:
         inner += f",dates={as_of.isoformat()}"
     universe = f"holdings({inner})"
 
-    expressions = ",".join(
-        c.spec.expression for c in COLUMN_ORDER if c not in _OPTION_SOURCED
-    )
+    expressions = ",".join(c.spec.expression for c in columns)
     return (
         f'=_xll.BQL("{universe}","{expressions}",'
         f'"ShowIDs=T,ShowHeaders=T,ShowDates=T")'
     )
+
+
+def _split_expressions(body: str) -> list[str]:
+    """`a,b,classification_name(GICS,1),c` into four items, not five.
+
+    Depth-aware rather than a regex, because the only comma that is not a
+    separator here is one inside parentheses and that is exactly what a depth
+    counter is. A naive split finds five items and a naive substring search
+    finds `position` inside `id().position`; both were live hazards.
+    """
+    out: list[str] = []
+    depth = 0
+    current = ""
+    for ch in body:
+        if ch == "," and depth == 0:
+            out.append(current)
+            current = ""
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+        current += ch
+    out.append(current)
+    return [part.strip() for part in out if part.strip()]
+
+
+def requested_columns(formula: Any) -> tuple[HoldingColumn, ...] | None:
+    """Which columns a helper sheet's own formula asked Bloomberg for.
+
+    The WORKBOOK is the source of truth for what was requested, because the
+    workbook is what Bloomberg answered. Reading it back out of the anchor
+    formula is the only way for the importer to tell a column Bloomberg had
+    nothing to say about from one Ramos never asked about -- two different
+    facts, one about the vendor and one about this application, which a plain
+    `None` in a cell reports as the same thing.
+
+    `None` when the text is not a holdings formula this code recognises. An
+    empty tuple would assert that nothing was asked for, and that is a claim;
+    a caller that cannot establish the request must say so instead.
+    """
+    text = str(formula or "").strip()
+    if not text.startswith("=_xll.BQL("):
+        return None
+    parts = text.split('","')
+    if len(parts) < 2:
+        return None
+
+    out: list[HoldingColumn] = []
+    for expression in _split_expressions(parts[1]):
+        column = _HEADER_INDEX.get(normalize_header(expression))
+        if column is not None and column not in out:
+            out.append(column)
+    return tuple(out)
 
 
 def normalize_header(raw: Any) -> str:
@@ -557,6 +727,54 @@ def normalize_header(raw: Any) -> str:
     return re.sub(r"[^a-z0-9]", "", str(raw or "").lower())
 
 
+#: The suffixes BQL appends to a column when it is reporting PROVENANCE about
+#: another column rather than a value of its own. `ShowIDs=T` and `ShowDates=T`
+#: produce a companion set per requested item, so the fifteen-item query comes
+#: back with fifteen value columns and roughly thirty companions beside them.
+#:
+#: They are recognised here so they can be IGNORED, and the ignoring happens
+#: BEFORE any index lookup. `name.ID_DATE` is the date Bloomberg's *name* datum
+#: was stamped; mapping it to the fund's holdings report date because it ends
+#: in "date" would file a whole composition under a provenance timestamp -- a
+#: real date, of the right type, that nobody asserted about the holdings. The
+#: structural exclusion is what makes that unreachable rather than merely
+#: unlikely: no future alias can open the door, because the door is shut first.
+_METADATA_SUFFIXES: frozenset[str] = frozenset({"source", "positiontype", "iddate"})
+
+
+def metadata_owner(raw: Any) -> str | None:
+    """The column a header carries provenance FOR, or `None` if it carries none.
+
+    Structural rather than a list of known headers: the suffix is what BQL
+    appends and the stem is whatever was asked for, so a companion for an
+    expression Ramos does not request is still recognised as a companion. The
+    stem is returned verbatim rather than resolved to a `HoldingColumn` for
+    that reason -- there may be no column to resolve it to, and reporting the
+    header as metadata is the right answer either way.
+    """
+    text = str(raw or "").strip()
+    stem, dot, suffix = text.rpartition(".")
+    if not dot or not stem:
+        return None
+    return stem if normalize_header(suffix) in _METADATA_SUFFIXES else None
+
+
+def metadata_headers(headers: Sequence[Any]) -> tuple[str, ...]:
+    """Every provenance companion in a spill's header row, annotated.
+
+    Separate from `match_headers`'s `unmatched` on purpose. `unmatched` means
+    "Bloomberg sent this and Ramos has no name for it", which is a short,
+    actionable list that grows the alias table. Folding thirty companions into
+    it would bury the one header that actually needed a name.
+    """
+    out: list[str] = []
+    for raw in headers:
+        owner = metadata_owner(raw)
+        if owner is not None:
+            out.append(f"{raw} (provenance for {owner})")
+    return tuple(out)
+
+
 #: Header -> column, built once from the expressions and aliases.
 _HEADER_INDEX: dict[str, HoldingColumn] = {}
 for _col in HoldingColumn:
@@ -564,6 +782,268 @@ for _col in HoldingColumn:
         _key = normalize_header(_name)
         if _key:
             _HEADER_INDEX.setdefault(_key, _col)
+
+
+class RowKind(str, Enum):
+    """What one physical row of a BQL spill IS.
+
+    **A `holdings()` spill is not one rectangular table.** Bloomberg answers a
+    multi-item query as a set of KEYED BLOCKS stacked vertically: items that
+    share a shape come back together, and an item with a different shape comes
+    back as its own block below, joined to the first by the identifier. The
+    firm's own refreshed `_BQL_NVDY` sheet is 46 columns and two blocks --
+    seventeen constituent rows whose `DATES` cell is *blank*, followed by
+    seventeen rows carrying only an identifier and a `DATES` value.
+
+    Reading that as one table is how a fund grows phantom constituents:
+    `parse_row` accepts any row carrying a name, a ticker OR an identifier, so
+    every date row became a nameless, weightless holding keyed by its Bloomberg
+    id. Measured on a three-holding reconstruction: five constituents, two of
+    them fabricated, and `audit_weights` then reporting a perfectly good fund's
+    weights as irreconcilable.
+
+    So a row is classified before it is parsed, and the classification is a
+    property of WHICH COLUMNS CARRY A VALUE -- never of where the row sits.
+    Block boundaries, row numbers and blank separator rows are all positional,
+    and a reordered spill has to produce an identical result.
+    """
+
+    BLANK = "blank"
+    #: Carries at least one constituent attribute. The only kind that becomes a
+    #: `HoldingRow`.
+    CONSTITUENT = "constituent"
+    #: Carries no constituent attribute and a readable report date. Contributes
+    #: to the identifier -> date map and to nothing else.
+    REPORT_DATE = "report_date"
+
+
+#: The columns whose presence makes a row a CONSTITUENT.
+#:
+#: Everything except the identifier and the report date, because those two are
+#: exactly what a keyed companion block carries. Derived by subtraction rather
+#: than listed, so a column added to `HoldingColumn` is a constituent attribute
+#: by default -- the safe direction, since the failure of *omitting* one is a
+#: real holding silently reclassified as a date row and dropped.
+HOLDING_ATTRIBUTES: frozenset[HoldingColumn] = frozenset(HoldingColumn) - {
+    HoldingColumn.ID,
+    HoldingColumn.REPORT_DATE,
+}
+
+
+def identifier_indices(headers: Sequence[Any]) -> tuple[int, ...]:
+    """EVERY column that resolves to the Bloomberg identifier, in order.
+
+    `match_headers` keeps the first and reports the rest as duplicates, which
+    is right for reading a value: either identifier column answers the same
+    question. It is not enough for a JOIN. `ShowIDs=T` produces one identifier
+    column and the explicit `id().value` item produces another, and there is no
+    guarantee that a keyed companion block populates the same one the primary
+    block did. Reading across all of them costs nothing and removes a failure
+    mode -- an unjoined date, silently -- that no output could show.
+
+    Provenance companions are excluded here exactly as they are in
+    `match_headers`, and before any lookup, so `id.SOURCE` can never be read as
+    an identifier.
+    """
+    out: list[int] = []
+    for index, raw in enumerate(headers):
+        if not normalize_header(raw) or metadata_owner(raw) is not None:
+            continue
+        if _HEADER_INDEX.get(normalize_header(raw)) is HoldingColumn.ID:
+            out.append(index)
+    return tuple(out)
+
+
+def identifier_key(raw: Any) -> str | None:
+    """A Bloomberg identifier reduced to what two blocks must agree on.
+
+    Case and surrounding whitespace only. **Nothing else is coerced**, and that
+    is deliberate: stripping a ` US Equity` suffix, or a trailing `.0` Excel
+    may have added by reading an identifier as a number, would each be a guess
+    about a symbology, and this codebase already has one unreconciled symbology
+    mismatch (`BRK.B` against `BRKB`) that it reports rather than repairs.
+
+    The ONE coercion, and it is not a symbology question: Excel decides a
+    cell's type, so an identifier of `1` in one block can reach this function
+    as the int `1` and as the float `1.0` in the other -- `str()` then makes
+    them different keys for the same identifier. `1.0` and `1` are the same
+    number written two ways, which is a fact about the spreadsheet rather than
+    a claim about the security, so an all-digit value with a zero fraction is
+    canonicalised. Nothing else is: `NVDA US Equity` is left alone.
+
+    The consequence is stated rather than hidden: an identifier that does not
+    match across the two blocks leaves that holding's `report_date` as `None`
+    and leaves an orphan on the date side, and BOTH are reported. A silent
+    normalization would turn a visible mismatch into a wrong date.
+    """
+    text = _clean(raw)
+    if not text:
+        return None
+    text = text.strip()
+    if _NUMERIC_ID.fullmatch(text):
+        text = text.split(".")[0]
+    return text.upper()
+
+
+#: An identifier Excel may have read as a number: all digits, and a fraction
+#: that is only zeroes. Deliberately narrow -- `1.5` is not canonicalised,
+#: because trimming a real fractional part would merge two identifiers.
+_NUMERIC_ID = re.compile(r"-?\d+\.0+")
+
+
+def row_identifier(cells: Sequence[Any], indices: Sequence[int]) -> str | None:
+    """The first identifier a row actually carries, raw.
+
+    Raw rather than normalized, because `HoldingRow.id_bb` stores what
+    Bloomberg wrote and `constituent_id_bb` is read by people. `identifier_key`
+    is what the join compares.
+    """
+    for index in indices:
+        if 0 <= index < len(cells):
+            text = _clean(cells[index])
+            if text:
+                return text
+    return None
+
+
+@dataclass(frozen=True, slots=True)
+class SpillShape:
+    """Whether a sheet shows keyed-companion-block structure, and by what sign.
+
+    **This exists because "no attributes, but a date" is not by itself evidence
+    of a companion row.** A constituent Bloomberg could answer nothing about --
+    an unresolvable identifier, a matured or defaulted line, an escrow claim --
+    looks identical after `_clean`, and in a SINGLE-block spill it carries its
+    own report date like every other row. Classifying it on emptiness alone
+    dropped it: measured on `treasury_grid` with one line sentineled, six
+    constituents went in and five came out, and the only trace was an "orphan"
+    note blaming a symbology mismatch that did not exist.
+
+    A holding vanishing is the worst outcome this parser can produce -- worse
+    than the phantoms it was written to remove, because the fund simply comes
+    back shorter and the total still looks plausible.
+
+    So the reclassification needs the SHEET to show companion structure, and
+    there are two independent signs of it. Either is enough; neither is
+    necessary on its own:
+
+    - `repeated` -- the identifier appears on more than one row. That is what
+      a keyed block IS: one logical record split across physical rows.
+    - `has_undated_constituent` -- some constituent carries no date of its own,
+      which is the absence a companion block exists to fill. In the observed
+      `_BQL_NVDY` sheet every primary row's `DATES` cell is blank, which is
+      precisely this sign.
+
+    Both false is a single-block spill, where nothing is ever reclassified and
+    the behaviour is exactly what it has always been.
+    """
+
+    #: Identifiers appearing on more than one physical row.
+    repeated: frozenset[str] = frozenset()
+    #: Some constituent row carries no readable date of its own.
+    has_undated_constituent: bool = False
+
+    def companions_possible(self, key: str | None) -> bool:
+        return self.has_undated_constituent or (
+            key is not None and key in self.repeated
+        )
+
+
+def _carries_attribute(
+    cells: Sequence[Any], columns: Mapping[HoldingColumn, int]
+) -> bool:
+    for column, index in columns.items():
+        if column not in HOLDING_ATTRIBUTES:
+            continue
+        if 0 <= index < len(cells) and _clean(cells[index]) is not None:
+            return True
+    return False
+
+
+def _own_date(
+    cells: Sequence[Any], columns: Mapping[HoldingColumn, int]
+) -> date | None:
+    index = columns.get(HoldingColumn.REPORT_DATE)
+    if index is None or not (0 <= index < len(cells)):
+        return None
+    return as_date(cells[index])
+
+
+def spill_shape(
+    rows: Sequence[Sequence[Any]],
+    columns: Mapping[HoldingColumn, int],
+    *,
+    id_indices: Sequence[int] = (),
+) -> SpillShape:
+    """Read a whole sheet's shape before classifying any row of it.
+
+    One pass over the data rows, and nothing here looks at a row's position --
+    only at which identifiers recur and whether any constituent lacks a date.
+    Reordering the sheet cannot change either.
+    """
+    counts: dict[str, int] = {}
+    undated = False
+    for cells in rows:
+        key = identifier_key(row_identifier(cells, id_indices))
+        if key is not None:
+            counts[key] = counts.get(key, 0) + 1
+        if _carries_attribute(cells, columns) and _own_date(cells, columns) is None:
+            undated = True
+    return SpillShape(
+        repeated=frozenset(k for k, n in counts.items() if n > 1),
+        has_undated_constituent=undated,
+    )
+
+
+def classify_row(
+    cells: Sequence[Any],
+    columns: Mapping[HoldingColumn, int],
+    *,
+    id_indices: Sequence[int] = (),
+    shape: SpillShape | None = None,
+) -> RowKind:
+    """What this row is, from the columns that carry a value.
+
+    **Presence is `_clean`, never truthiness.** A weight of `0.0` and a
+    position of `0` are real readings a fund publishes -- a cash line at zero
+    weight, a position closed to nothing -- and `if cell:` discards both. They
+    clean to `"0.0"` and `"0"` and are present. `False`, the empty string,
+    whitespace and every `#N/A ...` sentinel are absent.
+
+    The order of the tests is the whole rule:
+
+    1. Nothing present anywhere -> `BLANK`.
+    2. **Any** constituent attribute present -> `CONSTITUENT`. Checked before
+       the date, so a real holding that happens to carry its own report date --
+       which is every row of a single-block spill, and every fixture in this
+       suite -- can never be mistaken for a companion row.
+    3. No attribute, a readable date, **and a sheet that shows companion-block
+       structure** -> `REPORT_DATE`. That last clause is not belt-and-braces:
+       without it, a constituent Bloomberg answered nothing about is dropped
+       from a single-block spill, which is the one failure worse than the
+       phantoms this whole pass removes. `SpillShape` says why.
+
+    Anything left stays a `CONSTITUENT`, which is what this code has always
+    done with it: `parse_row` will reduce it to `None` if it names nothing, and
+    a row that *is* a bare identifier is a claim about a constituent rather
+    than about a date. Nothing is newly dropped.
+    """
+    if not any(_clean(c) is not None for c in cells):
+        return RowKind.BLANK
+
+    if _carries_attribute(cells, columns):
+        return RowKind.CONSTITUENT
+
+    # No attribute, and a date. That is a companion row ONLY where the sheet
+    # shows companion structure -- see `SpillShape`. `shape=None` means no
+    # structure was established, and then nothing is ever reclassified: the
+    # default has to be the one that cannot drop a holding.
+    if _own_date(cells, columns) is not None and shape is not None:
+        key = identifier_key(row_identifier(cells, id_indices))
+        if shape.companions_possible(key):
+            return RowKind.REPORT_DATE
+
+    return RowKind.CONSTITUENT
 
 
 def match_headers(
@@ -576,6 +1056,16 @@ def match_headers(
     the alias table can grow -- and a missing required column is a refusal, not
     a short row.
 
+    A column that is simply NOT IN `found` is not necessarily missing: an
+    optional column a fund's query deliberately omitted is absent for a reason
+    the spill cannot show. `requested_columns` reads that reason off the
+    workbook's own formula, and only a REQUIRED column absent from the answer
+    is a refusal here.
+
+    Provenance companions (`name.ID_DATE`, `weights.SOURCE`, ...) appear in
+    none of the three. They are excluded before the lookup and reported by
+    `metadata_headers`.
+
     First match wins on a duplicated header, which is the conservative choice:
     BQL can repeat an ID column when several options are combined, and taking
     the later one would silently prefer whichever Bloomberg happened to append.
@@ -586,11 +1076,29 @@ def match_headers(
         key = normalize_header(raw)
         if not key:
             continue
+        # Provenance companions are excluded BEFORE the lookup, so no alias --
+        # present or future -- can make `name.ID_DATE` into a report date or
+        # `name.POSITION_TYPE` into a position. See `_METADATA_SUFFIXES`.
+        if metadata_owner(raw) is not None:
+            continue
         column = _HEADER_INDEX.get(key)
         if column is None:
             unmatched.append(str(raw))
         elif column not in found:
             found[column] = index
+        else:
+            # A header that resolves to an ALREADY-CLAIMED column. It used to
+            # vanish from all three return values -- not matched, not unmatched,
+            # not counted -- so the docstring's promise that "all three are
+            # reportable" was false for exactly the case the ID column now makes
+            # routine: `ShowIDs=T` and an explicit `id().value` can both answer,
+            # and which one won was decided by Bloomberg's column order and left
+            # no trace anywhere.
+            #
+            # Carried in `unmatched` because that is what the name means here --
+            # a header whose value did not reach a column -- and annotated so a
+            # reader can tell it from a header Ramos simply has no name for.
+            unmatched.append(f"{raw} (duplicate of {column.spec.label})")
     missing = tuple(c for c in HoldingColumn if c.spec.required and c not in found)
     return found, tuple(unmatched), missing
 
@@ -758,6 +1266,19 @@ class HoldingRow:
     bics_sector: str | None = None
     country: str | None = None
     currency: str | None = None
+    #: The date Bloomberg asserted for THIS constituent, or `None`.
+    #:
+    #: Distinct from the snapshot's `as_of`, and the distinction is not
+    #: cosmetic. `as_of` is the date the whole composition is filed under and is
+    #: `NOT NULL` in the primary key of `etf_holding`; this is what Bloomberg
+    #: said about one line. In the observed keyed spill the two coincide for
+    #: every holding that joined -- and a holding that joined to nothing keeps
+    #: `None` here rather than inheriting a date it was not given.
+    #:
+    #: **It has no column in `etf_holding` and is deliberately not given one in
+    #: this release.** It lives at the parse grain, is carried into the sheet's
+    #: audit, and is reported. See `HoldingsSheet.undated_constituents`.
+    report_date: date | None = None
 
     @property
     def exposure(self) -> Exposure:
@@ -902,6 +1423,7 @@ def parse_row(
     columns: Mapping[HoldingColumn, int],
     *,
     index: int = 0,
+    id_indices: Sequence[int] = (),
 ) -> HoldingRow | None:
     """One spill row as a `HoldingRow`, or `None` if the row is blank.
 
@@ -920,9 +1442,15 @@ def parse_row(
     if not any(_clean(c) is not None for c in cells):
         return None
 
+    # The identifier is read across EVERY column that answers it, not only the
+    # first one `match_headers` bound -- see `identifier_indices`. Falls back to
+    # the bound column so every existing caller behaves exactly as before.
+    indices = tuple(id_indices) or (
+        (columns[HoldingColumn.ID],) if HoldingColumn.ID in columns else ()
+    )
     name = _clean(cell(HoldingColumn.NAME))
     ticker = _clean(cell(HoldingColumn.TICKER))
-    id_bb = _clean(cell(HoldingColumn.ID))
+    id_bb = _clean(row_identifier(cells, indices))
     if name is None and ticker is None and id_bb is None:
         return None
 
@@ -947,6 +1475,10 @@ def parse_row(
         bics_sector=_clean(cell(HoldingColumn.BICS_SECTOR)),
         country=_clean(cell(HoldingColumn.COUNTRY)),
         currency=_clean(cell(HoldingColumn.CURRENCY)),
+        # This row's OWN date. Blank on every primary row of a keyed multi-block
+        # spill, populated on every row of a single-block one. The join fills
+        # the first case and must never overwrite the second.
+        report_date=as_date(cell(HoldingColumn.REPORT_DATE)),
     )
 
 
@@ -976,6 +1508,18 @@ def as_date(raw: Any) -> date | None:
         # handling implies for every date after 1900-02-28, which is all of them
         # here. Bounded so a price or a weight that reached this function by
         # mistake becomes an absence rather than a date in the year 3000.
+        #
+        # NaN and infinity are bounded FIRST, and that ordering is the fix.
+        # `int(float('nan'))` raises `ValueError` and `int(float('inf'))` raises
+        # `OverflowError`, both of them BEFORE the range test below could refuse
+        # the value -- so this function, whose docstring promises that anything
+        # it cannot read is an absence, was the one reader in the module that
+        # could raise instead. `_as_float` has always guarded with `isfinite`;
+        # this did not. It reaches further now that every row's date cell is
+        # read to classify the row, and one such cell would take down the whole
+        # workbook read rather than one fund's snapshot.
+        if not math.isfinite(raw):
+            return None
         serial = int(raw)
         if not (1 <= serial <= 80000):
             return None

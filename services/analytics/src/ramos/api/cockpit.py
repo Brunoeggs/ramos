@@ -1001,7 +1001,25 @@ def render(cockpit: Cockpit, ws: workspace.Workspace, *, trading_days: int = 252
         _header(cockpit, ws)
         + draft_note
         + warnings
-        + _risk_scale(cockpit) + _model_alignment(cockpit)
+        # ONE portfolio risk score on this page, and it is the questionnaire
+        # one. `_risk_scale` -- the legacy 1-99 reading, "47 of 99, MODERATE",
+        # its gauge and its "How the Ramos Risk Score is produced" disclosure --
+        # used to render immediately above this and no longer appears here.
+        #
+        # Two scores for one portfolio, on one screen, differing in scale, band
+        # vocabulary and calibration, is not a richer picture: it is an
+        # unanswerable question about which one the advisor should read to a
+        # client. The questionnaire axis is the one the firm's models and its
+        # client questionnaire are both defined on, so it is the one that stays.
+        #
+        # The FUNCTION is deliberately kept and still exported as `risk_scale`.
+        # Stats draws it, `cockpit/diversification.py` is defined as a difference
+        # of two 1-99 readings, `alignment/engine.py` measures the investor gap
+        # with both sides on that axis, and `MonitorMetric.PORTFOLIO_RISK_SCORE`
+        # is a metric live alert rules may already be keyed on. Deleting the
+        # computation to remove a panel would break four working features to
+        # tidy one.
+        + _model_alignment(cockpit)
         # Directly under the score, because it is what moves the score. Reading
         # the rendered page found it three sections lower, which meant changing
         # the assumption behind the headline figure required scrolling past every
