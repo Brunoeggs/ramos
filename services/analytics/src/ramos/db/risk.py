@@ -21,7 +21,13 @@ from uuid import UUID
 
 from ramos.marketdata.sources import BLOOMBERG
 from ramos.risk.forward import VolatilityPoint
-from ramos.risk.lookthrough import Constituent, FundHoldings
+from ramos.risk.lookthrough import (
+    KIND_STOCK,
+    KIND_UNKNOWN,
+    Constituent,
+    FundHoldings,
+    classify_kind,
+)
 
 log = logging.getLogger(__name__)
 
@@ -206,11 +212,33 @@ def upsert_etf_holdings(
 def load_fund_holdings(
     conn: Any, tickers: Sequence[str]
 ) -> dict[str, FundHoldings]:
-    """The most recent stored composition for each named fund, in two queries.
+    """The stored composition each fund's look-through should use.
 
     A fund with no stored rows is simply absent from the result, which the
     look-through layer reads as opaque — the honest state, and different from a
     fund whose composition is known to be empty.
+
+    **SOURCE PRECEDENCE IS `preferred_snapshot`'s, not "newest".** This used to
+    order by `as_of DESC` alone while the drill-down ordered Bloomberg first,
+    so one screen could look through a fund by one composition while the screen
+    next door showed another. Bloomberg dates a snapshot by the fund's report
+    date and the vendor by the day it was fetched, so the vendor's is almost
+    always newer and almost always worse — for CLIP, two balance-sheet lines
+    with null tickers against twenty-four Treasury bills.
+
+    **The constituent rows are matched on `(as_of, source)`, not `as_of`
+    alone.** `etf_holding`'s DELETE is keyed on the source, so both vendors can
+    hold rows for one report date; the summary's primary key is not, so only
+    one of them has a summary. Matching on the date alone therefore mixed two
+    compositions into one fund and double-counted every name they shared.
+
+    **Every column `etf_holding` already stores comes back.** The old query
+    read four and rebuilt the rest from the security master, which most fund
+    constituents are not in and were never meant to be — a fund's USD balance
+    and its option contracts are not top-level Ramos securities. So the fund's
+    own published classification was read out of the database and discarded one
+    function later, and `kind=(asset_type or "stock")` then called all of it
+    equity.
     """
     wanted = sorted({t.upper() for t in tickers})
     if not wanted:
@@ -220,23 +248,27 @@ def load_fund_holdings(
         """
         SELECT DISTINCT ON (s.ticker)
                s.ticker, h.as_of, h.disclosed_count, h.reported_count,
-               h.disclosed_weight, h.residual_weight
+               h.disclosed_weight, h.residual_weight, h.source
         FROM etf_holding_summary h
         JOIN security s ON s.id = h.etf_security_id
         WHERE s.ticker = ANY(%s)
-        ORDER BY s.ticker, h.as_of DESC
+        ORDER BY s.ticker, (h.source = %s) DESC, h.as_of DESC
         """,
-        (wanted,),
+        (wanted, BLOOMBERG),
     ).fetchall()
     if not summaries:
         return {}
 
-    latest = {row[0]: row[1] for row in summaries}
+    #: ticker -> the one (report date, source) pair to read rows for.
+    chosen = {row[0]: (row[1], row[6]) for row in summaries}
 
     rows = conn.execute(
         """
-        SELECT s.ticker, h.as_of, h.constituent_ticker, h.weight, h.sector_raw,
-               c.asset_type
+        SELECT s.ticker, h.as_of, h.source, h.constituent_ticker, h.weight,
+               h.sector_raw, h.constituent_name, h.asset_class,
+               h.security_type, h.security_type2, h.gics_sector,
+               h.bics_sector, h.country, h.currency,
+               c.asset_type, c.sector_canonical, c.name
         FROM etf_holding h
         JOIN security s ON s.id = h.etf_security_id
         LEFT JOIN security c ON c.id = h.constituent_security_id
@@ -247,22 +279,65 @@ def load_fund_holdings(
     ).fetchall()
 
     grouped: dict[str, list[Constituent]] = {}
-    for ticker, as_of, constituent, weight, sector_raw, asset_type in rows:
-        # Only the as-of the summary named. A fund re-fetched on a later date has
-        # rows for both, and mixing two snapshots would double-count.
-        if latest.get(ticker) != as_of:
+    for row in rows:
+        (
+            ticker, as_of, source, constituent, weight, sector_raw,
+            constituent_name, asset_class, security_type, security_type2,
+            gics_sector, bics_sector, country, currency,
+            master_asset_type, master_sector, master_name,
+        ) = row
+        if chosen.get(ticker) != (as_of, source):
             continue
+
+        # KIND PRECEDENCE, and the order is the whole of §E.
+        #
+        # 1. The security master, where the constituent resolves to one. That
+        #    is exactly what this function did before, so every constituent
+        #    that resolved keeps the kind it had -- including `etf`, which is
+        #    what drives nesting in `expand`. No existing expansion changes.
+        # 2. The fund's own stored classification, for the constituents that
+        #    do NOT resolve. This is the repair: a USD line and a written call
+        #    are no longer shares.
+        # 3. `stock` for a VENDOR row that offers neither, which is the legacy
+        #    default and is left alone -- vendor rows carry no classification
+        #    at all, so changing it would be a guess, and SPY/QQQ/IWM read
+        #    exactly as they read today.
+        # 4. `unknown` for a BLOOMBERG row that offers neither. A Bloomberg row
+        #    with no usable classification is an absence, and an absence
+        #    reported as `stock` is the defect being fixed.
+        derived = classify_kind(
+            asset_class=asset_class or "",
+            security_type=security_type or "",
+            security_type2=security_type2 or "",
+            ticker=constituent or "",
+            currency=currency or "",
+        )
+        kind = master_asset_type or derived or (
+            KIND_UNKNOWN if source == BLOOMBERG else KIND_STOCK
+        )
+
         grouped.setdefault(ticker, []).append(
             Constituent(
                 ticker=constituent,
                 weight=float(weight or 0.0),
+                name=constituent_name or master_name or "",
                 sector_raw=sector_raw or "",
-                kind=(asset_type or "stock"),
+                kind=kind,
+                asset_class=asset_class or "",
+                security_type=security_type or "",
+                security_type2=security_type2 or "",
+                gics_sector=gics_sector or "",
+                bics_sector=bics_sector or "",
+                country=country or "",
+                currency=currency or "",
+                sector_canonical=master_sector or "",
             )
         )
 
     out: dict[str, FundHoldings] = {}
-    for ticker, as_of, disclosed_count, reported_count, disclosed, residual in summaries:
+    for (
+        ticker, as_of, disclosed_count, reported_count, disclosed, residual, _source
+    ) in summaries:
         constituents = tuple(grouped.get(ticker, ()))
         out[ticker] = FundHoldings(
             ticker=ticker,

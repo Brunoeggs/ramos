@@ -945,3 +945,164 @@ def test_the_tickerless_join_still_dates_the_right_holdings(workspace):
     assert dated["BBG000B9XRY4"] is None
     assert sheet.undated_constituents == ("BBG000B9XRY4",)
     assert sheet.as_of == TICKERLESS_DAY
+
+
+def _fresh_day(conn, security_id):
+    """A report date strictly newer than every snapshot this fund already has.
+
+    The `workspace` fixture is module-scoped, so earlier tests leave Bloomberg
+    snapshots behind and `load_fund_holdings` correctly returns the newest of
+    them. A test that wants to read back what IT wrote has to write the newest
+    one, and hardcoding a date makes that depend on declaration order.
+    """
+    row = conn.execute(
+        "SELECT max(as_of) FROM etf_holding_summary WHERE etf_security_id = %s",
+        (security_id,),
+    ).fetchone()
+    return (row[0] or date(2026, 1, 1)) + timedelta(days=1)
+
+# ============ the look-through reads the snapshot the drill-down shows
+
+
+def test_load_fund_holdings_prefers_bloomberg_over_a_newer_vendor_snapshot(
+    workspace,
+):
+    """§F. Two functions chose a snapshot and they chose differently.
+
+    `preferred_snapshot` orders Bloomberg first and says why: the vendor dates
+    a snapshot by the day it was fetched and Bloomberg by the fund's report
+    date, so the vendor's is almost always newer and almost always worse.
+    `load_fund_holdings` ordered by `as_of DESC` alone -- so the fund-detail
+    screen could show a Bloomberg composition while the look-through behind
+    the risk screen expanded the vendor's, for the same fund, at the same
+    moment.
+    """
+    fund = workspace["ids"][OTHER_FUND]
+    with unscoped_session() as conn:
+        bbg_day = _fresh_day(conn, fund)
+        risk_store.upsert_bloomberg_holdings(
+            conn, fund, as_of=bbg_day,
+            rows=_rows(("BBGONLY", 1.0, "Governments")), disclosed_weight=1.0,
+            request_id="pref-bbg",
+        )
+        # A newer vendor snapshot, which must not win.
+        conn.execute(
+            """
+            INSERT INTO etf_holding_summary (etf_security_id, as_of,
+                disclosed_count, disclosed_weight, residual_weight, source)
+            VALUES (%s, %s, 1, 1.0, 0.0, %s)
+            ON CONFLICT (etf_security_id, as_of) DO UPDATE SET
+                source = EXCLUDED.source
+            """,
+            (fund, bbg_day + timedelta(days=30), VENDOR),
+        )
+        conn.execute(
+            """
+            INSERT INTO etf_holding (etf_security_id, as_of,
+                constituent_ticker, weight, source)
+            VALUES (%s, %s, %s, 1.0, %s)
+            ON CONFLICT (etf_security_id, as_of, constituent_ticker)
+            DO UPDATE SET weight = EXCLUDED.weight, source = EXCLUDED.source
+            """,
+            (fund, bbg_day + timedelta(days=30), "VENDORONLY", VENDOR),
+        )
+
+        loaded = risk_store.load_fund_holdings(conn, [OTHER_FUND])
+
+    held = loaded[OTHER_FUND]
+    assert held.as_of == bbg_day, "the newer vendor snapshot won"
+    tickers = {c.ticker for c in held.constituents}
+    assert tickers == {"BBGONLY"}, tickers
+    assert "VENDORONLY" not in tickers
+
+
+def test_two_sources_sharing_a_report_date_are_never_mixed(workspace):
+    """Rows are matched on `(as_of, source)`, not on the date alone.
+
+    `upsert_bloomberg_holdings` deletes on `(fund, as_of, source)`, so a
+    Bloomberg import leaves a vendor row for the same date in place whenever
+    the two name DIFFERENT constituents -- which is the ordinary case, since
+    the vendor publishes a truncated head and Bloomberg the whole book. The
+    summary's primary key carries no source, so only one of them has a
+    summary. Reading rows by date alone therefore merged two compositions
+    into one fund.
+
+    The same ticker on the same date CANNOT be held twice: `etf_holding`'s
+    primary key is `(etf_security_id, as_of, constituent_ticker)` and excludes
+    the source, so the second writer overwrites the first. Pinned here because
+    it is the opposite of what the DELETE predicate's own comment suggests,
+    and it bounds how far the mixing could ever have gone.
+    """
+    fund = workspace["ids"][OTHER_FUND]
+    with unscoped_session() as conn:
+        day = _fresh_day(conn, fund)
+        risk_store.upsert_bloomberg_holdings(
+            conn, fund, as_of=day,
+            rows=_rows(("BBGONE", 0.6, "Equities"), ("BBGTWO", 0.4, "Equities")),
+            disclosed_weight=1.0, request_id="same-day-bbg",
+        )
+        # A vendor row for the same date, naming a constituent Bloomberg did
+        # not. It survives the Bloomberg DELETE and must not join the fund.
+        conn.execute(
+            """
+            INSERT INTO etf_holding (etf_security_id, as_of,
+                constituent_ticker, weight, source)
+            VALUES (%s, %s, %s, %s, %s)
+            ON CONFLICT (etf_security_id, as_of, constituent_ticker)
+            DO UPDATE SET weight = EXCLUDED.weight, source = EXCLUDED.source
+            """,
+            (fund, day, "VENDORSIDE", 0.5, VENDOR),
+        )
+        stored = conn.execute(
+            "SELECT count(*) FROM etf_holding WHERE etf_security_id = %s"
+            "   AND as_of = %s",
+            (fund, day),
+        ).fetchone()[0]
+        loaded = risk_store.load_fund_holdings(conn, [OTHER_FUND])
+
+    assert stored == 3, "the fixture did not create the two-source case"
+    held = loaded[OTHER_FUND]
+    tickers = sorted(c.ticker for c in held.constituents)
+    assert tickers == ["BBGONE", "BBGTWO"], tickers
+    assert sum(c.weight for c in held.constituents) == pytest.approx(1.0)
+
+
+def test_stored_bloomberg_metadata_reaches_the_constituent(workspace):
+    """§C. The columns were already there; nothing read them.
+
+    A constituent that resolves to no `security` row -- which most of them do
+    not -- kept nothing but its ticker, weight and sector, and was called a
+    share.
+    """
+    fund = workspace["ids"][OTHER_FUND]
+    with unscoped_session() as conn:
+        day = _fresh_day(conn, fund)
+        risk_store.upsert_bloomberg_holdings(
+            conn, fund, as_of=day, rows=[
+                etf.HoldingRow(
+                    key="ZZMETA", name="A COMPANY", ticker="ZZMETA",
+                    weight=0.7, asset_class="Equities",
+                    security_type="Common Stock", gics_sector="Health Care",
+                    bics_sector="Healthcare", country="US", currency="USD",
+                ),
+                etf.HoldingRow(
+                    key="USD", name="US DOLLAR", weight=0.3,
+                    asset_class="Cash", currency="USD",
+                ),
+            ],
+            disclosed_weight=1.0, request_id="meta",
+        )
+        loaded = risk_store.load_fund_holdings(conn, [OTHER_FUND])
+
+    by = {c.ticker: c for c in loaded[OTHER_FUND].constituents}
+    share = by["ZZMETA"]
+    assert share.name == "A COMPANY"
+    assert share.gics_sector == "Health Care"
+    assert share.bics_sector == "Healthcare"
+    assert share.country == "US" and share.currency == "USD"
+    assert share.sector == "Health Care"
+    assert share.kind == "stock"
+
+    cash = by["USD"]
+    assert cash.kind == "cash", "a fund's dollar balance was an equity holding"
+    assert cash.kind != "stock"

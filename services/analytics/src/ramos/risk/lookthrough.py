@@ -59,9 +59,103 @@ MATERIAL_RESIDUAL = 0.005
 STALE_AFTER_DAYS = 45
 
 
+#: What a constituent IS, for look-through purposes. `etf` is the only one
+#: that changes behaviour -- it is what makes nesting possible -- but the rest
+#: are not decoration: a USD balance and a put option reported as `stock` are
+#: two wrong answers that read exactly like a right one.
+KIND_STOCK = "stock"
+KIND_ETF = "etf"
+KIND_CASH = "cash"
+KIND_DERIVATIVE = "derivative"
+KIND_BOND = "bond"
+#: Metadata that names no kind this code recognises. NOT `stock`.
+KIND_UNKNOWN = "unknown"
+
+#: Substrings, matched case-insensitively against a constituent's stored
+#: Bloomberg classification. **Checked in this order**, and the order is the
+#: rule: "Equity Option" contains both `option` and `equity`, and it is a
+#: derivative. Deliberately narrow -- a word not listed here yields
+#: `KIND_UNKNOWN`, because a speculative classification is worse than an
+#: admitted absence.
+#:
+#: Not `enrichment.etf.bucket_for`, which answers a different question with a
+#: different vocabulary (exposure buckets, not instrument kind) and which
+#: `risk/` may not import: `test_domain_isolation.py` lists this package among
+#: the engines forbidden to reach into enrichment.
+_DERIVATIVE_WORDS = (
+    "option", "future", "forward", "swap", "warrant", "right",
+    "derivative", "contract",
+)
+_CASH_WORDS = ("cash", "currency", "money market", "deposit")
+_FUND_WORDS = (
+    "etf", "exchange traded", "fund", "investment company", "closed end",
+    "unit trust", "sicav", "oeic",
+)
+_BOND_WORDS = (
+    "bond", "bill", "note", "govt", "government", "treasury", "sovereign",
+    "debenture", "mtn", "fixed income", "corporates", "municipals",
+    "securitized", "mortgage",
+)
+_EQUITY_WORDS = (
+    "common stock", "equity", "equities", "ordinary", "share", "adr", "gdr",
+    "reit", "preferred", "depositary",
+)
+
+
+def classify_kind(
+    *,
+    asset_class: str = "",
+    security_type: str = "",
+    security_type2: str = "",
+    ticker: str = "",
+    currency: str = "",
+) -> str:
+    """A constituent's kind from its stored Bloomberg metadata, or `""`.
+
+    `""` means the metadata names nothing this code recognises -- which the
+    caller must not read as `stock`. That conflation is the defect: every
+    constituent absent from the security master became a share, so a fund's
+    USD balance and its written calls were counted as equity holdings.
+
+    The one signal that is not a word match: a ticker identical to the row's
+    own currency (`USD` carrying `currency = USD`) is a cash line. That is a
+    fact about the row rather than a guess about the name, which is why it is
+    here and why no other name-shaped heuristic is.
+    """
+    blob = " ".join(
+        part.lower() for part in (asset_class, security_type, security_type2) if part
+    )
+    if blob:
+        for words, kind in (
+            (_DERIVATIVE_WORDS, KIND_DERIVATIVE),
+            (_CASH_WORDS, KIND_CASH),
+            (_FUND_WORDS, KIND_ETF),
+            (_BOND_WORDS, KIND_BOND),
+            (_EQUITY_WORDS, KIND_STOCK),
+        ):
+            if any(w in blob for w in words):
+                return kind
+    tick = (ticker or "").strip().upper()
+    if tick and tick == (currency or "").strip().upper():
+        return KIND_CASH
+    return ""
+
+
 @dataclass(frozen=True, slots=True)
 class Constituent:
-    """One security inside a fund, as the vendor disclosed it."""
+    """One security inside a fund, as the vendor disclosed it.
+
+    The Bloomberg fields below are stored per row on `etf_holding` and were
+    being discarded on the way in: `load_fund_holdings` selected four columns
+    and rebuilt everything else from the security master, which most fund
+    constituents are not in. So a fund's own published classification -- the
+    only classification many of these securities will ever have -- was read
+    from the database and thrown away one function later.
+
+    They are explicit fields rather than a metadata dict because each one has
+    a different consumer and a different precedence, and a dict would make
+    every one of those decisions invisible.
+    """
 
     ticker: str
     #: Fraction of the fund, not a percentage. The vendor sends percent; the
@@ -72,7 +166,36 @@ class Constituent:
     sector_raw: str = ""
     #: `stock`, `etf`, … as the vendor reports it. An `etf` constituent is what
     #: makes nesting possible and is why `expand` carries a visited set.
-    kind: str = "stock"
+    kind: str = KIND_STOCK
+    # ---- Bloomberg-native, as stored on `etf_holding`. Every one defaults to
+    # empty so every existing constructor -- the vendor ingest, and every test
+    # written before this -- keeps working unchanged.
+    asset_class: str = ""
+    security_type: str = ""
+    security_type2: str = ""
+    gics_sector: str = ""
+    bics_sector: str = ""
+    country: str = ""
+    currency: str = ""
+    #: The security master's own canonical sector, where the constituent
+    #: resolves to a top-level security. Enrichment, never a prerequisite.
+    sector_canonical: str = ""
+
+    @property
+    def sector(self) -> str:
+        """This constituent's sector, by declared precedence.
+
+        1. **Bloomberg GICS**, the fund's own published classification.
+        2. **`sector_raw`**, which is the vendor's sector on a vendor row and
+           is written from GICS on a Bloomberg one -- so this preserves vendor
+           behaviour exactly and never disagrees with (1).
+        3. **The security master**, as a fallback and only when non-blank.
+
+        BICS is deliberately not in the chain. It is a second taxonomy stored
+        beside GICS, and a column that sometimes holds one and sometimes the
+        other is a column nobody can aggregate.
+        """
+        return self.gics_sector or self.sector_raw or self.sector_canonical or ""
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -81,6 +204,14 @@ class Constituent:
             "name": self.name,
             "sector_raw": self.sector_raw,
             "kind": self.kind,
+            "sector": self.sector,
+            "asset_class": self.asset_class,
+            "security_type": self.security_type,
+            "security_type2": self.security_type2,
+            "gics_sector": self.gics_sector,
+            "bics_sector": self.bics_sector,
+            "country": self.country,
+            "currency": self.currency,
         }
 
 
@@ -105,6 +236,62 @@ class FundHoldings:
     disclosed_count: int = 0
     available: bool = False
     note: str = ""
+
+    @property
+    def disclosed_total(self) -> float:
+        """What the constituents in hand actually add to.
+
+        Distinct from `disclosed_weight`, which is what the INGEST recorded.
+        They normally agree; they can differ by rounding, because both this
+        sum and the stored figure are `numeric(12,8)` and are rounded
+        independently. The difference is under 1e-8 and the reconciliation
+        tolerance is 1e-9, which is enough to fail a fund whose data is fine.
+        """
+        return math.fsum(c.weight for c in self.constituents)
+
+    @property
+    def unaccounted(self) -> float:
+        """The part of this fund expansion does not place. **Signed.**
+
+        This is what a residual has to be for the arithmetic to close: the
+        contributions booked are `Σ constituent weight`, so what is left is
+        `1 − Σ`, computed from the very rows being expanded rather than read
+        from a separately-rounded column describing a slightly different set.
+
+        **It can be negative, and that is a real state rather than an error.**
+        Bloomberg publishes a fund's whole book and its weights can total just
+        over one -- EGGQ's come to 100.108317%. The vendor path scales such a
+        fund back at ingest (`pipeline.riskdata`, the only renormalization in
+        this system); the Bloomberg path deliberately does not, because those
+        are published figures. So the overshoot has to be carried here, as a
+        negative residual, or it silently inflates every exposure the fund
+        contributes.
+
+        Nothing is scaled. Every constituent weight is exactly what Bloomberg
+        published; this is the line that makes the total honest.
+        """
+        return 1.0 - self.disclosed_total
+
+    @property
+    def summary_agrees(self) -> bool:
+        """Whether the stored summary and the stored rows describe one fund.
+
+        **This is the check that `unaccounted` would otherwise have deleted.**
+        Booking `1 − Σ` as the residual makes the expansion close by
+        construction, so the arithmetic can no longer disagree with itself and
+        a reconciliation test on it alone would be unfalsifiable. What remains
+        genuinely falsifiable — and is the actual data defect worth refusing
+        on — is the summary row disagreeing with the constituent rows it
+        summarises.
+
+        The slack is storage precision, not a fudge factor. Every weight and
+        the residual are `numeric(12,8)`, so each is rounded to ±5e-9 and a sum
+        of N rows admits N times that. A fund whose figures differ by more than
+        its own rounding is a fund whose two records were written from
+        different data.
+        """
+        slack = 5e-9 * max(1, len(self.constituents) + 1)
+        return abs(self.unaccounted - self.residual_weight) <= slack
 
     @property
     def truncated(self) -> bool:
@@ -240,6 +427,21 @@ def expand(
     today = today or date.today()
     sectors = sectors or {}
     names = names or {}
+
+    # A constituent's OWN classification, for the names the security master
+    # has nothing to say about -- which is most fund constituents, because
+    # they are not top-level securities and were never meant to be. Used only
+    # where `sectors` is blank: a non-blank master entry is a real answer and
+    # is left alone, so nothing that renders a sector today renders a
+    # different one now.
+    from_constituents: dict[str, str] = {}
+    from_constituents_name: dict[str, str] = {}
+    for _fund in funds.values():
+        for _c in _fund.constituents:
+            if _c.sector and not from_constituents.get(_c.ticker):
+                from_constituents[_c.ticker] = _c.sector
+            if _c.name and not from_constituents_name.get(_c.ticker):
+                from_constituents_name[_c.ticker] = _c.name
     known_funds = {t.upper() for t in (fund_tickers or ())} | {
         t.upper() for t in funds
     }
@@ -252,6 +454,8 @@ def expand(
     stale: list[str] = []
     sources: list[tuple[str, str]] = []
     warnings: list[str] = []
+    over_disclosed: list[tuple[str, float]] = []
+    disagreeing: list[tuple[str, float]] = []
 
     # A fund is expanded at most once per portfolio, and a fund that appears
     # inside itself — directly or through another fund — is not expanded a second
@@ -305,9 +509,29 @@ def expand(
                 )
                 via.setdefault(constituent.ticker, []).append((ticker, contribution))
 
-        # The part the fund did not disclose. Never renormalized away.
-        if holdings.residual_weight > 0.0:
-            residuals.append((ticker, weight * holdings.residual_weight))
+        # The part expansion does not place. Never renormalized away, and
+        # **booked whenever it is non-zero rather than only when positive.**
+        #
+        # `> 0.0` was the defect. A Bloomberg fund whose published weights
+        # total just over one has a NEGATIVE unaccounted part -- EGGQ's is
+        # -0.00108317 -- and the guard dropped it silently. The contributions
+        # were still booked at 100.108317% of the position, so the whole
+        # look-through failed to reconcile by exactly that overshoot and
+        # `available` went false: measured, gap +1.083e-03 against a 1e-9
+        # tolerance, for a fund whose data is entirely sound.
+        #
+        # `unaccounted` rather than the stored `residual_weight` for the
+        # second half of the same defect: the stored figure is rounded
+        # independently of the rows, so `Σ weights + residual_weight` need not
+        # be exactly one. Off by up to 1e-8 against a 1e-9 tolerance, which
+        # fails a fund like EGGY whose weights sum to 0.99999998.
+        unaccounted = holdings.unaccounted
+        if unaccounted != 0.0:
+            residuals.append((ticker, weight * unaccounted))
+        if unaccounted < 0.0:
+            over_disclosed.append((ticker, -unaccounted))
+        if not holdings.summary_agrees:
+            disagreeing.append((ticker, unaccounted - holdings.residual_weight))
 
     for ticker, weight in sorted(weights.items()):
         resolve(ticker, weight, 0, ())
@@ -319,8 +543,8 @@ def expand(
             direct=finite(direct.get(ticker, 0.0)) or 0.0,
             indirect=finite(indirect.get(ticker, 0.0)) or 0.0,
             via=tuple(sorted(via.get(ticker, []), key=lambda p: (-abs(p[1]), p[0]))),
-            name=names.get(ticker, ""),
-            sector=sectors.get(ticker, ""),
+            name=names.get(ticker, "") or from_constituents_name.get(ticker, ""),
+            sector=sectors.get(ticker, "") or from_constituents.get(ticker, ""),
         )
         for ticker in every
     ]
@@ -333,7 +557,21 @@ def expand(
     incoming = math.fsum(weights.values())
     outgoing = math.fsum(e.effective for e in exposures) + residual_total
     gap = outgoing - incoming
-    reconciled = abs(gap) <= 1e-9 * max(1.0, abs(incoming))
+    # TWO conditions, and they fail for different reasons.
+    #
+    # The gap is `expand`'s own arithmetic: every weight that went in must come
+    # out as an exposure or a named residual. It closes by construction for an
+    # expanded fund now that the residual is the complement of what was
+    # expanded, which is the point -- but it still guards the opaque, cyclic,
+    # depth-limited and double-expansion paths, and float accumulation.
+    #
+    # `summary_agrees` is the DATA: a fund whose summary row and constituent
+    # rows describe different totals. That is the falsifiable half, and it is
+    # what a look-through must refuse on -- exactly as it did before, and for
+    # exactly the same funds.
+    reconciled = (
+        abs(gap) <= 1e-9 * max(1.0, abs(incoming)) and not disagreeing
+    )
 
     # The finding worth surfacing: names the portfolio holds more of than it
     # realises, because a fund holds them too.
@@ -345,11 +583,31 @@ def expand(
         and abs(e.effective) > abs(e.direct) * 1.05
     )
 
-    if not reconciled:
+    if disagreeing:
+        named = ", ".join(
+            f"{t} by {abs(d) * 100:.4f}%" for t, d in sorted(disagreeing)
+        )
+        warnings.append(
+            "Stored composition and stored summary do not add up to the same "
+            f"fund for {named}. These effective exposures should not be relied "
+            "on until that is resolved: the two records were written from "
+            "different data, and there is no way to tell here which is right."
+        )
+    elif not reconciled:
         warnings.append(
             "These effective exposures do not add up to the portfolio they came "
             f"from — they are out by {abs(gap) * 100:.4f} percentage points. The "
             "table below should not be relied on until that is resolved."
+        )
+    if over_disclosed:
+        named = ", ".join(
+            f"{t} by {w * 100:.4f}%" for t, w in sorted(over_disclosed)
+        )
+        warnings.append(
+            f"Published weights total more than 100% for {named}. Those are "
+            "the figures the fund published and they have not been scaled; "
+            "the excess is carried as a negative residual so the exposures "
+            "below still add up to the portfolio they came from."
         )
     if residual_total > MATERIAL_RESIDUAL:
         warnings.append(
