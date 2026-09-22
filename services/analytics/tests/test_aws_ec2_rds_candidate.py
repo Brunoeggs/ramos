@@ -1134,7 +1134,7 @@ def test_the_unconfirmed_subscription_is_called_out(template: dict) -> None:
 #: The rule that keeps it that way: **never move this constant in the same
 #: commit as a change under `services/analytics/src/`.** Tag the release commit
 #: first, then point this at it.
-APPLICATION_FREEZE = "ramos-pre-aws-rc4"
+APPLICATION_FREEZE = "ramos-pre-aws-rc5"
 
 
 def _git(*args: str) -> str:
