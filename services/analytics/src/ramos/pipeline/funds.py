@@ -165,8 +165,15 @@ def fund_detail(
 
     rows = [
         etf.HoldingRow(
-            key=str(c["key"]),
+            # The row's IDENTITY, so `audit_weights`' duplicate check answers
+            # "are two rows the same row" rather than "do two rows share a
+            # ticker". Since migration 017 a ticker repeats legitimately -- a
+            # fund holds a USD cash balance, a USD margin line and a USD
+            # receivable -- and keying the check on it would report a healthy
+            # fund as having duplicate constituents.
+            key=str(c.get("uid") or c["key"]),
             name=c["name"],
+            # Display is unchanged and still comes from the ticker.
             ticker=c["key"] if c.get("name") != c["key"] else None,
             id_bb=c.get("id_bb"),
             weight=c["weight"],

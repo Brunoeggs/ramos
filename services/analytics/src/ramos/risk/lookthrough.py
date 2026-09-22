@@ -37,6 +37,7 @@ return series. That is a real limitation and is documented rather than papered o
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date
@@ -102,6 +103,29 @@ _EQUITY_WORDS = (
 )
 
 
+def _names(word: str, blob: str) -> bool:
+    """Whether `blob` uses `word` AS A WORD, rather than merely containing it.
+
+    A bare `word in blob` was the defect, and it was wrong in two lists at
+    once. `deposit` is a substring of `depositary`, so every American, Global
+    and ordinary depositary receipt -- an equity, unambiguously -- matched the
+    cash list, which is consulted before the equity list. Production found it
+    on a real constituent. And `fund` is a substring of `refunding`, so a
+    municipal refunding bond matched the fund list, which is consulted before
+    the bond list.
+
+    Both are the same mistake and neither is fixable by reordering: cash
+    genuinely must outrank equity, or a `Cash Equity Sweep` line reads as a
+    share. The lists were right; the matching was not.
+
+    `\b` rather than splitting on whitespace because several entries are
+    multi-word (`money market`, `common stock`, `exchange traded`) and a
+    token-set test would never match them. Word characters include digits and
+    the underscore, which is what makes `mtn` fail to match `amtn1` as well.
+    """
+    return re.search(rf"\b{re.escape(word)}\b", blob) is not None
+
+
 def classify_kind(
     *,
     asset_class: str = "",
@@ -133,7 +157,7 @@ def classify_kind(
             (_BOND_WORDS, KIND_BOND),
             (_EQUITY_WORDS, KIND_STOCK),
         ):
-            if any(w in blob for w in words):
+            if any(_names(w, blob) for w in words):
                 return kind
     tick = (ticker or "").strip().upper()
     if tick and tick == (currency or "").strip().upper():
@@ -259,13 +283,22 @@ class FundHoldings:
         from a separately-rounded column describing a slightly different set.
 
         **It can be negative, and that is a real state rather than an error.**
-        Bloomberg publishes a fund's whole book and its weights can total just
-        over one -- EGGQ's come to 100.108317%. The vendor path scales such a
-        fund back at ingest (`pipeline.riskdata`, the only renormalization in
-        this system); the Bloomberg path deliberately does not, because those
-        are published figures. So the overshoot has to be carried here, as a
-        negative residual, or it silently inflates every exposure the fund
-        contributes.
+        Bloomberg publishes a fund's whole book -- cash, margin, receivables,
+        written options -- and nothing guarantees the lines total exactly one.
+        The vendor path scales such a fund back at ingest
+        (`pipeline.riskdata`, the only renormalization in this system); the
+        Bloomberg path deliberately does not, because those are published
+        figures. So an overshoot has to be carried here, as a negative
+        residual, or it silently inflates every exposure the fund contributes.
+
+        **This used to cite EGGQ at 100.108317% and that was wrong.**
+        Production verification of RC8 measured EGGQ's audited book at exactly
+        100.000000%. The 0.108317% was the sum of the rows that SURVIVED
+        storage, after eleven net-negative lines had been destroyed by a
+        primary key that could not tell one `USD` line from another -- see
+        migration 017. The figure was an artifact of the persistence defect,
+        not a fact about the fund, and it came from a reconstructed fixture
+        that did not survive contact with the real snapshot.
 
         Nothing is scaled. Every constituent weight is exactly what Bloomberg
         published; this is the line that makes the total honest.
@@ -512,13 +545,19 @@ def expand(
         # The part expansion does not place. Never renormalized away, and
         # **booked whenever it is non-zero rather than only when positive.**
         #
-        # `> 0.0` was the defect. A Bloomberg fund whose published weights
-        # total just over one has a NEGATIVE unaccounted part -- EGGQ's is
-        # -0.00108317 -- and the guard dropped it silently. The contributions
-        # were still booked at 100.108317% of the position, so the whole
-        # look-through failed to reconcile by exactly that overshoot and
-        # `available` went false: measured, gap +1.083e-03 against a 1e-9
-        # tolerance, for a fund whose data is entirely sound.
+        # `> 0.0` was the defect. A fund whose stored rows total just over one
+        # has a NEGATIVE unaccounted part, and the guard dropped it silently
+        # while still booking the contributions at more than the position --
+        # so the look-through failed to reconcile by exactly that overshoot
+        # and `available` went false. Measured on the EGGQ snapshot: gap
+        # +1.083e-03 against a 1e-9 tolerance.
+        #
+        # What that overshoot turned out to BE is a separate matter and is not
+        # what this branch claims. It was not a fund over-disclosing: it was
+        # eleven net-negative rows destroyed by the primary key, which
+        # migration 017 fixes. Booking a signed residual is right either way
+        # -- a fund's published lines need not total one -- but the EGGQ
+        # figure is evidence of a storage defect rather than of a fund.
         #
         # `unaccounted` rather than the stored `residual_weight` for the
         # second half of the same defect: the stored figure is rounded

@@ -340,12 +340,16 @@ def multiblock_grid(
     because a Treasury bill's Bloomberg id is not a quote-symbology ticker.
     `holding_key` then falls back to the id -- and a date row for that holding
     carries the same id, no ticker and no name, so it produces the SAME key.
-    `etf_holding`'s primary key is `(fund, as_of, constituent_ticker)` and the
-    upsert is `ON CONFLICT ... DO UPDATE SET` over every value column, so the
-    date row does not add a phantom beside the real constituent: it OVERWRITES
-    it with nulls, and the stored row count does not move. That is worse than
-    the phantom case in the only way that matters -- nothing about the output
-    looks wrong.
+Before migration 017 that was fatal: `etf_holding` was keyed
+    `(fund, as_of, constituent_ticker)` and the upsert is
+    `ON CONFLICT ... DO UPDATE SET` over every value column, so the date row
+    did not add a phantom beside the real constituent -- it OVERWROTE it with
+    nulls, and the stored row count did not move. That was worse than the
+    phantom case in the only way that matters: nothing about the output looked
+    wrong. Since 017 the key is `(fund, as_of, source, holding_uid)` and the
+    two rows coexist, so the parser defect costs a bogus row rather than a real
+    constituent's figures. The fixture still produces the collision, because
+    the parser fix is what must keep being tested.
     """
     index = {h: i for i, h in enumerate(MULTIBLOCK_HEADERS)}
 

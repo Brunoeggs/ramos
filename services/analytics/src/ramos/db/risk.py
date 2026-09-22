@@ -160,15 +160,16 @@ def upsert_etf_holdings(
         conn.execute(
             """
             INSERT INTO etf_holding (
-                etf_security_id, as_of, constituent_ticker,
+                etf_security_id, as_of, constituent_ticker, holding_uid,
                 constituent_security_id, weight, shares, sector_raw
             )
             VALUES (
-                %s, %s, %s,
+                %s, %s, %s, %s,
                 (SELECT id FROM security WHERE ticker = %s),
                 %s, NULL, %s
             )
-            ON CONFLICT (etf_security_id, as_of, constituent_ticker) DO UPDATE SET
+            ON CONFLICT (etf_security_id, as_of, source, holding_uid)
+            DO UPDATE SET
                 weight = EXCLUDED.weight,
                 sector_raw = EXCLUDED.sector_raw,
                 constituent_security_id = EXCLUDED.constituent_security_id
@@ -176,6 +177,11 @@ def upsert_etf_holdings(
             (
                 etf_security_id,
                 holdings.as_of,
+                constituent.ticker,
+                # A vendor constituent's identity IS its ticker, which keeps
+                # this path behaving exactly as it did: a vendor response that
+                # repeats a ticker still converges onto one row, because for
+                # this source the ticker is all the identity there is.
                 constituent.ticker,
                 constituent.ticker,
                 constituent.weight,
@@ -357,6 +363,130 @@ def load_fund_holdings(
 # ---------------------------------------------------------- Bloomberg holdings
 
 
+def _text(raw: Any) -> str:
+    """One normalisation for everything that goes into a stored identity.
+
+    Case and surrounding whitespace must not be able to produce two identities
+    for one instrument, because the identity is a database key rather than a
+    label: ` bbg1 ` and `BBG1` are the same Bloomberg id and a snapshot that
+    spelled them differently on two lines would otherwise store two rows where
+    the fund holds one.
+    """
+    return "" if raw is None else str(raw).strip().upper()
+
+
+def _holding_identities(rows: Sequence[Any]) -> list[str]:
+    """One PERSISTENCE IDENTITY per row, unique within this snapshot.
+
+    Distinct from the constituent's ticker, and the separation is the whole
+    point. A ticker answers *what is this instrument* and is what a reader
+    sees; this answers *which row is this* and is never displayed. Conflating
+    them is what let a fund's cash balance, its margin liability and its
+    receivable -- three economically distinct lines, all carrying `USD` --
+    collapse onto one stored row under `ON CONFLICT DO UPDATE`, silently, last
+    write surviving. Measured on EGGQ: fifty rows parsed, thirty-nine stored.
+
+    **It lives here rather than in `enrichment.etf` beside `holding_key`**,
+    which is where it first went. `test_domain_isolation.py` names
+    `db/risk.py` as an engine module forbidden to import the enrichment
+    package, and that rule is right: this is a fact about how THIS TABLE keys
+    its rows, not about how a Bloomberg workbook is parsed. It reads only
+    `.key`, `.id_bb` and `.name`, so it is duck-typed against `HoldingRow`
+    without importing it.
+
+    **A row that is already unique keeps its key unchanged**, so an identity is
+    stable across releases as well as across imports: every snapshot stored
+    before this existed seeds `holding_uid` from `constituent_ticker` in
+    migration 017 and matches what this function now produces for it.
+
+    A repeated key is qualified by BOTH of the identifiers Bloomberg publishes
+    for the line -- `KEY|<id>~<name>` -- and by a content ordinal only when it
+    publishes neither. Both rather than the first available one, because
+    falling through id-then-name made the result depend on which rows happened
+    to share an id: two lines carrying one id and different names swapped
+    identities whenever the sheet was reordered.
+
+    **Uniqueness is by construction, not by a check.** Every raw key in the
+    snapshot is reserved before any identity is assigned, so a qualified
+    identity can never equal another row's plain key; and the escalation
+    suffix is unbounded, so a candidate is always available. Nothing here can
+    fall back on overwriting.
+
+    **Determinism is up to permutation of identical rows, and that is the
+    honest claim.** Ordering is by content -- id, name, weight, position,
+    market value -- never by sheet position, so re-exporting one workbook in a
+    different row order produces the same identities. Rows that tie on every
+    one of those fields are indistinguishable in anything Bloomberg published,
+    so which takes which ordinal is arbitrary; the stored multiset is the same
+    either way, which is what re-import convergence actually requires.
+    """
+    counts: dict[str, int] = {}
+    for row in rows:
+        counts[row.key] = counts.get(row.key, 0) + 1
+
+    # EVERY raw key is reserved before a single identity is handed out, and
+    # this seeding is load-bearing rather than tidy. Without it a qualified
+    # identity could equal some OTHER row's plain key -- a snapshot holding two
+    # `USD` lines and a third constituent whose ticker is literally `USD|BBG1`
+    # produced that identity twice, and the second silently overwrote the
+    # first. That is the very defect this function exists to remove, so it may
+    # not be reintroduced by the repair. Reserving the whole raw-key namespace
+    # up front makes the two namespaces disjoint by construction rather than by
+    # a check that runs in the right order.
+    reserved = {row.key for row in rows}
+    taken: set[str] = set()
+
+    # Rows sharing a key are ordered by their own CONTENT, never by their
+    # position in the sheet. Ordering by position makes an identity a fact
+    # about how Bloomberg happened to sort the spill that morning, so the same
+    # workbook re-exported in a different order would rewrite identities that
+    # had not changed. Rows that tie on every field below are genuinely
+    # indistinguishable -- nothing Bloomberg published tells them apart -- so
+    # which of them takes which ordinal is arbitrary, and the stored multiset
+    # is identical either way.
+    def _sortable(item: tuple[int, Any]) -> tuple:
+        index, row = item
+        return (
+            _text(row.id_bb),
+            _text(row.name),
+            float(getattr(row, "weight", None) or 0.0),
+            float(getattr(row, "position", None) or 0.0),
+            float(getattr(row, "market_value", None) or 0.0),
+            index,
+        )
+
+    ordinals: dict[int, int] = {}
+    groups: dict[str, list[tuple[int, Any]]] = {}
+    for index, row in enumerate(rows):
+        groups.setdefault(row.key, []).append((index, row))
+    for members in groups.values():
+        for ordinal, (index, _row) in enumerate(sorted(members, key=_sortable)):
+            ordinals[index] = ordinal
+
+    out: list[str] = []
+    for index, row in enumerate(rows):
+        if counts.get(row.key, 0) <= 1:
+            out.append(row.key)
+            taken.add(row.key)
+            continue
+
+        # The qualifier carries BOTH identifiers rather than the first
+        # available one. Falling through id-then-name made the answer depend on
+        # which rows happened to share an id, so two rows with one id and
+        # different names swapped identities when the sheet was reordered.
+        id_bb, name = _text(row.id_bb), _text(row.name)
+        qualifier = f"{id_bb}~{name}" if (id_bb or name) else f"#{ordinals[index]}"
+
+        candidate = f"{row.key}|{qualifier}"[:255]
+        bump = 0
+        while candidate in reserved or candidate in taken:
+            bump += 1
+            candidate = f"{row.key}|{qualifier}~{ordinals[index]}.{bump}"[:255]
+        out.append(candidate)
+        taken.add(candidate)
+    return out
+
+
 def upsert_bloomberg_holdings(
     conn: Any,
     etf_security_id: UUID,
@@ -409,12 +539,14 @@ def upsert_bloomberg_holdings(
         (etf_security_id, as_of, BLOOMBERG),
     )
 
+    identities = _holding_identities(rows)
+
     written = 0
-    for row in rows:
+    for row, holding_uid in zip(rows, identities):
         conn.execute(
             """
             INSERT INTO etf_holding (
-                etf_security_id, as_of, constituent_ticker,
+                etf_security_id, as_of, constituent_ticker, holding_uid,
                 constituent_security_id, weight, shares, sector_raw,
                 constituent_id_bb, constituent_name, position, market_value,
                 asset_class, security_type, security_type2,
@@ -422,7 +554,7 @@ def upsert_bloomberg_holdings(
                 source, imported_at, request_id
             )
             VALUES (
-                %s, %s, %s,
+                %s, %s, %s, %s,
                 (SELECT id FROM security WHERE ticker = %s),
                 %s, %s, %s,
                 %s, %s, %s, %s,
@@ -430,7 +562,8 @@ def upsert_bloomberg_holdings(
                 %s, %s, %s, %s, %s,
                 %s, now(), %s
             )
-            ON CONFLICT (etf_security_id, as_of, constituent_ticker) DO UPDATE SET
+            ON CONFLICT (etf_security_id, as_of, source, holding_uid)
+            DO UPDATE SET
                 constituent_security_id = EXCLUDED.constituent_security_id,
                 weight            = EXCLUDED.weight,
                 shares            = EXCLUDED.shares,
@@ -454,7 +587,12 @@ def upsert_bloomberg_holdings(
             (
                 etf_security_id,
                 as_of,
+                # The DISPLAY/economic ticker, unchanged, and it may now repeat
+                # within one snapshot. This is what readers show and what the
+                # look-through aggregates on -- three `USD` lines correctly
+                # become one net `USD` exposure, because `expand` sums.
                 row.key,
+                holding_uid,
                 row.ticker,
                 row.weight,
                 row.position,
@@ -482,6 +620,34 @@ def upsert_bloomberg_holdings(
             ),
         )
         written += 1
+
+    # `written` counted INSERT STATEMENTS, which is not the same thing as rows
+    # that came to exist and was the reason `disclosed_count` could not reveal
+    # the collapse: fifty statements, thirty-nine rows, and a summary that said
+    # fifty. It is now read back from the table, so the column describes the
+    # snapshot rather than the loop.
+    stored = int(
+        conn.execute(
+            """
+            SELECT count(*) FROM etf_holding
+             WHERE etf_security_id = %s AND as_of = %s AND source = %s
+            """,
+            (etf_security_id, as_of, BLOOMBERG),
+        ).fetchone()[0]
+    )
+    if stored != written:
+        # LOSSLESS OR REFUSE, never silently short. `holding_identities` makes
+        # a collision unreachable, so this cannot fire today -- which is
+        # exactly why it is here rather than a comment: if a future change to
+        # the identity rule reintroduces one, an import must fail loudly
+        # instead of quietly storing a fund that is missing rows. The
+        # transaction is the caller's, so raising rolls back this fund alone.
+        raise ValueError(
+            f"{written} constituent rows were written for this snapshot and "
+            f"{stored} exist: {written - stored} were overwritten by another "
+            "row sharing their stored identity. Refusing to record a summary "
+            "that would describe constituents this table does not hold."
+        )
 
     # The residual. Bloomberg publishes a fund's whole book rather than a
     # truncated head, so this is normally near zero -- but it is computed and
@@ -613,11 +779,11 @@ def preferred_snapshot(
                h.constituent_id_bb, h.position, h.market_value,
                h.asset_class, h.security_type, h.security_type2,
                h.gics_sector, h.bics_sector, h.country, h.currency,
-               h.maturity_date, h.source
+               h.maturity_date, h.source, h.holding_uid
         FROM etf_holding h
         JOIN security s ON s.id = h.etf_security_id
         WHERE s.ticker = %s AND h.as_of = %s AND h.source = %s
-        ORDER BY h.weight DESC NULLS LAST, h.constituent_ticker
+        ORDER BY h.weight DESC NULLS LAST, h.constituent_ticker, h.holding_uid
         """,
         (ticker.upper(), as_of, summary[1]),
     ).fetchall()
@@ -648,6 +814,15 @@ def preferred_snapshot(
                 "currency": r[12],
                 "maturity": r[13],
                 "source": r[14],
+                # The row's identity, beside its ticker rather than instead of
+                # it. `pipeline.funds` re-audits this snapshot with
+                # `etf.audit_weights`, whose duplicate check reads the row key
+                # -- and since 017 a ticker legitimately repeats, so keying
+                # that check on the ticker would report every fund holding
+                # three USD lines as having duplicate constituents. A
+                # data-quality warning that fires on correct data is worse
+                # than none: it teaches a reader to ignore the panel.
+                "uid": r[15],
             }
             for r in rows
         ],

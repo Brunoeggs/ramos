@@ -275,8 +275,8 @@ def test_a_vendor_snapshot_sharing_a_date_is_not_deleted_by_bloomberg(workspace)
         conn.execute(
             """
             INSERT INTO etf_holding (etf_security_id, as_of, constituent_ticker,
-                                     weight, source)
-            VALUES (%s, %s, 'VENDORONLY', 1.0, %s)
+                                     holding_uid, weight, source)
+            VALUES (%s, %s, 'VENDORONLY', 'VENDORONLY', 1.0, %s)
             ON CONFLICT DO NOTHING
             """,
             (workspace["ids"][FUND], day, VENDOR),
@@ -800,12 +800,14 @@ def test_a_dateless_constituent_is_stored_under_the_snapshots_own_date(workspace
 # A Treasury bill's Bloomberg id is not a quote-symbology ticker, so
 # `treasury_grid` gives every bill an id and a `None` ticker and `holding_key`
 # falls back to the id. A date row for that holding carries the SAME id, no
-# ticker and no name -- so it produces the SAME key. `etf_holding`'s primary
-# key is `(fund, as_of, constituent_ticker)` and `upsert_bloomberg_holdings`
-# is `ON CONFLICT ... DO UPDATE SET` over every value column, so the date row
-# does not land beside the real constituent. It lands ON it, with nulls.
+# ticker and no name -- so it produces the SAME key. Before migration 017
+# `etf_holding` was keyed `(fund, as_of, constituent_ticker)` and
+# `upsert_bloomberg_holdings` is `ON CONFLICT ... DO UPDATE SET` over every
+# value column, so the date row did not land beside the real constituent --
+# it landed ON it, with nulls. Since 017 the key carries `holding_uid` and the
+# two coexist.
 #
-# The stored row count does not move. For a ticker-bearing fund the phantoms
+# The stored row count did not move. For a ticker-bearing fund the phantoms
 # are at least visible as extra rows; here the count is right, the fund looks
 # the same size, and the weights, names, positions and market values are gone.
 
@@ -870,11 +872,18 @@ def test_a_tickerless_date_row_can_no_longer_overwrite_its_own_constituent(
 def test_the_overwrite_is_what_the_previous_parser_would_have_done(workspace):
     """The counter-example, so the test above is a regression and not a wish.
 
-    The same fund, stored the way a release before this one would have: the
+    The same fund, fed what a release before this one would have parsed: the
     three genuine constituents followed by the date rows, which share their
-    keys. The upsert's own `DO UPDATE SET` nulls the real values -- and the row
-    COUNT is identical, which is why nothing downstream could have caught it.
-    Then the corrected set is re-imported and the figures come back.
+    keys.
+
+    **What this asserts changed with migration 017, and the change is the
+    point.** It used to require the collision to REPRODUCE -- `DO UPDATE SET`
+    nulling the real values while the row count stayed identical, which is why
+    nothing downstream could catch it. That collapse is now impossible:
+    `holding_uid` gives each row its own identity, so bad parser output costs
+    a bogus extra row rather than a real constituent's figures. The parser
+    defect is still a defect and is still fixed upstream; what is gone is its
+    ability to destroy data on the way into the table.
     """
     import bloomberg_fixture as fixture
 
@@ -897,22 +906,30 @@ def test_the_overwrite_is_what_the_previous_parser_would_have_done(workspace):
             conn, fund, as_of=TICKERLESS_DAY, rows=genuine + shadows,
             disclosed_weight=0.15427, request_id="as-before",
         )
-        spoiled = dict(
-            conn.execute(
-                """
-                SELECT constituent_ticker, weight FROM etf_holding
-                 WHERE etf_security_id = %s AND as_of = %s AND source = %s
-                """,
-                (fund, TICKERLESS_DAY, BLOOMBERG),
-            ).fetchall()
-        )
+        stored_rows = conn.execute(
+            """
+            SELECT constituent_ticker, weight FROM etf_holding
+             WHERE etf_security_id = %s AND as_of = %s AND source = %s
+            """,
+            (fund, TICKERLESS_DAY, BLOOMBERG),
+        ).fetchall()
 
-    # Three rows, exactly as many as there are real constituents -- and two of
-    # them have lost their weight. Nothing about the count says so.
-    assert len(spoiled) == 3, spoiled
-    assert spoiled["BBG000BBQCY0"] is None, "the collision did not reproduce"
-    assert spoiled["BBG00LENDCOL"] is None
-    assert spoiled["BBG000B9XRY4"] is not None, "the uncollided row kept its weight"
+    # Five rows in, five rows out. A dict keyed on the ticker would hide that,
+    # which is the very conflation `holding_uid` exists to undo.
+    assert len(stored_rows) == len(genuine) + len(shadows), stored_rows
+
+    weights: dict[str, list] = {}
+    for ticker, weight in stored_rows:
+        weights.setdefault(str(ticker), []).append(weight)
+
+    # Every genuine constituent kept its own weight. The shadow row sits
+    # beside it carrying none, instead of having overwritten it.
+    assert sorted(
+        w for w in weights["BBG000BBQCY0"] if w is not None
+    ), "the genuine row lost its weight to a shadow"
+    assert None in weights["BBG000BBQCY0"], "the shadow row is present and empty"
+    assert any(w is not None for w in weights["BBG00LENDCOL"])
+    assert any(w is not None for w in weights["BBG000B9XRY4"])
 
     with unscoped_session() as conn:
         risk_store.upsert_bloomberg_holdings(
@@ -999,12 +1016,12 @@ def test_load_fund_holdings_prefers_bloomberg_over_a_newer_vendor_snapshot(
         conn.execute(
             """
             INSERT INTO etf_holding (etf_security_id, as_of,
-                constituent_ticker, weight, source)
-            VALUES (%s, %s, %s, 1.0, %s)
-            ON CONFLICT (etf_security_id, as_of, constituent_ticker)
+                constituent_ticker, holding_uid, weight, source)
+            VALUES (%s, %s, %s, %s, 1.0, %s)
+            ON CONFLICT (etf_security_id, as_of, source, holding_uid)
             DO UPDATE SET weight = EXCLUDED.weight, source = EXCLUDED.source
             """,
-            (fund, bbg_day + timedelta(days=30), "VENDORONLY", VENDOR),
+            (fund, bbg_day + timedelta(days=30), "VENDORONLY", "VENDORONLY", VENDOR),
         )
 
         loaded = risk_store.load_fund_holdings(conn, [OTHER_FUND])
@@ -1027,11 +1044,14 @@ def test_two_sources_sharing_a_report_date_are_never_mixed(workspace):
     summary. Reading rows by date alone therefore merged two compositions
     into one fund.
 
-    The same ticker on the same date CANNOT be held twice: `etf_holding`'s
-    primary key is `(etf_security_id, as_of, constituent_ticker)` and excludes
-    the source, so the second writer overwrites the first. Pinned here because
-    it is the opposite of what the DELETE predicate's own comment suggests,
-    and it bounds how far the mixing could ever have gone.
+The same ticker on the same date could not be held twice before
+    migration 017: the key was `(etf_security_id, as_of, constituent_ticker)`
+    and excluded the source, so the second writer overwrote the first. 017 adds
+    `source` and `holding_uid` to the key, so the table can now hold both --
+    but the vendor DELETE is still not source-scoped, so a vendor import still
+    clears the Bloomberg rows first. What bounds the mixing has moved from the
+    key to that DELETE, which is characterised in
+    `test_bloomberg_holding_identity.py` and deliberately not yet fixed.
     """
     fund = workspace["ids"][OTHER_FUND]
     with unscoped_session() as conn:
@@ -1046,12 +1066,12 @@ def test_two_sources_sharing_a_report_date_are_never_mixed(workspace):
         conn.execute(
             """
             INSERT INTO etf_holding (etf_security_id, as_of,
-                constituent_ticker, weight, source)
-            VALUES (%s, %s, %s, %s, %s)
-            ON CONFLICT (etf_security_id, as_of, constituent_ticker)
+                constituent_ticker, holding_uid, weight, source)
+            VALUES (%s, %s, %s, %s, %s, %s)
+            ON CONFLICT (etf_security_id, as_of, source, holding_uid)
             DO UPDATE SET weight = EXCLUDED.weight, source = EXCLUDED.source
             """,
-            (fund, day, "VENDORSIDE", 0.5, VENDOR),
+            (fund, day, "VENDORSIDE", "VENDORSIDE", 0.5, VENDOR),
         )
         stored = conn.execute(
             "SELECT count(*) FROM etf_holding WHERE etf_security_id = %s"
