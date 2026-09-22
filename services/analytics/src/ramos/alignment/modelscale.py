@@ -51,6 +51,7 @@ from dataclasses import dataclass
 __all__ = [
     "CALIBRATION_VERSION",
     "MODELS",
+    "MODEL_ASSIGNMENT_SOURCE",
     "Model",
     "QUESTIONNAIRE_MAX",
     "QUESTIONNAIRE_MIN",
@@ -61,8 +62,10 @@ __all__ = [
     "SCORE_MAX",
     "SCORE_MIN",
     "downside_for_score",
+    "model_for_name",
     "model_for_questionnaire",
     "model_for_score",
+    "normalise_model_name",
     "questionnaire_score",
     "score_for_downside",
     "volatility_for_score",
@@ -188,6 +191,34 @@ class Model:
     def contains_score(self, score: float) -> bool:
         return self.start <= score < self.stop
 
+    @property
+    def canonical_score(self) -> int:
+        """The one score this model displays. **Derived, never tabulated.**
+
+        The midpoint of the model's own authoritative integer range, rounded
+        half UP so a `.5` midpoint resolves upward and deterministically:
+
+            Model 1  (8, 12) -> 10.0 -> 10
+            Model 2 (13, 16) -> 14.5 -> 15
+            Model 3 (17, 20) -> 18.5 -> 19
+            Model 4 (21, 25) -> 23.0 -> 23
+            Model 5 (26, 32) -> 29.0 -> 29
+
+        Derived from `low`/`high` rather than written out as a second table,
+        because two enumerations of one vocabulary are how they come to
+        disagree -- the same reasoning `HOLDING_ATTRIBUTES` and `esv_field` are
+        built on. Change a band and the displayed score follows it.
+
+        Python's `round()` is banker's rounding and would give 14 for 14.5, so
+        it is not used. `math.floor(x + 0.5)` is half-up on every value these
+        ranges can produce.
+
+        This is a POSITION ON THE MODEL'S SCALE, not a measurement of the
+        portfolio. It cannot move with the book's holdings, and nothing about
+        it should be read as risk analysis -- see `MODEL_ASSIGNMENT_SOURCE`.
+        """
+        return math.floor((self.low + self.high) / 2 + 0.5)
+
 
 #: The five base models. AUTHORITATIVE -- these integer ranges are the PM's and
 #: are not derived from anything in this codebase.
@@ -205,6 +236,52 @@ MODELS: tuple[Model, ...] = (
     Model(4, "Model 4", "Moderate High Growth & Income", 21, 25, 20.5, 25.5),
     Model(5, "Model 5", "Moderate Aggressive", 26, 32, 25.5, math.inf),
 )
+
+
+#: Where a portfolio's model assignment comes from IN THIS RELEASE.
+#:
+#: `"name"` and not `"explicit"`, because there is no persisted assignment to
+#: read: `portfolio` carries no model column, and this release deliberately
+#: adds none. The five strategic models are identified by the canonical names
+#: the firm already gives them, and every payload says so rather than letting a
+#: reader assume an advisor recorded it.
+MODEL_ASSIGNMENT_SOURCE = "name"
+
+#: Exactly the five canonical names, normalised. Matching is on the WHOLE
+#: normalised name and never on a substring: a name that merely CONTAINS one of
+#: these is not that model, and a portfolio called "2024 Rebuild" must not
+#: become Model 4 because it contains a digit.
+#:
+#: `docs/ramos-8-32-risk-score.md` records that the two overlay strategies are
+#: deliberately given no band on this axis. Substring matching would hand them
+#: one silently, which is the failure this whole-name rule exists to prevent.
+_CANONICAL_NAMES: dict[str, int] = {f"model {m.number}": m.number for m in MODELS}
+
+
+def normalise_model_name(name: Any) -> str:
+    """Case-folded, internal whitespace collapsed. Nothing else.
+
+    `"  MODEL   1 "` and `"model 1"` are the same model; `"Model-1"` and
+    `"Model1"` are not, because inventing separators is how a resolver starts
+    claiming names nobody meant it to.
+    """
+    if name is None:
+        return ""
+    return " ".join(str(name).split()).casefold()
+
+
+def model_for_name(name: Any) -> Model | None:
+    """The strategic model a portfolio's NAME identifies, or `None`.
+
+    `None` is a real answer and must reach the reader as an explicit
+    unassigned state. A portfolio that is not one of the five has no band on
+    this axis, and giving it one would be fabricating the only thing this
+    figure is.
+    """
+    number = _CANONICAL_NAMES.get(normalise_model_name(name))
+    if number is None:
+        return None
+    return MODELS[number - 1]
 
 
 def model_for_questionnaire(score: int) -> Model:

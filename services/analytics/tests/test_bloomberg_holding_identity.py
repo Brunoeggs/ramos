@@ -970,3 +970,96 @@ def test_lifecycle_a_repeated_ticker_is_not_reported_as_a_data_problem(lifecycle
     audit = etf.audit_weights(rebuilt)
     assert audit.duplicates == (), audit.duplicates
     assert not any("duplicate" in p for p in audit.problems), audit.problems
+
+
+# ================== 7. Bloomberg CLASSIFICATION companion blocks
+
+from ramos.enrichment import etf as _etf  # noqa: E402
+
+
+def _cols():
+    """Column positions for a spill carrying an id, a position block and a
+    classification block."""
+    return {
+        _etf.HoldingColumn.ID: 0,
+        _etf.HoldingColumn.NAME: 1,
+        _etf.HoldingColumn.TICKER: 2,
+        _etf.HoldingColumn.WEIGHT: 3,
+        _etf.HoldingColumn.GICS_SECTOR: 4,
+        _etf.HoldingColumn.ASSET_CLASS: 5,
+    }
+
+
+#: id, name, ticker, weight, gics, asset_class
+_POSITION = ["BE US EQUITY", "BLOOM ENERGY CORP", "BE US EQUITY", 1.23, None, None]
+_CLASSIFICATION = ["BE US EQUITY", None, None, None, "Industrials", None]
+
+
+def _shape(rows):
+    return _etf.spill_shape(rows, _cols(), id_indices=(0,))
+
+
+def test_a_row_carrying_only_a_sector_is_not_a_constituent():
+    """THE PRODUCTION DEFECT.
+
+    `GICS_SECTOR` is a member of `HOLDING_ATTRIBUTES`, so a row carrying
+    nothing but a sector satisfied `_carries_attribute` and was classified
+    CONSTITUENT. It then became a weightless, nameless holding of its own --
+    and the classification it carried never reached the real position, which
+    rendered `Unclassified`. One defect, both symptoms.
+    """
+    rows = [_POSITION, _CLASSIFICATION]
+    kind = _etf.classify_row(
+        _CLASSIFICATION, _cols(), id_indices=(0,), shape=_shape(rows)
+    )
+    assert kind is _etf.RowKind.CLASSIFICATION
+
+
+def test_the_position_row_beside_it_is_still_a_constituent():
+    rows = [_POSITION, _CLASSIFICATION]
+    kind = _etf.classify_row(
+        _POSITION, _cols(), id_indices=(0,), shape=_shape(rows)
+    )
+    assert kind is _etf.RowKind.CONSTITUENT
+
+
+def test_a_row_with_a_sector_AND_a_weight_is_a_constituent():
+    """A real holding that carries its own sector must never be reclassified.
+    The test is the POSITION attributes, not the presence of a sector."""
+    row = ["X US EQUITY", "A NAME", "X US EQUITY", 0.5, "Industrials", None]
+    rows = [row, row]
+    assert _etf.classify_row(
+        row, _cols(), id_indices=(0,), shape=_shape(rows)
+    ) is _etf.RowKind.CONSTITUENT
+
+
+def test_a_zero_weight_row_is_still_a_position():
+    """`0.0` is a reading a fund publishes -- a cash line closed to nothing --
+    and `_clean` treats it as present. It must not become a companion."""
+    row = ["Z US EQUITY", None, "Z US EQUITY", 0.0, "Industrials", None]
+    rows = [row, row]
+    assert _etf.classify_row(
+        row, _cols(), id_indices=(0,), shape=_shape(rows)
+    ) is _etf.RowKind.CONSTITUENT
+
+
+def test_nothing_is_reclassified_on_a_sheet_with_no_companion_structure():
+    """`shape=None` means no structure was established. The default has to be
+    the one that cannot drop a holding -- the same rule the report-date branch
+    already follows."""
+    assert _etf.classify_row(
+        _CLASSIFICATION, _cols(), id_indices=(0,), shape=None
+    ) is _etf.RowKind.CONSTITUENT
+
+
+def test_the_attribute_partition_covers_every_holding_attribute():
+    """Derived by subtraction, so a column added later lands in
+    CLASSIFICATION by default rather than silently becoming a position
+    attribute."""
+    assert (
+        _etf.POSITION_ATTRIBUTES | _etf.CLASSIFICATION_ATTRIBUTES
+        == _etf.HOLDING_ATTRIBUTES
+    )
+    assert not (_etf.POSITION_ATTRIBUTES & _etf.CLASSIFICATION_ATTRIBUTES)
+    assert _etf.HoldingColumn.GICS_SECTOR in _etf.CLASSIFICATION_ATTRIBUTES
+    assert _etf.HoldingColumn.WEIGHT in _etf.POSITION_ATTRIBUTES

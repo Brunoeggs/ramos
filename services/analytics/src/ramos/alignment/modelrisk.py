@@ -215,6 +215,11 @@ class ModelScore:
     notes: tuple[str, ...] = field(default_factory=tuple)
     note: str = ""
 
+    #: Where the model assignment came from. "name" in this release -- there
+    #: is no persisted assignment -- and None when no model was identified.
+    #: Carried on the payload so nobody reads a name match as an advisor's
+    #: recorded decision.
+    assignment_source: str | None = None
     calibration_version: str = modelscale.CALIBRATION_VERSION
     model_risk_version: str = MODEL_RISK_VERSION
 
@@ -271,6 +276,7 @@ class ModelScore:
             "full_history_required": self.full_history_required,
             "history_coverage": self.coverage,
             "authoritative": self.authoritative,
+            "assignment_source": self.assignment_source,
             "calibration_version": self.calibration_version,
             "model_risk_version": self.model_risk_version,
             "components": [c.as_dict() for c in self.components],
@@ -302,13 +308,77 @@ def _observations(risk: dict[str, Any], analytics: dict[str, Any]) -> int | None
     return None
 
 
+def score_for_model_name(name: Any) -> ModelScore:
+    """THE DISPLAYED RISK SCORE. A model's own band, not a measurement.
+
+    **This is a deliberate product change and it replaces `score()` on every
+    client-facing surface.** The displayed figure is now the canonical score of
+    the strategic model the portfolio IS -- `modelscale.Model.canonical_score`,
+    the midpoint of the model's documented questionnaire range. It is a
+    restatement of the model's classification, and the honest way to read
+    "Model 2 -> 15 / 32" is "this book is run as Model 2, whose band is 13-16".
+
+    Say plainly what that costs, because a future reader will otherwise assume
+    it is analysis: this number CANNOT detect that a Model 3 book is carrying
+    Model 5 risk. The measured score could, and `score()` below still computes
+    it. What changed is which of the two a client sees.
+
+    **Nothing in the risk engine can withhold it.** Not beta, not modelled
+    volatility, not a benchmark, not shared return history, not the covariance
+    matrix. That is the whole point: calibration 3.0.0 added a beta gate
+    (`modelrisk.py` `score()`, the `factor.beta` branch), portfolio beta is
+    absent whenever no benchmark resolves, and the Models page went blank for
+    books whose data was fine. A band cannot be withheld by an estimator it
+    does not consult.
+
+    An unrecognised name returns `ScoreStatus.RISK_UNAVAILABLE` with a stated
+    reason. It does NOT return a number: a portfolio that is not one of the
+    five has no band on this axis, and inventing one would fabricate the only
+    thing this figure is.
+    """
+    model = modelscale.model_for_name(name)
+    if model is None:
+        return ModelScore(
+            status=ScoreStatus.RISK_UNAVAILABLE,
+            note=(
+                "This portfolio is not one of the five strategic models, so it "
+                "has no model risk score. The score shown for a model is that "
+                "model's own band; a book outside them has no band to show, "
+                "and a number here would be invented rather than assigned."
+            ),
+            assignment_source=None,
+        )
+
+    value = float(model.canonical_score)
+    return ModelScore(
+        status=ScoreStatus.AVAILABLE,
+        score=value,
+        raw=value,
+        base=value,
+        adjustment_points=0.0,
+        assignment_source=modelscale.MODEL_ASSIGNMENT_SOURCE,
+        note=(
+            f"{model.label} is the {model.profile} strategic model, whose "
+            f"questionnaire range is {model.low}-{model.high}. The score shown "
+            f"is that range's midpoint. It is the model's own classification "
+            f"rather than a measurement of this book's holdings."
+        ),
+    )
+
+
 def score(risk: dict[str, Any], analytics: dict[str, Any] | None = None) -> ModelScore:
-    """Score one portfolio version on the 8-32 axis.
+    """Measure one portfolio version on the 8-32 axis. **NOT the displayed score.**
+
+    Retained as an internal diagnostic and for anything that needs the measured
+    figure; `score_for_model_name` is what every client-facing surface renders.
+    Kept rather than deleted because it is the only thing in the application
+    that can answer "is this book actually running at its model's risk?", and
+    deleting it would remove the ability to ask.
 
     Takes the two payloads and nothing else. There is no parameter through
-    which a model's name, number or target range could reach this function,
-    which is what makes the validation in `docs/ramos-8-32-risk-score.md`
-    non-circular.
+    which a model's name, number or target range could reach this function --
+    which is what keeps the MEASURED score independent of the assignment, and
+    therefore still capable of disagreeing with it.
     """
     analytics = analytics or {}
     observations = _observations(risk, analytics)

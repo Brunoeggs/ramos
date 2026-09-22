@@ -24,6 +24,7 @@ from ramos.alignment import modelrisk
 from ramos.alignment.modelrisk import ModelScore
 from ramos.alignment.portfolio import ScoreStatus
 from ramos.pipeline.analytics import analyze_version, result_payload
+from ramos.db.portfolios import names_for
 from ramos.pipeline.risk import PortfolioNotFound, build_state, risk_payload
 
 log = logging.getLogger(__name__)
@@ -75,85 +76,56 @@ def for_portfolio(
     return modelrisk.score(risk, analytics)
 
 
+def displayed_for_portfolio(conn: Any, portfolio_id: str) -> ModelScore | None:
+    """THE SCORE THE PRODUCT SHOWS. One query, no risk engine.
+
+    `None` still means and only means "no such portfolio", exactly as
+    `for_portfolio` documents -- so the route's 404 keeps its meaning. Anything
+    else returns a `ModelScore`, and an unrecognised name returns an explicit
+    unavailable state rather than a number.
+
+    Nothing here can fail for want of a benchmark, a covariance matrix or a
+    year of returns, because it consults none of them.
+    """
+    # `str()` for the same reason `scores_for` does it: `names_for` keys its
+    # result on Postgres's canonical UUID text, and a caller passing a
+    # `uuid.UUID` would otherwise miss and get a 404 for a portfolio that
+    # exists.
+    key = str(portfolio_id)
+    names = names_for(conn, [key])
+    if key not in names:
+        return None
+    return modelrisk.score_for_model_name(names[key])
+
+
 def scores_for(
     conn: Any,
     portfolio_ids: Sequence[str],
     *,
     lookback: int | None = None,
 ) -> dict[str, ModelScore | None]:
-    """Score several portfolios for a LIST view, skipping the analytics pass.
+    """The displayed score for every row of the Models page, in one query.
 
-    The Models page needs one score per row, and calling `for_portfolio` per row
-    is the N+1 this exists to avoid. It does not avoid it by approximating: the
-    number this returns is the same number `for_portfolio` returns, and
-    `test_models_list.py` asserts that against the detail route rather than
-    trusting the claim.
+    **This no longer builds a risk state per row.** It used to, and that is
+    precisely what made the Models page go blank: under calibration 3.0.0 the
+    measured score requires portfolio beta, `risk["factor"]` is `None` whenever
+    no benchmark resolves, and every row fell to `VOLATILITY_UNAVAILABLE` --
+    labelled "Insufficient history", which was not what had happened.
 
-    **What is skipped, and why it costs nothing.** `for_portfolio` runs
-    `analyze_version` as well as `build_state`. Under calibration 8-32/2.0.0 the
-    score is a mapping of modelled volatility alone -- `base`, `raw` and `final`
-    all come from `risk.decomposition.volatility`, and `adjustment_points` is
-    fixed at 0.0 because all three adjustments were demoted to diagnostics. Phase
-    2's payload feeds exactly one of those diagnostics and the observation-count
-    fallback. So omitting it changes the annotations a *detail* page shows and
-    cannot change the score, which is the whole reason this shortcut is
-    allowable rather than a second scoring path.
+    The displayed figure is the strategic model's own band, so the only input
+    is the portfolio's name. `lookback` is accepted and ignored: it selected an
+    estimation window for a measurement this function no longer performs, and
+    removing the parameter would break every existing caller for no gain.
 
-    That is also why it is written as a narrow list-view helper instead of a
-    `with_analytics=False` flag on `for_portfolio`: the day an adjustment stops
-    being a diagnostic, this function becomes wrong and has to be revisited, and
-    a separate function with this docstring on it is far likelier to be found
-    than a default argument. `test_model_calibration.py` pins the property the
-    shortcut depends on.
-
-    The remaining cost is one `build_state` per portfolio, which is the
-    covariance the score is a function of and cannot be shared between books
-    holding different securities. Measured on the reference workspace: roughly
-    half of `for_portfolio`.
+    `None` for an id means "no such portfolio in this workspace", unchanged.
     """
-    out: dict[str, ModelScore | None] = {}
-    for portfolio_id in portfolio_ids:
-        try:
-            bundle = build_state(conn, portfolio_id, lookback=lookback)
-        except PortfolioNotFound:
-            out[portfolio_id] = None
-            continue
-        except Exception as exc:  # noqa: BLE001 - one row must not blank the page
-            # A list is not a detail view: one unscoreable book costs its own
-            # cell and nothing else, never a zero and never a fallback to the
-            # legacy 1-99 figure.
-            #
-            # But it is NOT reported as `None`. `None` means "no such
-            # portfolio", and `for_portfolio`'s docstring says so explicitly --
-            # collapsing a genuine defect into that sentinel would make a
-            # payload-shape regression read on this screen exactly like an
-            # ordinary missing model, while the detail page for the same book
-            # showed a real error. An errored `ModelScore` keeps the two apart
-            # and carries a reason the row can render.
-            log.exception("model risk: %s could not be scored", portfolio_id)
-            out[portfolio_id] = modelrisk.ModelScore(
-                status=ScoreStatus.ERROR,
-                note=(
-                    "This model could not be scored because the risk state "
-                    "could not be built. That is a fault to investigate, not a "
-                    "property of the portfolio."
-                ),
-            )
-            continue
-        if bundle is None:  # pragma: no cover - defensive
-            out[portfolio_id] = None
-            continue
-        try:
-            risk = risk_payload(conn, bundle)
-        except Exception:  # noqa: BLE001 - same reasoning as above
-            log.exception("model risk: %s risk payload failed", portfolio_id)
-            out[portfolio_id] = modelrisk.ModelScore(
-                status=ScoreStatus.ERROR,
-                note=(
-                    "This model's risk payload could not be read. That is a "
-                    "fault to investigate, not a property of the portfolio."
-                ),
-            )
-            continue
-        out[portfolio_id] = modelrisk.score(risk, {})
-    return out
+    del lookback  # no estimation window: nothing here is estimated
+    names = names_for(conn, portfolio_ids)
+    return {
+        str(pid): (
+            None
+            if str(pid) not in names
+            else modelrisk.score_for_model_name(names[str(pid)])
+        )
+        for pid in portfolio_ids
+    }

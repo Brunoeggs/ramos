@@ -99,60 +99,58 @@ def test_the_wire_agrees_with_the_engine(scored):
     """The route must not recompute or reformat the score into disagreement."""
     model, payload = scored
     from ramos.db.engine import session
-    from ramos.pipeline.modelrisk import for_portfolio
+    from ramos.pipeline.modelrisk import displayed_for_portfolio
 
     with session() as conn:
-        direct = for_portfolio(conn, model["id"])
+        direct = displayed_for_portfolio(conn, model["id"])
     assert direct is not None
     assert direct.score == pytest.approx(payload["risk_score"])
-    assert direct.observations == payload["observations_used"]
+    assert direct.assignment_source == payload["assignment_source"]
 
 
-def test_the_score_agrees_with_the_risk_screens_volatility(scored, client):
-    """Both are readings of ONE modelled volatility. If they diverge, one of
-    them has started computing its own."""
+def test_the_score_no_longer_depends_on_the_risk_screens_volatility(scored, client):
+    """SUPERSEDED CONTRACT, inverted.
+
+    This used to require the displayed score and the Risk screen to be two
+    readings of one modelled volatility. The displayed figure is now the
+    strategic model's own band, so it is deliberately NOT a function of that
+    volatility -- and the point of the change is that it survives when the
+    volatility does not.
+
+    The measured score still exists and is still a mapping of it;
+    `modelrisk.score()` is what reads it, and `test_model_band_score.py` pins
+    that separation.
+    """
     model, payload = scored
     risk = client.get(f"/api/portfolios/{model['id']}/risk").json()
     modelled = ((risk.get("decomposition") or {}).get("volatility") or {}).get("value")
-    if modelled is None:
-        pytest.skip("this model reports no modelled volatility")
-    assert payload["volatility"] == pytest.approx(modelled)
+    assert payload["risk_score"] is not None
+    assert payload["assignment_source"] == "name"
+    # Whatever the risk screen says -- including nothing at all -- the
+    # displayed score is the band midpoint.
+    band = payload["band"]
+    assert band is not None
+    assert band["questionnaire_low"] <= payload["risk_score"] <= band["questionnaire_high"]
+    del modelled  # deliberately unused: it is no longer an input
 
 
-def test_the_score_is_the_calibration_applied_to_the_published_volatility(scored):
-    """Recomputed independently from the published inputs.
+def test_the_score_is_the_midpoint_of_its_own_documented_band(scored):
+    """SUPERSEDED CONTRACT, replaced.
 
-    Calibration 3.0.0 maps a beta-dominant raw index through a monotone ladder.
-    Both inputs are published on the payload, so this recomputes the score from
-    the response alone -- if the API ever reported a figure its own published
-    inputs do not reproduce, this is what would catch it.
+    This used to recompute the score from the payload's own beta and
+    volatility, to catch an API reporting a figure its published inputs do not
+    reproduce. Those inputs no longer produce the displayed figure.
 
-    The 95% decline is still published beside the score as its meaning, but it
-    is not the quantity being mapped.
+    The equivalent guarantee for the new contract: the score on the wire is
+    the midpoint of the band on the wire, so a payload cannot state a band and
+    a number that disagree.
     """
     _, payload = scored
-    beta = payload["components"]
-    market = next(c for c in beta if c["key"] == "market_sensitivity")
-    expected = modelscale.score_for_beta_and_volatility(
-        market["raw"], payload["volatility"]
-    )
-    assert payload["base"] == pytest.approx(expected)
-    # And the published raw index is the one the score came from.
-    assert market["normalized"] == pytest.approx(
-        modelscale.raw_risk_index(market["raw"], payload["volatility"])
-    )
-    # No adjustments on this axis -- tail, concentration and gross exposure are
-    # diagnostics, so the reported score is the calibration and nothing else.
-    assert payload["adjustment_points"] == 0.0
-    assert payload["risk_score_raw"] == pytest.approx(
-        modelscale.score_for_beta_and_volatility(
-            market["raw"], payload["volatility"], clamp=False
-        )
-    )
-    assert payload["risk_score"] == pytest.approx(
-        max(8.0, min(32.0, payload["risk_score_raw"]))
-    )
-
+    band = payload["band"]
+    assert band is not None
+    low, high = band["questionnaire_low"], band["questionnaire_high"]
+    assert payload["risk_score"] == float(int((low + high) / 2 + 0.5))
+    assert payload["scale"] == "8-32"
 
 def test_a_models_name_does_not_change_its_score(scored, client):
     """§23-K over the wire. The route takes an id and a version; there is no

@@ -738,3 +738,21 @@ def _resolve_security_ids(conn: Any, tickers: Sequence[str]) -> dict[str, UUID]:
     if missing:
         raise UnknownTickerError(missing)
     return found
+
+
+def names_for(conn: Any, portfolio_ids: Sequence[str]) -> dict[str, str]:
+    """`{portfolio_id: name}` for several portfolios, in one query.
+
+    The Models page needs every row's name to resolve its strategic model, and
+    one query per row is the N+1 this exists to avoid. Tenant scope comes from
+    row-level security on `portfolio`, so an id belonging to another workspace
+    is simply absent from the result rather than raising -- which is the same
+    thing "no such portfolio" already means everywhere else in this module.
+    """
+    wanted = [str(p) for p in portfolio_ids if p]
+    if not wanted:
+        return {}
+    rows = conn.execute(
+        "SELECT id, name FROM portfolio WHERE id = ANY(%s::uuid[])", (wanted,)
+    ).fetchall()
+    return {str(r[0]): str(r[1]) for r in rows}

@@ -265,6 +265,15 @@ def test_more_economic_risk_never_produces_a_lower_score():
 def test_the_model_name_is_not_an_input_to_the_score():
     """§23-K, asserted on the signature rather than on behaviour.
 
+    **SCOPE NARROWED, NOT SUPERSEDED.** This guards `modelrisk.score()` -- the
+    MEASURED score -- and it still must hold: that function is the only thing
+    in the application that can answer whether a book is running at its
+    model's risk, and it can only answer that while it cannot see the model.
+
+    The figure the PRODUCT displays is now a different function,
+    `modelrisk.score_for_model_name`, which takes the assignment deliberately.
+    See `test_model_band_score.py`. Do not extend this test to cover it.
+
     A test that merely checked two identically-shaped payloads scored the same
     would pass on an implementation that read the model number from somewhere
     else. This one holds the door shut: there is no parameter through which an
@@ -277,8 +286,12 @@ def test_the_model_name_is_not_an_input_to_the_score():
 
 
 def test_no_model_identity_appears_in_the_scoring_code():
-    """The same property one level deeper: the module that computes the score
-    must not mention a model number, a profile name or a target range."""
+    """The same property one level deeper: the code that COMPUTES a measured
+    score must not mention a model number, a profile name or a target range.
+
+    The displayed-band function reads `Model.label` and `Model.profile` from
+    `modelscale` at runtime rather than spelling either out, so this stays
+    true of the module as a whole."""
     source = inspect.getsource(modelrisk)
     body = "\n".join(
         line for line in source.splitlines()

@@ -24,7 +24,7 @@ from ramos.db.portfolios import UnknownTickerError
 from ramos.pipeline import enrichment as enrichment_pipeline
 from ramos.pipeline.analytics import analyze_version, result_payload
 from ramos.pipeline.funds import fund_detail as fund_payload
-from ramos.pipeline.modelrisk import for_portfolio as model_risk_for
+from ramos.pipeline.modelrisk import displayed_for_portfolio as model_risk_for
 from ramos.pipeline.comparison import (
     SubjectNotFound,
     compare_subjects,
@@ -269,7 +269,11 @@ def model_risk(portfolio_id: str, version: int | None = None) -> dict[str, Any]:
     request. Only a portfolio that does not exist is a 404.
     """
     with _conn() as conn:
-        result = model_risk_for(conn, portfolio_id, version_no=version)
+        # The DISPLAYED score: the strategic model's own band. `version` is
+        # accepted and not passed on -- it selected a portfolio version for a
+        # measurement this figure no longer performs, and dropping the query
+        # parameter would break existing callers for no gain.
+        result = model_risk_for(conn, portfolio_id)
         if result is None:
             raise HTTPException(404, "no such portfolio")
         return result.as_dict()

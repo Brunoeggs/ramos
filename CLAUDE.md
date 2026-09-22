@@ -3490,7 +3490,19 @@ interval of [−0.0809, +0.0705]. Every linear model that satisfies all five ban
 needs a coefficient that is economically backwards. Deciding it needs the real
 composition of those four funds, which needs the owner's Bloomberg round trip.
 
-**So do not implement any of the rejected candidates**, in particular
+**SUPERSEDED FOR THE DISPLAYED SCORE (RC10).** The figure the product shows is
+now the strategic model's own band midpoint -- Model 1 -> 10, 2 -> 15, 3 -> 19,
+4 -> 23, 5 -> 29 -- resolved from the portfolio's canonical name and carrying
+`assignment_source: "name"`. It is a restatement of the assignment and cannot
+detect a book running away from its model; `modelrisk.score()` still computes
+the measured figure as an internal diagnostic, and the paragraph below still
+governs THAT function. See the banner at the top of
+`docs/ramos-8-32-risk-score.md`. The change was made because calibration
+3.0.0's beta requirement blanked the Models page whenever no benchmark
+resolved.
+
+**So do not implement any of the rejected candidates** -- in the MEASURED
+score -- in particular
 `R = 2.5738 + 0.30791·σ + 0.17967·direct_equity_weight`, anything assigning
 negative risk to EGG exposure, anything reading a model's identity, number or
 name, anything consulting a questionnaire range at scoring time, and anything

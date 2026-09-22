@@ -1,5 +1,43 @@
 # The Ramos Portfolio Risk Score on the 8-32 model-alignment axis
 
+> ## SUPERSEDED FOR THE DISPLAYED SCORE
+>
+> **The figure the product shows is no longer computed by anything in this
+> document.** It is the strategic model's own band midpoint:
+>
+> | Model | Range | Displayed |
+> |---|---|---|
+> | 1 | 8-12 | **10** |
+> | 2 | 13-16 | **15** |
+> | 3 | 17-20 | **19** |
+> | 4 | 21-25 | **23** |
+> | 5 | 26-32 | **29** |
+>
+> The model is identified by the portfolio's **canonical name** (`MODEL 1` ..
+> `MODEL 5`, whole-name match, case and whitespace normalised). There is no
+> persisted assignment, so every payload carries `assignment_source: "name"`.
+> A portfolio that is not one of the five gets an explicit unavailable state
+> and never a number.
+>
+> **What this costs, stated so nobody has to rediscover it:** the displayed
+> score cannot detect that a Model 3 book is carrying Model 5 risk. It is a
+> restatement of the assignment, not a measurement. `modelrisk.score()` --
+> everything below -- still computes the measured figure and is retained as an
+> internal diagnostic precisely so that question can still be asked.
+>
+> **Why it changed:** calibration 8-32/3.0.0 made portfolio beta a required
+> input. Beta is absent whenever no benchmark resolves, so the Models page went
+> blank for books whose own data was fine. A band cannot be withheld by an
+> estimator it does not consult.
+>
+> Implementation: `modelscale.Model.canonical_score`,
+> `modelscale.model_for_name`, `modelrisk.score_for_model_name`.
+> Tests: `test_model_band_score.py`.
+>
+> **Do not restore the measured score as the displayed one** without changing
+> this banner: that would reintroduce the blank-page regression.
+
+
 The firm's questionnaire sums eight questions worth 1-4 each, so a client's
 tolerance is an integer in `[8, 32]` and the five strategic models are defined
 as intervals on that range. This document is how a *portfolio* comes to be

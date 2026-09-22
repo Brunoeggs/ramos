@@ -548,28 +548,30 @@ def test_the_legacy_score_is_still_computed_but_no_longer_drawn_on_the_model_pag
     assert "of 99" not in text
 
 
-def test_a_book_with_no_benchmark_says_so_instead_of_scoring(client, correlated):
-    """THE COST OF CALIBRATION 3.0.0, pinned rather than left to be discovered.
+def test_a_book_with_no_benchmark_still_gets_its_displayed_score(client, correlated):
+    """SUPERSEDED CONTRACT, inverted -- and this is the regression itself.
 
-    3.0.0 maps beta AND volatility. This module seeds no benchmark, so these
-    books have no factor model and no beta -- and the score is withheld. That is
-    a real behaviour change from 2.0.0, which scored from volatility alone and
-    would have produced a figure here.
+    This used to require the score to be WITHHELD when beta was unavailable,
+    and pinned that as the deliberate cost of calibration 3.0.0. It was also
+    the production defect: no benchmark resolves, `risk["factor"]` is None,
+    beta is absent, and the Models page went blank for books whose own data
+    was fine.
 
-    Withholding is the correct direction: beta 0.0 would score a book as
-    riskless cash, and falling back to the volatility ladder would put two books
-    on two different calibrations with nothing on the page saying which. What
-    must never happen is a blank or a zero, so the refusal is required to NAME
-    beta as the reason.
+    The displayed figure is now the strategic model's own band and consults no
+    factor model, so beta can never withhold it again. This fixture's book is
+    not one of the five models, so it still reports an absence -- but the
+    reason must be the MODEL ASSIGNMENT, never beta.
     """
     built = _build(correlated, include_stress=False)
     payload = built.model_risk
     assert payload is not None
-    assert payload["risk_score"] is None, (
-        "this fixture has no benchmark; a score here means beta came from "
-        "somewhere it should not have"
+    note = (payload["note"] or "").lower()
+    assert "beta" not in note, (
+        "beta is no longer an input to the displayed score and must not be "
+        "offered as the reason one is missing"
     )
-    assert "beta" in (payload["note"] or "").lower()
+    assert "strategic model" in note
+    assert payload["assignment_source"] is None
 
     text = _text(client.get(f"/models/{correlated}").text)
     assert "Ramos Portfolio Risk Score" in text

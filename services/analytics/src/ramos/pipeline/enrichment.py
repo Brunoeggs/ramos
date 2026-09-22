@@ -1328,6 +1328,33 @@ def _import_etf_layer(conn: Any, read: wb.Read) -> EtfImportResult:
                 f"{len(sheet.orphan_date_ids)} matched none, and "
                 f"{sheet.unkeyed_date_rows} could not be read."
             )
+        if sheet.classification_rows:
+            # The same accounting for the classification block as for the date
+            # block above. Without it these counters are private to
+            # `workbook.py` -- and their own docstrings claim they exist so a
+            # sheet Ramos did not understand SAYS so, which is only true if
+            # something prints them.
+            merged = sheet.classification_rows - sheet.unkeyed_classification_rows
+            notes.append(
+                f"{sheet.ticker}: {sheet.classification_rows} row(s) carried a "
+                "Bloomberg classification and no position data. "
+                f"{merged} were merged onto the holding sharing their "
+                f"identifier and {sheet.unkeyed_classification_rows} could not "
+                "be keyed."
+            )
+        if sheet.unclaimed_classification_ids:
+            named = ", ".join(sheet.unclaimed_classification_ids[:8])
+            extra = len(sheet.unclaimed_classification_ids) - 8
+            notes.append(
+                f"{sheet.ticker}: "
+                f"{len(sheet.unclaimed_classification_ids)} classification "
+                f"block(s) matched no constituent ({named}"
+                f"{f' and {extra} more' if extra > 0 else ''}). They were kept "
+                "as constituents rather than dropped, so they appear as "
+                "holdings carrying a classification and no weight. That is "
+                "the signature of a symbology mismatch between Bloomberg's "
+                "two blocks."
+            )
         if sheet.unreadable_rows:
             notes.append(
                 f"{sheet.ticker}: {sheet.unreadable_rows} row(s) carried a "

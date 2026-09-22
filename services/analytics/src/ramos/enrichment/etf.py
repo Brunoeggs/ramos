@@ -873,6 +873,17 @@ class RowKind(str, Enum):
     #: Carries no constituent attribute and a readable report date. Contributes
     #: to the identifier -> date map and to nothing else.
     REPORT_DATE = "report_date"
+    #: Carries CLASSIFICATION about a constituent -- a sector, a country, a
+    #: security type -- and none of the five attributes that make a row a
+    #: position. Contributes its fields to the constituent sharing its
+    #: identifier, and becomes no holding of its own.
+    #:
+    #: This is the same block structure as `REPORT_DATE` carrying a different
+    #: payload, and it went unhandled because `GICS_SECTOR` is a member of
+    #: `HOLDING_ATTRIBUTES`: a row carrying nothing but a sector satisfied
+    #: `_carries_attribute` and was read as a constituent. The real holding was
+    #: then left with no sector at all.
+    CLASSIFICATION = "classification"
 
 
 #: The columns whose presence makes a row a CONSTITUENT.
@@ -1007,15 +1018,59 @@ class SpillShape:
         )
 
 
-def _carries_attribute(
-    cells: Sequence[Any], columns: Mapping[HoldingColumn, int]
+#: What makes a row a POSITION rather than a statement about one. A fund holds
+#: a thing that has a name or a ticker, and a size -- a weight, a share count
+#: or a market value. Nothing else on the sheet can establish that a row is a
+#: holding, and a row carrying none of these is describing some other row.
+POSITION_ATTRIBUTES: frozenset[HoldingColumn] = frozenset(
+    {
+        HoldingColumn.NAME,
+        HoldingColumn.TICKER,
+        HoldingColumn.WEIGHT,
+        HoldingColumn.POSITION,
+        HoldingColumn.MARKET_VALUE,
+    }
+)
+
+#: The rest: what a row can say ABOUT a constituent without being one. Derived
+#: by subtraction from `HOLDING_ATTRIBUTES` rather than listed, for the reason
+#: `HOLDING_ATTRIBUTES` is itself derived -- a column added later must land
+#: here by default, because the dangerous direction is a new field silently
+#: turning a companion into a phantom holding.
+CLASSIFICATION_ATTRIBUTES: frozenset[HoldingColumn] = (
+    HOLDING_ATTRIBUTES - POSITION_ATTRIBUTES
+)
+
+
+def _carries(
+    cells: Sequence[Any],
+    columns: Mapping[HoldingColumn, int],
+    wanted: Collection[HoldingColumn],
 ) -> bool:
     for column, index in columns.items():
-        if column not in HOLDING_ATTRIBUTES:
+        if column not in wanted:
             continue
         if 0 <= index < len(cells) and _clean(cells[index]) is not None:
             return True
     return False
+
+
+def _carries_attribute(
+    cells: Sequence[Any], columns: Mapping[HoldingColumn, int]
+) -> bool:
+    return _carries(cells, columns, HOLDING_ATTRIBUTES)
+
+
+def _carries_position(
+    cells: Sequence[Any], columns: Mapping[HoldingColumn, int]
+) -> bool:
+    return _carries(cells, columns, POSITION_ATTRIBUTES)
+
+
+def _carries_classification(
+    cells: Sequence[Any], columns: Mapping[HoldingColumn, int]
+) -> bool:
+    return _carries(cells, columns, CLASSIFICATION_ATTRIBUTES)
 
 
 def _own_date(
@@ -1088,6 +1143,33 @@ def classify_row(
     """
     if not any(_clean(c) is not None for c in cells):
         return RowKind.BLANK
+
+    # A row carrying ONLY classification -- a sector, a country, a security
+    # type -- and none of the five attributes that make a row a POSITION is a
+    # classification companion, not a holding. Bloomberg returns these in a
+    # second block keyed on the same identifier, and this test has to come
+    # before the general attribute test below: `GICS_SECTOR` is a member of
+    # `HOLDING_ATTRIBUTES`, so such a row satisfies `_carries_attribute` and
+    # was becoming a constituent of its own.
+    #
+    # Measured in production: EGGQ stored six rows under `BE US EQUITY`, five
+    # of them with a null weight, a null name and a null asset class, each
+    # carrying a Bloomberg classification that never reached the real holding.
+    # The holding then had no sector and rendered `Unclassified`, while the
+    # companions rendered as positions nobody holds. One defect, both symptoms.
+    #
+    # Guarded by `companions_possible` for exactly the reason the report-date
+    # branch is: on a sheet with no companion structure, nothing is
+    # reclassified, because the default must be the one that cannot drop a
+    # holding.
+    if (
+        shape is not None
+        and _carries_classification(cells, columns)
+        and not _carries_position(cells, columns)
+    ):
+        key = identifier_key(row_identifier(cells, id_indices))
+        if shape.companions_possible(key):
+            return RowKind.CLASSIFICATION
 
     if _carries_attribute(cells, columns):
         return RowKind.CONSTITUENT

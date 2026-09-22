@@ -49,7 +49,7 @@ from datetime import date
 from typing import Any, Mapping, Sequence
 
 from ramos.alignment import modelrisk as alignment_modelrisk
-from ramos.alignment.portfolio import score_portfolio
+from ramos.alignment.portfolio import ScoreStatus, score_portfolio
 from ramos.analytics.engine import analyze
 from ramos.analytics.types import AnalysisStatus
 # Imported for `MAX_SECURITIES` alone. `pipeline.refresh` imports no cockpit
@@ -1456,15 +1456,31 @@ def build(
     # -- The 8-32 model-alignment score. The SAME payloads, a different
     # calibration -- and its own try, because a failure here must not cost the
     # 1-99 score that has already been formed.
-    model_score = None
-    if risk is not None:
-        try:
-            model_score = alignment_modelrisk.score(risk, analytics or {})
-        except Exception:
-            log.exception("cockpit: 8-32 scoring failed for %s", model_id)
-            warnings.append(
-                "The Ramos Portfolio Risk Score could not be formed for this book."
-            )
+    # THE DISPLAYED SCORE, and it is deliberately outside `if risk is not
+    # None`. That guard is what made the cockpit's score section VANISH rather
+    # than state an absence: a failed risk build left `model_score` at `None`,
+    # `cockpit.model_risk` was never set, and `api/cockpit.py` returned "" for
+    # the whole block. The displayed figure is the strategic model's own band
+    # and consults no risk state, so nothing about the engine can withhold it.
+    try:
+        model_score = alignment_modelrisk.score_for_model_name(cockpit.name)
+    except Exception:
+        # NOT `None`. Leaving it unset is precisely the vanishing bug the
+        # comment above says was fixed: `cockpit.model_risk` would never be
+        # assigned and the whole section would render as "". An explicit
+        # errored score keeps the section on the page with a reason in it.
+        log.exception("cockpit: model band lookup failed for %s", model_id)
+        model_score = alignment_modelrisk.ModelScore(
+            status=ScoreStatus.ERROR,
+            note=(
+                "The Ramos Portfolio Risk Score could not be formed for this "
+                "book. That is a fault to investigate, not a property of the "
+                "portfolio."
+            ),
+        )
+        warnings.append(
+            "The Ramos Portfolio Risk Score could not be formed for this book."
+        )
 
     # -- Phase 7 income, over the risk state's own weight vector.
     income = None

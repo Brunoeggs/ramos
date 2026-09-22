@@ -99,12 +99,15 @@ def test_the_card_score_equals_the_api_score_for_the_same_model(client):
         score = payload.get("risk_score")
         if score is None:
             continue
+        # An INTEGER on both sides. The displayed figure is a band midpoint
+        # and always is one; `.1f` would render "10.0 / 32" and invent a
+        # tenth of a point the number does not carry.
         rendered = (
-            f'<span class="u-num">{score:.1f}</span>'
+            f'<span class="u-num">{score:g}</span>'
             f'<span class="rs-of"> / {int(payload["scale_max"])}</span>'
         )
         assert rendered in html, (
-            f"{model['name']} scores {score:.1f} through the API; the Models "
+            f"{model['name']} scores {score:g} through the API; the Models "
             f"list does not show that figure"
         )
         checked += 1
@@ -161,9 +164,17 @@ def test_the_batch_helper_and_the_detail_helper_agree_by_construction(client):
 
     from ramos.pipeline import modelrisk as pipeline
 
-    for fn in (pipeline.scores_for, pipeline.for_portfolio):
+    # The DISPLAYED helpers both end at the band lookup; the measured helper
+    # still ends at the scorer. Neither may add arithmetic of its own.
+    for fn in (pipeline.scores_for, pipeline.displayed_for_portfolio):
         source = inspect.getsource(fn)
-        assert "modelrisk.score(" in source, f"{fn.__name__} does not end at the scorer"
+        assert "score_for_model_name(" in source, (
+            f"{fn.__name__} does not end at the band lookup"
+        )
+    assert "modelrisk.score(" in inspect.getsource(pipeline.for_portfolio)
+    for fn in (pipeline.scores_for, pipeline.displayed_for_portfolio,
+               pipeline.for_portfolio):
+        source = inspect.getsource(fn)
         for forbidden in ("score_for_volatility", "* 100", "SCORE_MAX -"):
             assert forbidden not in source, (
                 f"{fn.__name__} appears to compute a score of its own"

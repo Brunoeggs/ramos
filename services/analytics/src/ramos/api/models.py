@@ -309,7 +309,10 @@ def _score_line(score: Any) -> str:
     return (
         '<span class="model-score">'
         f'{label}'
-        f'<span class="u-num">{score.score:.1f}</span>'
+        # An INTEGER, because the displayed figure is a model's own band
+        # midpoint and always is one. `.1f` rendered "10.0 / 32", which invents
+        # a tenth of a point of precision this number does not carry.
+        f'<span class="u-num">{score.score:g}</span>'
         f'<span class="rs-of"> / {int(modelscale.SCORE_MAX)}</span>'
         f"{band_text}</span>"
     )
@@ -429,8 +432,25 @@ def models_index(
             # The page is "find one and open it" first. Losing the score column
             # costs a column; losing the page costs the only route into every
             # model. Each row then renders its own absence with a reason.
+            #
+            # An ERRORED score per row, not an empty map. `scores = {}` makes
+            # every cell fall to `score is None`, which `_score_line` labels
+            # "No risk score" -- the same words an unassigned book gets. A
+            # broken scoring subsystem would then be indistinguishable, on the
+            # page, from a workspace whose models are simply not one of the
+            # five. Now it says "Score failed" and says why.
             log.exception("models: the risk scores could not be computed")
-            scores = {}
+            scores = {
+                str(pid): modelrisk_pipeline.ModelScore(
+                    status=ScoreStatus.ERROR,
+                    note=(
+                        "The risk scores could not be read for this page. "
+                        "That is a fault to investigate, not a property of "
+                        "these models."
+                    ),
+                )
+                for pid in shown_ids
+            }
 
     counts = {
         ACTIVE: sum(1 for r in rows if r["status"] == ACTIVE),

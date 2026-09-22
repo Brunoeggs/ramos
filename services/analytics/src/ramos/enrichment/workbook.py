@@ -942,6 +942,17 @@ class HoldingsSheet:
     #: not evidence, and picking from it silently is the behaviour this whole
     #: pass exists to remove.
     conflicting_date_ids: tuple[str, ...] = ()
+    #: How many rows carried CLASSIFICATION about a constituent -- a sector, a
+    #: country, a security type -- and none of the attributes that make a row a
+    #: position. Each was merged into the constituent sharing its identifier
+    #: instead of becoming a holding of its own.
+    classification_rows: int = 0
+    #: Classification companions Ramos could not key, and identifiers whose
+    #: classification block matched no constituent. The latter are RESTORED as
+    #: constituents rather than dropped, and named here so a sheet Ramos did
+    #: not understand says so instead of quietly shedding rows.
+    unkeyed_classification_rows: int = 0
+    unclaimed_classification_ids: tuple[str, ...] = ()
 
     @property
     def ok(self) -> bool:
@@ -1156,6 +1167,10 @@ def _read_helper_sheet(
     date_rows = 0
     unkeyed_date_rows = 0
     unreadable_rows = 0
+    classification_rows = 0
+    unkeyed_classification_rows = 0
+    #: identifier -> the classification companions Bloomberg returned for it.
+    classified: dict[str, list[etf.HoldingRow]] = {}
 
     for i, cells in enumerate(grid[1:], start=1):
         kind = etf.classify_row(
@@ -1179,6 +1194,18 @@ def _read_helper_sheet(
                 # so without this counter it would leave no trace anywhere at
                 # all, which is the shape of silence this pass exists to end.
                 unkeyed_date_rows += 1
+            continue
+        if kind is etf.RowKind.CLASSIFICATION:
+            classification_rows += 1
+            key = etf.identifier_key(etf.row_identifier(cells, id_indices))
+            parsed = etf.parse_row(cells, columns, index=i, id_indices=id_indices)
+            if key is not None and parsed is not None:
+                classified.setdefault(key, []).append(parsed)
+            else:
+                # Same reasoning as the undateable companion above: a row that
+                # cannot be keyed can never be joined and must not vanish
+                # without a number beside it.
+                unkeyed_classification_rows += 1
             continue
         parsed = etf.parse_row(cells, columns, index=i, id_indices=id_indices)
         if parsed is not None:
@@ -1210,10 +1237,40 @@ def _read_helper_sheet(
     undated: list[str] = []
     conflicting: set[str] = set()
 
+    #: Classification companions whose identifier matched no constituent. They
+    #: are RESTORED as constituents below rather than dropped: a block Ramos
+    #: could not join is a block Ramos does not understand, and silently
+    #: deleting it would be the one failure worse than a phantom row.
+    claimed: set[str] = set()
+
+    def _merged(row: etf.HoldingRow, key: str | None) -> etf.HoldingRow:
+        """Fill this constituent's EMPTY classification fields from its
+        companions. Never overwrites a value the holding already carries: the
+        position block is the authority on itself, and the companion block only
+        ever answers what the position block left blank."""
+        companions = classified.get(key) if key is not None else None
+        if not companions:
+            return row
+        claimed.add(key)  # type: ignore[arg-type]
+        fills: dict[str, Any] = {}
+        for field in (
+            "asset_class", "security_type", "security_type2",
+            "gics_sector", "bics_sector", "country", "currency", "maturity",
+        ):
+            if getattr(row, field, None) not in (None, ""):
+                continue
+            for companion in companions:
+                value = getattr(companion, field, None)
+                if value not in (None, ""):
+                    fills[field] = value
+                    break
+        return dc_replace(row, **fills) if fills else row
+
     for row in constituents:
         key = etf.identifier_key(row.id_bb)
         if key is not None and key in keyed:
             matched.add(key)
+        row = _merged(row, key)
         if row.report_date is not None:
             rows.append(row)
             continue
@@ -1227,6 +1284,16 @@ def _read_helper_sheet(
             conflicting.add(key)
         undated.append(row.key)
         rows.append(row)
+
+    # A classification block nobody claimed. It is put back as a constituent
+    # rather than discarded -- Ramos did not understand the sheet, and the
+    # honest outcome of not understanding is to keep the row and say so, not
+    # to delete a line Bloomberg published.
+    unclaimed_classification = tuple(
+        sorted(k for k in classified if k not in claimed)
+    )
+    for key in unclaimed_classification:
+        rows.extend(classified[key])
 
     orphans = tuple(sorted(set(keyed) - matched))
 
@@ -1245,6 +1312,9 @@ def _read_helper_sheet(
         date_rows=date_rows,
         unkeyed_date_rows=unkeyed_date_rows,
         unreadable_rows=unreadable_rows,
+        classification_rows=classification_rows,
+        unkeyed_classification_rows=unkeyed_classification_rows,
+        unclaimed_classification_ids=unclaimed_classification,
         report_dates=resolved,
         undated_constituents=tuple(undated),
         orphan_date_ids=orphans,
