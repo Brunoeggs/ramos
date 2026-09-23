@@ -99,23 +99,23 @@ WORKSPACE_NAV: tuple[WorkspaceGroup, ...] = (
         "",  # unheaded: the model itself, not a category of work on it
         (
             WorkspaceItem("overview", "Overview", "", "gauge", "portfolio.read"),
-            WorkspaceItem("holdings", "Holdings", "/holdings", "layers", "portfolio.read"),
+            WorkspaceItem("holdings", "Holdings", "/holdings", "layers", "model.workspace"),
         ),
     ),
     WorkspaceGroup(
         "Analysis",
         (
-            WorkspaceItem("stats", "Stats", "/stats", "table", "analytics.read"),
-            WorkspaceItem("analytics", "Analytics", "/analytics", "chart", "analytics.read"),
-            WorkspaceItem("benchmarks", "Benchmarks", "/benchmarks", "scale", "analytics.read"),
-            WorkspaceItem("risk", "Risk", "/risk", "shield", "analytics.read"),
+            WorkspaceItem("stats", "Stats", "/stats", "table", "model.workspace"),
+            WorkspaceItem("analytics", "Analytics", "/analytics", "chart", "model.workspace"),
+            WorkspaceItem("benchmarks", "Benchmarks", "/benchmarks", "scale", "model.workspace"),
+            WorkspaceItem("risk", "Risk", "/risk", "shield", "model.workspace"),
         ),
     ),
     WorkspaceGroup(
         "Planning",
         (
-            WorkspaceItem("alignment", "Alignment", "/alignment", "align", "analytics.read"),
-            WorkspaceItem("projection", "Projections", "/projection", "target", "analytics.read"),
+            WorkspaceItem("alignment", "Alignment", "/alignment", "align", "model.workspace"),
+            WorkspaceItem("projection", "Projections", "/projection", "target", "model.workspace"),
             WorkspaceItem("scenarios", "Scenarios", "/scenarios", "compass", "scenario.run"),
             WorkspaceItem("strategies", "Strategies", "/strategies", "settings", "optimizer.run"),
         ),
@@ -123,16 +123,16 @@ WORKSPACE_NAV: tuple[WorkspaceGroup, ...] = (
     WorkspaceGroup(
         "Operations",
         (
-            WorkspaceItem("monitoring", "Monitoring", "/monitoring", "pulse", "monitoring.read"),
-            WorkspaceItem("transition", "Transition", "/transition", "refresh", "analytics.read"),
-            WorkspaceItem("reports", "Reports", "/reports", "doc", "report.read"),
+            WorkspaceItem("monitoring", "Monitoring", "/monitoring", "pulse", "model.workspace"),
+            WorkspaceItem("transition", "Transition", "/transition", "refresh", "model.workspace"),
+            WorkspaceItem("reports", "Reports", "/reports", "doc", "model.workspace"),
         ),
     ),
     WorkspaceGroup(
         "More",
         (
-            WorkspaceItem("options", "Options", "/options", "branch", "analytics.read"),
-            WorkspaceItem("activity", "Activity", "/activity", "clock", "portfolio.read"),
+            WorkspaceItem("options", "Options", "/options", "branch", "model.workspace"),
+            WorkspaceItem("activity", "Activity", "/activity", "clock", "model.workspace"),
         ),
     ),
 )

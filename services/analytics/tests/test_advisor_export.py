@@ -80,6 +80,13 @@ def test_the_new_permission_did_not_widen_any_other_role():
 
     assert viewer < member < admin < owner
     assert member - viewer == {
+        # THE ADVISOR SPLIT. `ANALYTICS_READ` was held by both roles and is now
+        # a manager's; `MODEL_WORKSPACE` is new and was never a viewer's. They
+        # appear in this delta rather than in the viewer's own set, which is
+        # the whole of what "an advisor is not a portfolio manager" means in
+        # authorization terms.
+        Permission.ANALYTICS_READ,
+        Permission.MODEL_WORKSPACE,
         Permission.PORTFOLIO_WRITE,
         # Was CLIENT_WRITE. Renamed, not re-granted: the same role holds the same
         # authority over the same two Alignment routes. The exact-set assertion is
@@ -241,17 +248,43 @@ def test_an_advisor_is_refused_everything_that_changes_a_model(
 
 @needs_db
 def test_an_advisor_can_still_read_the_screens_they_need(advisor):
-    """Least privilege has to leave the job possible."""
+    """Least privilege has to leave the job possible.
+
+    **This list shrank, and that is the change rather than a regression.**
+    It used to include `/holdings`, `/analytics`, `/risk` and `/reports` --
+    the portfolio manager's workspace sections -- because an advisor could
+    reach them. The advisor product says they are not for an advisor, and the
+    permission split made that true of the server rather than of the
+    navigation. What is left is the job: find a model, read it, open a fund,
+    send the client a workbook.
+    """
     with signed_in(advisor.email, tenant_slug=advisor.slug_) as client:
         for path in (
             "/models",
             f"/models/{advisor.model}",
-            f"/models/{advisor.model}/holdings",
-            f"/models/{advisor.model}/analytics",
-            f"/models/{advisor.model}/risk",
-            f"/models/{advisor.model}/reports",
         ):
             assert client.get(path, follow_redirects=False).status_code == 200, path
+
+
+@needs_db
+def test_the_model_workspace_is_closed_to_an_advisor(advisor):
+    """The counterpart, through real requests rather than through the table.
+
+    Every section of the portfolio manager's workspace, including Holdings --
+    which is the builder, and the one a viewer could previously READ even
+    though every save on it was already refused.
+    """
+    sections = (
+        "holdings", "stats", "analytics", "benchmarks", "risk", "options",
+        "alignment", "scenarios", "projection", "strategies", "monitoring",
+        "transition", "reports", "activity",
+    )
+    with signed_in(advisor.email, tenant_slug=advisor.slug_) as client:
+        for section in sections:
+            response = client.get(
+                f"/models/{advisor.model}/{section}", follow_redirects=False
+            )
+            assert response.status_code == 403, f"{section}: {response.status_code}"
 
 
 @needs_db

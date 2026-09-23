@@ -85,16 +85,52 @@ def test_the_pm_refresh_route_was_not_widened():
     )
 
 
-def test_no_role_s_permission_set_changed():
-    """The whole feature must add no permission and widen no grant."""
+def test_the_advisor_role_holds_exactly_these_and_nothing_else():
+    """RC12 asserted this set was UNCHANGED. RC13 narrows it, deliberately.
+
+    RC12's advisor experience was a rendering choice: `/models` and
+    `/models/{id}` drew a different screen for a viewer, and every analytical
+    screen still answered a typed URL. Closing that is an authorization change
+    and it belongs here, stated as an exact set so a future widening fails
+    this test by name.
+
+    Two permissions left, and only one of them existed before: `ANALYTICS_READ`
+    moved down to `_MEMBER`, and `MODEL_WORKSPACE` is new and was never held.
+    """
     assert permissions_for(Role.VIEWER) == {
         Permission.PORTFOLIO_READ,
-        Permission.ANALYTICS_READ,
         Permission.REPORT_READ,
         Permission.MONITORING_READ,
         Permission.WORKBOOK_EXPORT,
     }
-    assert Permission.PORTFOLIO_WRITE not in permissions_for(Role.VIEWER)
+    for forbidden in (
+        Permission.PORTFOLIO_WRITE,
+        Permission.ANALYTICS_READ,
+        Permission.MODEL_WORKSPACE,
+    ):
+        assert forbidden not in permissions_for(Role.VIEWER)
+
+
+def test_every_role_above_advisor_kept_everything_it_had():
+    """**THE OTHER HALF, AND THE ONE A REGRESSION WOULD BE QUIETEST ABOUT.**
+
+    The roles nest by construction -- `_MEMBER = _VIEWER | {...}` -- so a
+    permission removed from `_VIEWER` vanishes from MEMBER, ADMIN and OWNER
+    too unless it is re-granted one tier up. Taking the manager's analytics
+    away while closing the advisor's would be a silent, total regression of
+    the PM product, and nothing else in the suite compares the two sets.
+    """
+    for role in (Role.MEMBER, Role.ADMIN, Role.OWNER):
+        held = permissions_for(role)
+        assert Permission.ANALYTICS_READ in held, f"{role.value} lost analytics"
+        assert Permission.MODEL_WORKSPACE in held, f"{role.value} lost the workspace"
+    # And the hierarchy is still a hierarchy.
+    assert (
+        permissions_for(Role.VIEWER)
+        < permissions_for(Role.MEMBER)
+        < permissions_for(Role.ADMIN)
+        < permissions_for(Role.OWNER)
+    )
 
 
 def test_every_model_mutation_still_demands_portfolio_write():
@@ -352,6 +388,159 @@ def test_an_advisor_cannot_mutate_a_model(firm, path):
     with signed_in(firm.advisor, tenant_slug=firm.slug_) as client:
         response = _post(client, f"/models/{firm.active_model}{path}")
     assert response.status_code == 403, response.status_code
+
+
+# ================================ the PM model workspace is closed server-side
+#
+# RC12's advisor experience was a RENDERING choice: `/models` and
+# `/models/{id}` drew a different screen, and every analytical screen still
+# answered a typed URL with the portfolio manager's own page. These tests are
+# the difference between that and an authorization boundary.
+
+
+#: Every section of the portfolio manager's model workspace. Written out rather
+#: than derived from `WORKSPACE_NAV`, because a test that reads the same list
+#: the code reads passes on a list that lost an entry.
+PM_SECTIONS = (
+    "holdings", "stats", "analytics", "benchmarks", "risk", "options",
+    "alignment", "scenarios", "projection", "strategies", "monitoring",
+    "transition", "reports", "activity",
+)
+
+
+#: The two sections that keep their own permission, and why. They were ALREADY
+#: closed to an advisor -- `SCENARIO_RUN` and `OPTIMIZER_RUN` are member-tier
+#: -- so moving them would have bought nothing and cost the deliberate bundling
+#: of viewing a scenario with running one.
+RUN_GATED = {
+    "scenarios": Permission.SCENARIO_RUN,
+    "strategies": Permission.OPTIMIZER_RUN,
+}
+
+
+def test_every_workspace_section_carries_the_workspace_permission():
+    """One product surface, one permission -- for the twelve that needed it.
+
+    Eight sections sat on `ANALYTICS_READ`, Holdings and Activity on
+    `PORTFOLIO_READ`, Monitoring on `MONITORING_READ`, Reports on
+    `REPORT_READ`. Three of those are permissions an advisor legitimately
+    holds, so there was no single grant that could be narrowed to close the
+    workspace without also taking away the advisor's own model sheet, fund
+    drill-down, reports or monitoring.
+
+    Scenarios and Strategies are the exception and stay where they were: see
+    `RUN_GATED`. Asserting their permissions here rather than excluding them
+    keeps the count honest -- all fourteen are accounted for.
+    """
+    for section in PM_SECTIONS:
+        rule = ACCESS[("GET", f"/models/{{model_id}}/{section}")]
+        expected = RUN_GATED.get(section, Permission.MODEL_WORKSPACE)
+        assert rule.permission is expected, f"{section} is on {rule.permission}"
+
+
+def test_the_two_run_gated_sections_were_not_re_permissioned():
+    """**A CHANGE THAT BUYS NOTHING STILL COSTS SOMETHING.**
+
+    Moving these two onto `MODEL_WORKSPACE` would not have changed who can
+    reach them -- an advisor holds neither permission either way -- but it
+    would have split "may open the scenarios screen" from "may run a
+    scenario", which this codebase bundles on purpose. No role holds
+    `MODEL_WORKSPACE` without the run permissions today, so the split would
+    have been invisible until somebody added one.
+    """
+    for section, permission in RUN_GATED.items():
+        assert (
+            ACCESS[("GET", f"/models/{{model_id}}/{section}")].permission is permission
+        ), section
+        assert permission not in permissions_for(Role.VIEWER)
+        assert permission in permissions_for(Role.MEMBER)
+
+
+def test_the_advisor_s_own_routes_did_not_move_onto_it():
+    """The model sheet and the fund drill-down must stay `PORTFOLIO_READ`.
+
+    `/models/{model_id}` is the one route whose RENDERING varies by role --
+    cockpit for a manager, model sheet for an advisor -- so it cannot carry a
+    permission only one of them holds.
+    """
+    for path in ("/models", "/models/{model_id}", "/models/{model_id}/funds/{ticker}"):
+        assert ACCESS[("GET", path)].permission is Permission.PORTFOLIO_READ, path
+    for path in ("/models/{model_id}/export.xlsx", "/models/{model_id}/market-refresh"):
+        assert ACCESS[("POST", path)].permission is Permission.WORKBOOK_EXPORT, path
+
+
+@needs_db
+@pytest.mark.parametrize("section", PM_SECTIONS)
+def test_an_advisor_cannot_open_a_pm_workspace_section_by_url(firm, section):
+    """SERVER-SIDE, through a real request. Not a hidden link."""
+    with signed_in(firm.advisor, tenant_slug=firm.slug_) as client:
+        response = client.get(
+            f"/models/{firm.active_model}/{section}", follow_redirects=False
+        )
+    assert response.status_code == 403, f"{section}: {response.status_code}"
+
+
+@needs_db
+@pytest.mark.parametrize("section", PM_SECTIONS)
+def test_a_portfolio_manager_still_opens_every_workspace_section(firm, section):
+    """**THE HALF A REGRESSION WOULD BE QUIETEST ABOUT.** The roles nest, so
+    narrowing the advisor's grant could have taken the manager's with it."""
+    with signed_in(firm.pm, tenant_slug=firm.slug_) as client:
+        response = client.get(
+            f"/models/{firm.active_model}/{section}", follow_redirects=False
+        )
+    assert response.status_code == 200, f"{section}: {response.status_code}"
+
+
+@needs_db
+@pytest.mark.parametrize(
+    "path",
+    ["/risk", "/analytics", "/benchmarks", "/alignment", "/projection",
+     "/transition", "/options"],
+)
+def test_the_legacy_analytical_paths_are_closed_too(firm, path):
+    """A restriction covering only `/models/{id}/*` would be cosmetic.
+
+    Phase 9 kept every pre-Phase-9 URL answering, deliberately, so each of
+    these still renders the same portfolio manager's screen for a caller who
+    arrives without a model in scope. They close because `ANALYTICS_READ`
+    moved, not because anything was special-cased.
+    """
+    with signed_in(firm.advisor, tenant_slug=firm.slug_) as client:
+        assert client.get(path, follow_redirects=False).status_code == 403, path
+
+
+@needs_db
+@pytest.mark.parametrize(
+    "path",
+    ["/api/portfolios/{m}/analytics", "/api/portfolios/{m}/risk",
+     "/api/portfolios/{m}/drift", "/api/portfolios/{m}/options",
+     "/api/alignment", "/api/benchmarks", "/api/comparison", "/api/snapshots"],
+)
+def test_the_json_siblings_are_closed_too(firm, path):
+    """An HTML page refused with its JSON endpoint open is not a restriction.
+
+    These return the same analytical payloads the screens render, to anything
+    holding the session cookie.
+    """
+    with signed_in(firm.advisor, tenant_slug=firm.slug_) as client:
+        response = client.get(
+            path.format(m=firm.active_model), follow_redirects=False
+        )
+    assert response.status_code == 403, f"{path}: {response.status_code}"
+
+
+@needs_db
+def test_the_legacy_builder_url_leaks_nothing(firm):
+    """`/portfolios/{id}` is a 303 into `/models/{id}/holdings`. Following it
+    must land on a refusal, not on the builder."""
+    with signed_in(firm.advisor, tenant_slug=firm.slug_) as client:
+        hop = client.get(f"/portfolios/{firm.active_model}", follow_redirects=False)
+        assert hop.status_code in (303, 403), hop.status_code
+        if hop.status_code == 303:
+            assert "/holdings" in hop.headers["location"]
+            landed = client.get(hop.headers["location"], follow_redirects=False)
+            assert landed.status_code == 403, landed.status_code
 
 
 @needs_db

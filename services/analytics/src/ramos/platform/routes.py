@@ -319,28 +319,59 @@ ACCESS: Mapping[tuple[str, str], RouteAccess] = MappingProxyType(
             note="Draft to active and back. Writes one column; no version, no "
                  "recomputation, no config_hash change.",
         ),
-        ("GET", "/models/{model_id}/holdings"): _perm(P.PORTFOLIO_READ),
-        # The fund drill-down, one level inside a model. The SAME permission
-        # its holdings table carries, because it shows what one of those
-        # holdings contains -- an advisor who may read a model may see what
-        # its funds hold. No new permission, and no RBAC widened: the ticker
-        # is checked against the model, so knowing one grants nothing.
+        # ------------------------------------------------------------------
+        # THE PORTFOLIO MANAGER'S MODEL WORKSPACE
+        # ------------------------------------------------------------------
+        #
+        # All fourteen sections carry ONE permission, `MODEL_WORKSPACE`, and
+        # they did not before: eight were `ANALYTICS_READ`, Holdings and
+        # Activity were `PORTFOLIO_READ`, Monitoring was `MONITORING_READ`,
+        # Reports was `REPORT_READ`. Five permissions for one product surface,
+        # three of which an advisor legitimately holds for other reasons --
+        # so there was no way to close the workspace by narrowing a role
+        # without also taking away the advisor's own model sheet, their fund
+        # drill-down, their reports or their monitoring.
+        #
+        # SCENARIOS AND STRATEGIES ARE NOT IN THIS BLOCK, and that is the point
+        # of naming them here. They were already closed to an advisor before
+        # this change -- `SCENARIO_RUN` and `OPTIMIZER_RUN` are member-tier --
+        # so moving them would have bought nothing and cost something: this
+        # codebase deliberately bundles VIEWING a scenario with RUNNING one,
+        # and re-permissioning the screen alone would have split that in two.
+        # No role holds `MODEL_WORKSPACE` without the run permissions today, so
+        # the split would have been invisible until the day somebody added one.
+        #
+        # `/models/{model_id}` itself stays `PORTFOLIO_READ` and is not part of
+        # this block. It is the one route whose RENDERING varies by role: the
+        # cockpit for a manager, the read-only model sheet for an advisor.
+        ("GET", "/models/{model_id}/holdings"): _perm(
+            P.MODEL_WORKSPACE,
+            note="The builder. A viewer could never save from it -- every "
+                 "write is PORTFOLIO_WRITE -- but could read the "
+                 "model-construction screen by typing its URL.",
+        ),
+        # The fund drill-down, one level inside a model. NOT part of the
+        # workspace block, deliberately: it is reached from the advisor's own
+        # model sheet and is the one place an advisor is meant to see what a
+        # fund holds. It keeps `PORTFOLIO_READ`, the same permission the model
+        # sheet carries, and the ticker is still checked against the model, so
+        # knowing one grants nothing.
         ("GET", "/models/{model_id}/funds/{ticker}"): _perm(
             P.PORTFOLIO_READ, note="What one fund a model holds contains."
         ),
-        ("GET", "/models/{model_id}/stats"): _perm(P.ANALYTICS_READ),
-        ("GET", "/models/{model_id}/analytics"): _perm(P.ANALYTICS_READ),
-        ("GET", "/models/{model_id}/benchmarks"): _perm(P.ANALYTICS_READ),
-        ("GET", "/models/{model_id}/risk"): _perm(P.ANALYTICS_READ),
-        ("GET", "/models/{model_id}/options"): _perm(P.ANALYTICS_READ),
-        ("GET", "/models/{model_id}/alignment"): _perm(P.ANALYTICS_READ),
+        ("GET", "/models/{model_id}/stats"): _perm(P.MODEL_WORKSPACE),
+        ("GET", "/models/{model_id}/analytics"): _perm(P.MODEL_WORKSPACE),
+        ("GET", "/models/{model_id}/benchmarks"): _perm(P.MODEL_WORKSPACE),
+        ("GET", "/models/{model_id}/risk"): _perm(P.MODEL_WORKSPACE),
+        ("GET", "/models/{model_id}/options"): _perm(P.MODEL_WORKSPACE),
+        ("GET", "/models/{model_id}/alignment"): _perm(P.MODEL_WORKSPACE),
         ("GET", "/models/{model_id}/scenarios"): _perm(P.SCENARIO_RUN),
-        ("GET", "/models/{model_id}/projection"): _perm(P.ANALYTICS_READ),
+        ("GET", "/models/{model_id}/projection"): _perm(P.MODEL_WORKSPACE),
         ("GET", "/models/{model_id}/strategies"): _perm(P.OPTIMIZER_RUN),
-        ("GET", "/models/{model_id}/monitoring"): _perm(P.MONITORING_READ),
-        ("GET", "/models/{model_id}/transition"): _perm(P.ANALYTICS_READ),
-        ("GET", "/models/{model_id}/reports"): _perm(P.REPORT_READ),
-        ("GET", "/models/{model_id}/activity"): _perm(P.PORTFOLIO_READ),
+        ("GET", "/models/{model_id}/monitoring"): _perm(P.MODEL_WORKSPACE),
+        ("GET", "/models/{model_id}/transition"): _perm(P.MODEL_WORKSPACE),
+        ("GET", "/models/{model_id}/reports"): _perm(P.MODEL_WORKSPACE),
+        ("GET", "/models/{model_id}/activity"): _perm(P.MODEL_WORKSPACE),
         ("GET", "/import"): _perm(P.PORTFOLIO_WRITE),
         ("POST", "/import"): _perm(P.PORTFOLIO_WRITE, csrf=True, note="Preview only."),
         ("POST", "/import/accept"): _perm(P.PORTFOLIO_WRITE, csrf=True),

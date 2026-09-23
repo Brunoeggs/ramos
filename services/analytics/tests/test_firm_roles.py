@@ -44,14 +44,37 @@ def held(role: Role) -> frozenset:
 
 
 def test_an_advisor_can_read_the_things_the_brief_lists() -> None:
-    """"Can view permitted model information" -- every read the screens need."""
+    """"Can view permitted model information" -- every read the screens need.
+
+    `ANALYTICS_READ` was in this list and is deliberately no longer. The brief
+    says an advisor may VIEW PERMITTED MODEL INFORMATION, and the screen that
+    now does that is the advisor's own model sheet at `/models/{id}`, gated on
+    `PORTFOLIO_READ`. `ANALYTICS_READ` gates something else entirely: the
+    portfolio manager's Risk, Analytics, Benchmarks, Alignment, Projections,
+    Transition and Options screens, at their workspace paths, at their
+    pre-Phase-9 paths, and as JSON. An advisor holding it meant their
+    simplified product was a matter of which links were drawn.
+    """
     for permission in (
         P.PORTFOLIO_READ,
-        P.ANALYTICS_READ,
         P.REPORT_READ,
         P.MONITORING_READ,
     ):
         assert permission in held(ADVISOR), f"an advisor cannot {permission.value}"
+
+
+def test_an_advisor_cannot_reach_the_portfolio_manager_s_analytics() -> None:
+    """The other half of the sentence above, asserted rather than implied.
+
+    Two permissions, because the workspace was riding on five and no single
+    one could be narrowed without taking something the advisor needs --
+    `PORTFOLIO_READ` is the advisor's own model sheet and fund drill-down,
+    `REPORT_READ` and `MONITORING_READ` are reads the brief grants them.
+    """
+    for permission in (P.ANALYTICS_READ, P.MODEL_WORKSPACE):
+        assert permission not in held(ADVISOR), (
+            f"an advisor can {permission.value}"
+        )
 
 
 def test_an_advisor_can_download_the_workbook() -> None:
@@ -141,9 +164,13 @@ def test_the_only_write_an_advisor_shares_is_the_workbook_export() -> None:
     # CLIENT_READ was here until the Clients feature was removed. It gated
     # exactly one route, GET /clients, and nothing else consulted it -- so it
     # left with the route rather than being re-pointed at something.
+    #
+    # `ANALYTICS_READ` was in this set. It left when the advisor product became
+    # a real authorization boundary rather than a rendering choice: it gates
+    # the portfolio manager's analytical screens, and an advisor is not a
+    # portfolio manager. `MODEL_WORKSPACE` never was here and must not arrive.
     reads = {
         P.PORTFOLIO_READ,
-        P.ANALYTICS_READ,
         P.REPORT_READ,
         P.MONITORING_READ,
     }
@@ -175,13 +202,18 @@ def test_authorization_has_no_per_model_granularity() -> None:
 
 
 def test_an_advisor_cannot_open_scenarios_or_strategies() -> None:
-    """Pre-existing, deliberate, and easy to report as a bug.
+    """Pre-existing, deliberate, and UNCHANGED by the advisor pass.
 
-    This codebase bundles *viewing* a scenario with *running* one, so the two
-    screens sit behind member-tier permissions. An advisor at VIEWER cannot open
-    either. Recorded in the hardening pass and unchanged; splitting them into
-    read/run pairs is a separate decision, for which `WORKBOOK_EXPORT` is the
-    worked example.
+    This codebase bundles *viewing* a scenario with *running* one, so these
+    two screens sit behind member-tier permissions. An advisor at VIEWER
+    cannot open either.
+
+    Their twelve neighbours moved to `MODEL_WORKSPACE` and these two did not,
+    which was a decision rather than an oversight: they were ALREADY closed to
+    an advisor, so moving them would have changed nothing about who can reach
+    them while splitting "may open the screen" from "may run one". No role
+    holds `MODEL_WORKSPACE` without the run permissions today, so that split
+    would have been invisible until somebody added one.
     """
     from ramos.platform.routes import ACCESS
 
@@ -192,6 +224,10 @@ def test_an_advisor_cannot_open_scenarios_or_strategies() -> None:
         rule = ACCESS[("GET", path)]
         assert rule.permission is permission
         assert permission not in held(ADVISOR)
+    # And a portfolio manager still holds both, so narrowing the advisor did
+    # not drain them from the roles above through the `_VIEWER | {...}` nesting.
+    for permission in (P.SCENARIO_RUN, P.OPTIMIZER_RUN):
+        assert permission in held(PORTFOLIO_MANAGER)
 
 
 # ------------------------------------------- the workstation agent's authority

@@ -3744,6 +3744,85 @@ URL: the twelve `ANALYTICS_READ` sections stay reachable, unchanged, because
 narrowing them is a change to the `VIEWER` role's documented capability set and
 not a consequence of redrawing a screen.
 
+### The advisor product became an authorization boundary
+
+RC12's split was a RENDERING choice: `/models` and `/models/{id}` drew a
+different screen for a viewer, and every analytical screen still answered a
+typed URL with the portfolio manager's own page. That is closed now, and it
+took two changes rather than one because the workspace was riding on five
+different permissions.
+
+**`ANALYTICS_READ` moved from `_VIEWER` to `_MEMBER`.** It gates the manager's
+Risk, Analytics, Benchmarks, Alignment, Projections, Transition and Options
+screens -- at their workspace paths, at their pre-Phase-9 paths, and as the
+JSON siblings that return the same payloads. Moved DOWN rather than deleted,
+because the roles nest by construction (`_MEMBER = _VIEWER | {...}`) and a
+permission removed from the viewer vanishes from every role above it. That
+nesting is the trap in this change: closing the advisor's analytics without
+re-granting one tier up would have silently taken the manager's too, and
+nothing else in the suite compares the two sets.
+
+**`MODEL_WORKSPACE` is new, and exists because no existing permission could do
+the job.** The fourteen `/models/{id}/<section>` routes carried five
+permissions between them: eight `ANALYTICS_READ`, Holdings and Activity
+`PORTFOLIO_READ`, Monitoring `MONITORING_READ`, Reports `REPORT_READ`,
+Scenarios and Strategies their run permissions. Three of those five are ones an
+advisor legitimately holds -- `PORTFOLIO_READ` is the advisor's own model sheet
+and fund drill-down -- so narrowing a role could not close the workspace
+without taking away the product it exists to serve. Twelve moved; one surface,
+one permission.
+
+**Scenarios and Strategies kept their own, deliberately.** They were already
+closed to an advisor, so moving them would have changed nothing about who can
+reach them while splitting "may open the screen" from "may run one" -- a
+bundling this codebase makes on purpose. No role holds `MODEL_WORKSPACE`
+without the run permissions today, so that split would have been invisible
+until somebody added one. A change that buys nothing still costs something.
+
+**Holdings is why this is not cosmetic.** That route renders the BUILDER. A
+viewer could never save from it -- every write is `PORTFOLIO_WRITE` -- but
+could read the model-construction screen by typing its URL, which is exactly
+what the advisor product says they are not for.
+
+**`/models/{id}` is deliberately NOT on the new permission.** It is the one
+route whose rendering varies by role -- cockpit for a manager, model sheet for
+an advisor -- so it cannot carry a permission only one of them holds. The fund
+drill-down stays `PORTFOLIO_READ` for the same reason: it is reached from the
+advisor's own sheet.
+
+**A restriction scoped to `/models/{id}/*` would have been cosmetic**, and the
+review nearly stopped there. Phase 9 kept every pre-Phase-9 URL answering, so
+`/risk`, `/analytics`, `/benchmarks`, `/alignment`, `/projection`,
+`/transition` and `/options` each still render the same screen for a caller
+with no model in scope -- and `/api/portfolios/{id}/risk` and its siblings
+return the same payloads to anything holding the session cookie. An HTML page
+refused with its JSON open is not a restriction. Both close because the
+permission moved, not because anything was special-cased.
+
+The legacy builder paths need no separate treatment: `/portfolios` is a 303 to
+`/models` and `/portfolios/{id}` a 303 into `/models/{id}/holdings`, so the
+redirect lands on the refusal.
+
+**The nav strings moved with the routes.** `WorkspaceItem.needs` is a plain
+string compared against a permission's `.value`, and nothing type-checks it --
+so a route that moved while its rail row did not would draw a link that then
+refuses. All fourteen rows carry `model.workspace`; the Overview row keeps
+`portfolio.read`, matching its route.
+
+What an advisor keeps, and each earns its place: `/models` and `/models/{id}`
+(`PORTFOLIO_READ`), the fund drill-down (`PORTFOLIO_READ`), both Excel
+downloads and the market refresh (`WORKBOOK_EXPORT`), and `REPORT_READ` /
+`MONITORING_READ`, which the firm's role brief grants an advisor and which have
+nothing to do with the model workspace. Measured: a viewer went from 99
+reachable routes to 61, losing 12 workspace sections and 26 legacy/JSON
+analytical routes, and **gaining nothing**.
+
+One consequence worth stating rather than discovering: a VIEWER-owned API key
+scoped `analytics:read` loses the four `/api/v1` analytical routes and the four
+MCP analytics tools, because a key's authority is its scopes intersected with
+its owner's role. That is the documented rule working, not a side effect to fix
+-- a key must not out-reach the person who minted it.
+
 ### One refresh mechanism, and no new privilege
 
 `POST /models/{id}/market-refresh` calls `pipeline.refresh.run` -- the same

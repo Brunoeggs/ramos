@@ -120,6 +120,31 @@ class Permission(str, Enum):
     #: two routes and nothing else, and it is granted to no role -- only to an
     #: API key, whose authority is its scopes intersected with its owner's.
     ENRICHMENT_SYNC = "enrichment.sync"
+
+    #: THE PORTFOLIO MANAGER'S MODEL WORKSPACE: the fourteen sections that hang
+    #: off `/models/{id}/`. Holdings (which is the builder), Stats, Analytics,
+    #: Benchmarks, Risk, Alignment, Projections, Scenarios, Strategies,
+    #: Monitoring, Transition, Reports, Options, Activity.
+    #:
+    #: **Its own permission because those fourteen are one product surface and
+    #: were riding on five different ones.** Eight sat on `ANALYTICS_READ`, but
+    #: Holdings and Activity sat on `PORTFOLIO_READ`, Monitoring on
+    #: `MONITORING_READ` and Reports on `REPORT_READ` -- three permissions an
+    #: advisor genuinely holds and must keep. So no existing permission could
+    #: close the workspace without also taking away something the advisor's own
+    #: job needs, and `PORTFOLIO_READ` in particular is what the advisor's model
+    #: sheet and the fund drill-down are gated on.
+    #:
+    #: Holdings is the sharpest case and the reason this is not cosmetic: that
+    #: route renders the BUILDER. A viewer could not save from it -- every write
+    #: is `PORTFOLIO_WRITE` -- but they could read the model-construction screen
+    #: by typing its URL, which is exactly what the advisor product says they
+    #: are not for.
+    #:
+    #: `/models/{id}` itself is deliberately NOT here. It stays `PORTFOLIO_READ`
+    #: because it is the one route whose rendering differs by role: the cockpit
+    #: for a manager, the read-only model sheet for an advisor.
+    MODEL_WORKSPACE = "model.workspace"
     MONITORING_READ = "monitoring.read"
     MONITORING_WRITE = "monitoring.write"
     TRANSITION_WRITE = "transition.write"
@@ -158,10 +183,27 @@ class Permission(str, Enum):
 #: already had for everyone — a ninety-second per-model cooldown, five minutes
 #: for the batch, a per-run security cap, and a Postgres advisory lock — and it
 #: is the same spend an ordinary member could already trigger.
+#: **`ANALYTICS_READ` WAS HERE AND IS NOT ANY MORE.** An advisor is not a
+#: portfolio manager, and the whole analytical surface -- the Risk screen, the
+#: Analytics screen, Benchmarks, Alignment, Projections, Transition, Options,
+#: every one of their pre-Phase-9 paths, and the JSON siblings that return the
+#: same payloads -- is classified on it. Leaving it here meant the advisor's
+#: simplified product was a matter of which links were drawn: the screens
+#: themselves answered a typed URL exactly as they answer a manager's.
+#:
+#: It moved DOWN to `_MEMBER` rather than being deleted. The roles nest by
+#: construction (`_MEMBER = _VIEWER | {...}`), so a permission removed here
+#: vanishes from every role above it; re-granting it one tier up is what keeps
+#: a manager, an admin and an owner exactly as they were.
+#:
+#: What an advisor keeps is the list below, and each earns its place: the model
+#: sheet and the fund drill-down are `PORTFOLIO_READ`; the Excel download and
+#: the market refresh are `WORKBOOK_EXPORT`; `REPORT_READ` and
+#: `MONITORING_READ` are read capabilities the firm's own role brief gives an
+#: advisor and which have nothing to do with the model workspace.
 _VIEWER: frozenset[Permission] = frozenset(
     {
         Permission.PORTFOLIO_READ,
-        Permission.ANALYTICS_READ,
         Permission.REPORT_READ,
         Permission.MONITORING_READ,
         Permission.WORKBOOK_EXPORT,
@@ -172,6 +214,12 @@ _VIEWER: frozenset[Permission] = frozenset(
 #: Notably absent is anything to do with people or credentials.
 _MEMBER: frozenset[Permission] = _VIEWER | frozenset(
     {
+        # Both of these were reachable by every role before the advisor split
+        # and still are for everybody from a member up. They are named here
+        # rather than in `_VIEWER` because a manager holds them and an advisor
+        # does not -- which is the entire difference between the two products.
+        Permission.ANALYTICS_READ,
+        Permission.MODEL_WORKSPACE,
         Permission.PORTFOLIO_WRITE,
         Permission.INVESTOR_PROFILE_WRITE,
         Permission.SNAPSHOT_CREATE,

@@ -347,10 +347,18 @@ def test_a_viewer_can_read_and_cannot_change(alpha):
     ensure_account(email, role=Role.VIEWER, tenant_slug=alpha.slug)
     with signed_in(email, tenant_slug=alpha.slug) as client:
         assert client.get("/portfolios").status_code == 200
-        assert client.get("/analytics").status_code == 200
         assert client.get(f"/api/portfolios/{alpha.portfolio_id}").status_code == 200
+        # The advisor's own model surface, which is what a viewer is for.
+        assert client.get("/models").status_code == 200
 
-        for path in ("/portfolios/new", "/import", "/strategies"):
+        # `/analytics` was asserted 200 here and is now 403. A viewer is an
+        # ADVISOR, and the portfolio manager's analytical screens are not
+        # theirs -- `ANALYTICS_READ` moved to `_MEMBER`. The distinction this
+        # test exists for is unchanged and is asserted below: a viewer reads
+        # what they are entitled to and writes nothing.
+        for path in (
+            "/portfolios/new", "/import", "/strategies", "/analytics", "/risk"
+        ):
             assert client.get(path, follow_redirects=False).status_code == 403, path
         assert (
             client.post(
