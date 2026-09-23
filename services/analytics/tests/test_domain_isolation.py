@@ -123,6 +123,23 @@ SANCTIONED = {
     # to cross the line to get it.
     "pipeline/funds.py": "reads the ETF contract -- units, buckets -- never the store",
     "api/funds.py": "the drill-down screen; orders the exposure buckets",
+    # The advisor's model sheet, and the same crossing as `pipeline/funds.py`
+    # one line up: it imports `enrichment.etf.is_confirmed_fund` to decide
+    # whether a ticker offers the fund drill-down, and nothing else from the
+    # enrichment package. It reads no stored advisor value directly.
+    #
+    # The Bloomberg columns it DISPLAYS reach it through
+    # `pipeline.export.read`, which is the sanctioned delivery path at the top
+    # of this table -- so the advisor screen and the client workbook resolve
+    # one record set through one crossing, which is the arrangement the
+    # two-domain rule wants. A second resolve here would be a second opinion
+    # about the same twelve fields.
+    #
+    # `advisor/modelsheet.py` is deliberately NOT in this table and must not
+    # need to be: it is pure, and it receives figures rather than fetching
+    # them.
+    "pipeline/advisor.py": "reads the ETF contract for the drill-down gate; "
+                           "its Bloomberg columns come through pipeline/export.py",
 }
 
 

@@ -3375,3 +3375,134 @@ a.chip:focus-visible {
 @media (max-width: 720px) {
   .pick-groups { grid-template-columns: 1fr; }
 }
+
+/* ==========================================================================
+   THE ADVISOR MODEL SHEET
+   --------------------------------------------------------------------------
+   Eighteen columns, which is wider than any other table in this application.
+   The answer is a horizontal scroll with the row's own label pinned, not a
+   narrower table: the column list is the product contract and dropping one to
+   fit is not a layout decision, it is a change to what the screen says.
+
+   Additive and screen-scoped, exactly as `.corr-grid` above is. Everything
+   here is layered onto `d.table()`'s own output through one extra class, so
+   `components.css`'s shared table rules are untouched and `app.js` -- which
+   reads `data-sortable`, `data-filter-for` and `.table-wrap`, and no class on
+   the table -- needs no change.
+   ========================================================================== */
+
+/* The band strip (Description & Allocation / Performance / Risk /
+   Distribution) deliberately does NOT stick. Two stacked sticky header rows
+   need the second one's `top` to equal the first one's rendered height, which
+   is a pixel constant that silently breaks the first time the header font or
+   the row padding moves -- and the failure is two header rows drawn on top of
+   each other. The strip is orientation you read once; the eighteen headings
+   are what you need while scrolling, so those are what stay. */
+.advisor-sheet thead tr:first-child th {
+  position: static;
+  color: var(--faint);
+  background: var(--sunken);
+  border-bottom: 0;
+}
+
+/* Each band, separated from its neighbour so the grouping is visible without
+   a second colour. `:first-child` keeps the leftmost flush with the frame. */
+.advisor-sheet .sheet-band {
+  border-left: var(--hair) solid var(--rule-2);
+  text-align: left;
+}
+
+.advisor-sheet thead tr:first-child th:first-child { border-left: 0; }
+
+/* The ticker column: the row's label, and the one thing that must stay
+   readable at every scroll position. A `<th scope="row">` rather than a
+   `<td>`, so every other cell announces as "STX, Last Price, 92.14" instead
+   of as a loose number -- and so this keys on the attribute, the same way the
+   correlation grid's pinned column does.
+
+   `tbody td`'s padding and rule do not reach a `<th>`, so they are restated
+   here rather than inherited by accident. */
+.advisor-sheet tbody th[scope="row"] {
+  position: sticky;
+  left: 0;
+  z-index: var(--z-sticky);
+  padding: var(--row-pad) var(--cell-x) var(--row-pad) var(--edge-x);
+  border-bottom: var(--hair) solid var(--rule);
+  border-right: var(--hair) solid var(--rule-2);
+  background: var(--surface);
+  text-align: left;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.advisor-sheet tbody tr:last-child th[scope="row"] { border-bottom: 0; }
+
+/* The corner cell. It is sticky on both axes, so it has to outrank both the
+   sticky header row and the sticky column -- otherwise the first heading
+   slides under one of them at the one position where a reader is most likely
+   to be looking for it. */
+.advisor-sheet thead tr:last-child th:first-child {
+  left: 0;
+  z-index: calc(var(--z-sticky) + 2);
+  border-right: var(--hair) solid var(--rule-2);
+}
+
+/* A wide table is read across, so the row under the pointer or the caret
+   needs to be findable. Kept off the pinned cell's own background, which is
+   opaque by necessity. */
+.advisor-sheet tbody tr:hover th[scope="row"],
+.advisor-sheet tbody tr:focus-within th[scope="row"] {
+  background: var(--raised);
+}
+
+/* Names are the one column that may run long, and a fund's registered name
+   runs very long. Bounded rather than wrapped: wrapping one cell makes the
+   whole row two lines tall and costs the scan the table exists for. */
+.advisor-sheet tbody td:nth-child(2) {
+  max-width: 22ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* --------------------------------------------------- provenance and controls */
+
+/* The two freshness claims, side by side and separately labelled. They are
+   never merged: a refreshed price must not vouch for a Bloomberg reference
+   figure the owner last imported six weeks ago. */
+.sheet-prov {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s-2) var(--s-6);
+  margin: 0 0 var(--s-4);
+  font-size: var(--t-data);
+  color: var(--ink-2);
+}
+
+.sheet-prov-k {
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: var(--t-micro);
+  letter-spacing: var(--tr-label);
+  text-transform: uppercase;
+}
+
+.sheet-prov-k::after { content: ":"; }
+
+.sheet-prov-n { color: var(--faint); }
+
+/* Refresh and Download Excel sit in the page head's action row. Forms rather
+   than links because both are POSTs, and `display: contents` keeps the form
+   element from introducing a box the flex row would have to reason about. */
+.sheet-action { display: contents; }
+
+@media (max-width: 720px) {
+  .sheet-prov { gap: var(--s-2); flex-direction: column; }
+  /* The pinned column costs a third of a phone viewport. Below this width the
+     table scrolls as one piece instead, which is the lesser loss: a frozen
+     column that leaves four visible is not a frozen column, it is a
+     two-column table with a scrollbar. */
+  .advisor-sheet tbody th[scope="row"],
+  .advisor-sheet thead tr:last-child th:first-child {
+    position: static;
+  }
+}

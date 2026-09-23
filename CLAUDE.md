@@ -3629,6 +3629,168 @@ Testing: `... pytest services/analytics/tests/test_model_scale.py -q` (~1 s, no
 DB), `... test_model_risk_api.py -q` (~40 s, needs DB).
 
 
+## The advisor sees a different product
+
+Not a phase, and it moves no engine, formula, hash, window, convention or
+methodology. It splits the **Models surface by role**: a portfolio manager's
+experience is untouched, and an advisor -- the `VIEWER` role, and the firm's
+own word for that job -- gets a read-only model-construction sheet instead of
+the cockpit.
+
+| Concern | File |
+|---|---|
+| **The eighteen columns, as data** | `ramos/advisor/modelsheet.py` |
+| Orchestration: one model, read once | `ramos/pipeline/advisor.py` |
+| Both screens, and the Refresh | `ramos/api/advisor.py` |
+| The two branch points | `api/models.py` — `models_index`, `model_overview` |
+| The one new route | `platform/routes.py` — `POST /models/{id}/market-refresh` |
+
+### The rules that matter here
+
+**The eighteen columns are the product contract.** Ticker, Name, GICS Sector,
+GICS Industry, Last Price, Allocation, 12M Target Price, 12M Upside Potential,
+`<year>` Total Return, YTD Total Return, Sharpe Ratio, Market Value, Total
+Shares, Next Pay Date, Annual Yield, Dividend Per Share, Dividend Frequency,
+Projected Annual Income -- in that order, which is the order sheets M1-M5 of
+the firm's own workbook have always shown. Two test modules write the list out
+in full, independently, so one edit cannot move both.
+
+**The historical RCG workbook decided WHAT is shown and supplies no VALUE.**
+It is not a runtime dependency and a test greps the executable source of all
+three modules to keep it that way. Every figure comes from
+`pipeline.export.read` -- the same `Reading` the client Excel workbook is built
+from -- so the screen and the spreadsheet an advisor downloads from it quote
+one reading rather than agreeing by convention.
+
+**`read` is the pure half of the export and the page render calls only that.**
+`read_master_for_export` opens the saved Bloomberg `.xlsx` and
+`refresh_for_export` calls the price vendor; both live one layer up in the
+route handler. A GET that spends the deployment's single shared vendor
+credential is triggerable by a link prefetch, and the middleware does not
+demand a CSRF token on a method it treats as safe.
+
+**The nineteen-row cap is not inherited.** The workbook refuses a twentieth
+holding because the template reserves rows 13-31 and inserting rows would move
+neither the conditional format, the merged disclosure, the drawing anchor nor
+the `SUMPRODUCT` ranges. That refusal is raised in `export.render`, not in
+`export.read`, so an HTML table built from `read` has no such limit and must
+not acquire one.
+
+**Four columns are derived and their definitions are borrowed.** 12M Upside,
+Market Value, Total Shares and Projected Annual Income are the template's own
+formulas -- `IFERROR((I-G)/G,"")`, `F3*H`, `Q/G`, `Q*T` -- which
+`export/formulas.py` evaluates so the file carries its own answers. They are
+reimplemented rather than imported because `formulas.resolve` speaks in cell
+addresses over an OOXML edit list and a web row has no cells; a drift test
+greps `formulas.py` for each formula's text, so the pair cannot come apart
+silently. **One deliberate departure:** `Q31` reads `$I$3` where every other
+row reads `$F$3`. That is a defect in the spreadsheet, faithfully reproduced by
+the exporter because reproducing a client's file is its job. Reproducing a
+cell-reference bug in a new user interface would be inventing a defect.
+
+**`GICS Sector` is not GICS, and the heading is kept anyway.** The value is
+`security.sector_canonical` -- the vendor's taxonomy -- exactly as the client
+workbook's column E has always been, with `export/model.py::_SECTOR_SCHEME`
+recording the mismatch in the template itself. Correcting the heading on one of
+the two surfaces would make the workbook and the screen disagree about a word;
+inventing a GICS sector Ramos does not hold would be worse than naming the one
+it does.
+
+**A missing value is a CELL.** Never a row, never a column, never the page.
+Every field is optional, `d.absent` carries its own reason on a described node,
+and there is no zero anywhere: a blank dividend per share must read as "Ramos
+holds none", not as a security that pays nothing. A weight model has no NAV, so
+Market Value, Total Shares and Projected Annual Income go absent together
+rather than printing three confident zeros.
+
+**A partial weighted sum is refused.** `modelsheet.weighted` returns nothing
+when any value or any weight is missing -- the rule the client workbook already
+enforces through `#N/A` propagating across `SUMPRODUCT`, and the defect the
+comparison sheet shipped once: `0.60` reported confidently on a book with 40%
+of its weight unmeasured.
+
+**The summary withholds four of the workbook's own fields and says so.**
+The **Advisor Fee** (the template's hard-coded 1.49% is the firm's assumption,
+which Ramos neither writes nor can verify) and **Net Distribution** (that same
+fee, subtracted). **Sharpe Ratio** and **R-squared** at the portfolio level,
+because `SUMPRODUCT(N13:N31, H13:H31)` is a weighted average of per-holding
+ratios and *not* the portfolio's ratio -- this codebase reached that conclusion
+already, which is why the export computes `L5` and neither writes nor labels
+it. And **Theta**, which names no measure this application has. **Beta is the
+counter-example and is kept**: beta is linear in the weights, so the weighted
+average and the portfolio figure are one quantity rather than two that look
+alike.
+
+**Drafts are not hidden from an advisor; they are not read.**
+`pipeline.advisor.active_models` filters `portfolio.status` and `is_archived`
+in the database, and `opened_model` refuses anything that query did not return
+-- so the landing page and the detail page derive the offer and the permission
+to open from ONE call, and `?status=draft` names a set that was never read. A
+draft's name and id appear nowhere in the payload.
+
+**The role branch is presentation and authorizes nothing.** Every mutation is
+refused by `platform.routes.ACCESS` and `policy.decide` in the middleware
+before any handler runs, because `_VIEWER` does not hold `PORTFOLIO_WRITE` --
+true whether `api/advisor.py` exists or not. Inverting `is_advisor` would cost
+a product, not a boundary. What the branch buys is that an advisor is not shown
+seven controls that will all refuse them.
+
+**No workspace is entered, so the analytical rail is never drawn.**
+`design.page` builds the fifteen-row nav from `workspace.active()`; the advisor
+sheet simply does not enter one. That is a product decision expressed by
+construction rather than by fifteen conditionals. **What it does not do is
+close the two pre-existing routes** an advisor could already reach by typing a
+URL: the twelve `ANALYTICS_READ` sections stay reachable, unchanged, because
+narrowing them is a change to the `VIEWER` role's documented capability set and
+not a consequence of redrawing a screen.
+
+### One refresh mechanism, and no new privilege
+
+`POST /models/{id}/market-refresh` calls `pipeline.refresh.run` -- the same
+function the PM's topbar control and every Excel download already call. No
+second orchestration, no second cooldown, no second way to spend the one shared
+vendor credential.
+
+It is classified `WORKBOOK_EXPORT` and **that is not a weakening.** A caller
+holding it can already reach `refresh.run` through
+`POST /models/{id}/export.xlsx`; this route reaches the identical function
+under the identical permission, with the same ninety-second cooldown, advisory
+lock and per-run cap, and declines to hand back a file. The justification is
+the export's own and turns on a fact rather than a judgement: every write lands
+in shared market-reference data -- `price_bar`, `corporate_action`, fund
+composition, `security_volatility` -- and none in a `portfolio`, a
+`portfolio_version` or a `position`. `test_advisor_role_models.py` asserts that
+by **counting rows** across a real run rather than by asserting the permission,
+which is what catches a future change that makes this a write route wearing a
+read-sounding name. `/models/{id}/refresh` keeps `PORTFOLIO_WRITE`, untouched.
+
+**And the label says what it refreshes.** `refresh.run` fetches the price
+vendor. It cannot refresh the Bloomberg master -- that is a round trip through
+a Bloomberg workstation and an import classified `TENANT_MANAGE` -- so eight of
+the eighteen columns cannot move when the button is pressed. The sheet states
+two freshness claims separately, `Market data` and `Bloomberg reference data`,
+for the reason `live` became `connected`: a refreshed price must not vouch for
+a reference figure the owner last imported six weeks ago.
+
+**Three outcomes, three appearances, and the middle one is the point.**
+`refresh.run` sets `message` only on its early-return paths, so `PARTIAL` and
+`UPDATED` both arrive with an empty one and the detail lives in `securities`
+and `notes`. A handler reading neither can say only "Refresh partial." --
+under a checkmark. `_refresh_summary` builds the sentence from the run's own
+fields, naming the tickers that failed (capped at eight, then counted), and a
+partial run lands on `refresh_note` rather than `refreshed`. **`UPDATED` joins
+it when it carries notes**, which is wider than it sounds: `status_for`
+returns `UPDATED` for a security whose adjustment basis came back `unknown` --
+correctly, because every price arrived and a basis is a data-quality fact
+rather than a freshness one -- and appends a note saying the model cannot be
+analysed. Delivering that with a checkmark and no words would be the quietest
+failure this screen could produce. The query parameter's NAME carries the
+tone, so a hand-edited URL can change the words and never promote a warning
+into a success.
+
+Testing: `... pytest services/analytics/tests/test_advisor_model_sheet.py -q`
+(~3 s, no DB), `... test_advisor_role_models.py -q` (~90 s, needs DB).
+
 ---
 
 The roadmap is complete through Phase 9, and the cockpit, Stats and the client

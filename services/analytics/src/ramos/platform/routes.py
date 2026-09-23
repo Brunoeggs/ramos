@@ -206,6 +206,40 @@ ACCESS: Mapping[tuple[str, str], RouteAccess] = MappingProxyType(
             note="On-demand vendor refresh for one model's securities. Bounded "
                  "price window, no re-classification, no snapshot invalidated.",
         ),
+        ("POST", "/models/{model_id}/market-refresh"): _perm(
+            # `WORKBOOK_EXPORT`, and this route grants NOTHING a caller
+            # holding it could not already do. It calls `pipeline.refresh.run`
+            # — the identical function `/models/{id}/export.xlsx` below calls
+            # before building a workbook — and then declines to hand back a
+            # file. So the capability is the export route's, minus the
+            # download.
+            #
+            # The reasoning is the export's, one line down, and it turns on a
+            # fact about the flow rather than a judgement about the route:
+            # every write lands in shared market-reference data — `price_bar`,
+            # `corporate_action`, fund composition, `security_volatility` —
+            # and none of it in a `portfolio`, a `portfolio_version` or a
+            # `position`. `test_advisor_role_models.py` asserts that by
+            # counting rows across a real run rather than by asserting the
+            # permission, which is what catches a future change that makes
+            # this a write route wearing a read-sounding name.
+            #
+            # NOT `PORTFOLIO_WRITE`, which is what `/models/{id}/refresh`
+            # above carries. That route stays exactly as it is: widening it
+            # would have handed an advisor the power to rewrite holdings and
+            # weights in order to let them press a button, which is the
+            # bundling `WORKBOOK_EXPORT` was split out to break up.
+            #
+            # A POST, and bounded by the same ninety-second cooldown, advisory
+            # lock and per-run security cap every other caller of
+            # `refresh.run` meets.
+            P.WORKBOOK_EXPORT,
+            csrf=True,
+            note="The advisor sheet's Refresh. Calls the one vendor-refresh "
+                 "orchestration and returns to the sheet; downloads nothing. "
+                 "Writes the data spine and one activity row; touches no "
+                 "portfolio, version or position.",
+        ),
         ("POST", "/models/{model_id}/export.xlsx"): _perm(
             # `WORKBOOK_EXPORT`, and the history of this one line is the whole
             # argument. It began as `REPORT_READ` with a note saying the route

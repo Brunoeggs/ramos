@@ -396,8 +396,25 @@ def models_index(
     analytics module, no data-spine diagnostic: the deeper sections exist precisely
     so this screen does not have to carry them, and a list whose every row is a
     small dashboard is slower to choose from, not faster.
+
+    An ADVISOR gets a different screen entirely -- active models only, no
+    lifecycle tabs and no management controls -- and the branch is here rather
+    than threaded through `_row`, `_actions` and `_tabs` so that nothing below
+    this line changed for a portfolio manager. The imports are local for the
+    same reason `_open`'s is: `api/advisor.py` reads this module's own
+    helpers, and a module-level import either way round is a cycle.
     """
-    require_principal(request)
+    principal = require_principal(request)
+    from ramos.api import advisor as advisor_ui
+
+    if advisor_ui.is_advisor(principal):
+        # The lifecycle query parameters are not merely ignored here -- the
+        # advisor's list is built by `pipeline.advisor.active_models`, whose
+        # `WHERE` excludes drafts and archived models in the DATABASE. So
+        # `?status=draft` does not filter a set that contained them; it names
+        # a set that was never read.
+        return advisor_ui.models_list(request)
+
     if status not in (ACTIVE, DRAFT):
         status = ACTIVE
     include_archived = bool(archived)
@@ -863,6 +880,9 @@ def model_overview(
     assumption: str = Query(default=""),
     metric: str = Query(default=""),
     export_error: str = Query(default=""),
+    refreshed: str = Query(default=""),
+    refresh_note: str = Query(default=""),
+    refresh_error: str = Query(default=""),
 ) -> str:
     """One model, as a cockpit.
 
@@ -872,8 +892,25 @@ def model_overview(
     raising, because they arrive from a hand-editable query string, and neither
     can widen what the caller may see -- the model was resolved through the
     ordinary tenant-scoped connection before either was read.
+
+    An ADVISOR gets the read-only model-construction sheet instead of the
+    cockpit, and does not enter the workspace at all -- so the fifteen-row
+    analytical rail is never drawn for them. `assumption` and `metric` are
+    cockpit selections and mean nothing on that screen; they are not forwarded
+    rather than being accepted and ignored.
     """
-    require_principal(request)
+    principal = require_principal(request)
+    from ramos.api import advisor as advisor_ui
+
+    if advisor_ui.is_advisor(principal):
+        return advisor_ui.model_page(
+            model_id,
+            export_error=export_error,
+            refreshed=refreshed,
+            refresh_note=refresh_note,
+            refresh_error=refresh_error,
+        )
+
     try:
         ws = _open(model_id, "overview")
     except DatabaseNotConfigured as exc:
@@ -1286,6 +1323,26 @@ async def refresh_model(model_id: UUID, request: Request) -> RedirectResponse:
     }
     suffix = wanted if wanted in allowed else ""
     return RedirectResponse(workspace.href(str(model_id), suffix), status_code=303)
+
+
+@router.post("/models/{model_id}/market-refresh")
+def market_refresh(model_id: UUID, request: Request) -> RedirectResponse:
+    """The advisor sheet's Refresh, delegated whole to `api/advisor.py`.
+
+    Registered here because this module owns the `/models/*` prefix and a
+    second router on one prefix is how two routes come to disagree about which
+    one FastAPI matched. It is the only line of the advisor surface that lives
+    in this file, and it adds nothing to the PM path.
+
+    Classified `WORKBOOK_EXPORT` in `platform.routes.ACCESS`, not
+    `PORTFOLIO_WRITE` -- the same permission `export.xlsx` next door carries,
+    and for the same recorded reason: the flow writes shared market-reference
+    data and never a portfolio, a version or a position. See
+    `api/advisor.py`'s module docstring.
+    """
+    from ramos.api import advisor as advisor_ui
+
+    return advisor_ui.refresh(model_id, request)
 
 
 @router.post("/models/{model_id}/export.xlsx")
