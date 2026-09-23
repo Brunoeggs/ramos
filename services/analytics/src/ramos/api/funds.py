@@ -120,19 +120,26 @@ def classification_cell(
     if role:
         return f'<span class="tag role">{d.esc(role)}</span>'
     if model_id is not None and is_confirmed_fund(asset_type):
-        # The visible word is the sector cell's own -- the vendor's sector, or
-        # `unclassified` where it has none -- so the column still says exactly
-        # what it said before. What it gains is the destination.
-        #
         # `sector_word` rather than `sector_cell`: the latter wraps an absent
         # sector in `absent()`, whose visually-hidden sentence would be read as
         # part of THIS link's accessible name. The hidden prefix below replaces
-        # it with something a link can be named by -- otherwise every fund in
-        # the table is a link called "unclassified".
+        # it with something a link can be named by.
+        #
+        # A fund with a vendor sector keeps showing it. A fund WITHOUT one --
+        # which is almost every fund, because the taxonomy classifies issuers
+        # and a fund has none -- now says `Fund` rather than `unclassified`.
+        #
+        # `unclassified` was accurate about `security.sector_canonical` and
+        # useless as a destination: the reader saw a dead word where Ramos in
+        # fact holds the whole Bloomberg composition. `Fund` is what the
+        # security IS, it is the vocabulary the role branch above already uses,
+        # and it names where the link goes. Nothing is invented: no sector is
+        # claimed for EGGQ, and `sector_canonical` is untouched.
+        word = d.sector_word(sector) if d.has_sector(sector) else "Fund"
         return (
             f'<a href="{d.esc(href(model_id, ticker))}">'
             f'<span class="u-sr">Fund detail for {d.esc(ticker.upper())}: </span>'
-            f"{d.sector_word(sector)}</a>"
+            f"{word}</a>"
         )
     return d.sector_cell(sector)
 
@@ -248,6 +255,51 @@ def _what_it_is(detail: dict[str, Any]) -> str:
     )
 
 
+def _constituent_sector(holding: dict) -> str:
+    """One constituent's classification: GICS, else BICS, else a stated gap.
+
+    **GICS first, and BICS named when it answers.** GICS is the primary equity
+    taxonomy and the one the client workbook's own column uses, so it wins
+    wherever Bloomberg supplies it. BICS is a DIFFERENT taxonomy sitting beside
+    it, and the fallback exists for the case that made it necessary: a
+    Treasury-bill fund's constituents have no equity sector at all, and
+    Bloomberg answers `Government` on BICS for twenty-three of CLIP's
+    twenty-five rows. Reporting those as unclassified would call a correct
+    import a failed one.
+
+    Which taxonomy answered is SAID, not hidden. A column that silently holds
+    GICS on some rows and BICS on others is a column nobody can aggregate --
+    which is exactly why `Constituent.sector` still refuses to fall through to
+    BICS for the look-through. This is presentation, and it labels itself.
+
+    Neither: an explicit gap. A constituent Bloomberg classified nowhere is a
+    real state and has to read as one rather than vanish.
+    """
+    def _word(key: str) -> str:
+        # `str()` before `.strip()`. Every real path funnels through
+        # `etf._clean`, which yields `str | None` -- but this renders vendor
+        # data on a client-facing screen, and a number arriving here would
+        # raise `AttributeError` and blank the whole fund page rather than one
+        # cell. Coercing costs nothing and removes the class.
+        value = holding.get(key)
+        return "" if value is None else str(value).strip()
+
+    gics = _word("gics_sector")
+    if gics:
+        return d.esc(gics)
+    bics = _word("bics_sector")
+    if bics:
+        return (
+            f'<span title="Bloomberg BICS, not GICS">{d.esc(bics)}</span>'
+            '<span class="u-sr"> (BICS classification)</span>'
+        )
+    return d.absent(
+        "Bloomberg published neither a GICS nor a BICS classification for "
+        "this constituent.",
+        word="unclassified",
+    )
+
+
 def _composition(detail: dict[str, Any]) -> str:
     holdings = detail["top_holdings"]
     if not holdings:
@@ -257,8 +309,8 @@ def _composition(detail: dict[str, Any]) -> str:
         )
 
     head = (
-        "<tr><th>Holding</th><th>Identifier</th><th>Exposure</th>"
-        "<th>Maturity</th><th class='num'>Weight</th></tr>"
+        "<tr><th>Holding</th><th>Identifier</th><th>Sector</th>"
+        "<th>Exposure</th><th>Maturity</th><th class='num'>Weight</th></tr>"
     )
     rows = ""
     for holding in holdings:
@@ -271,6 +323,7 @@ def _composition(detail: dict[str, Any]) -> str:
         rows += (
             f"<tr><td>{d.esc(holding['name'] or holding['key'])}</td>"
             f"<td class='mono'>{d.esc(identifier)}</td>"
+            f"<td>{_constituent_sector(holding)}</td>"
             f"<td>{d.esc(holding['exposure'])}</td>"
             f"<td>{maturity}</td>"
             f"<td class='num'>{d.pct(holding['weight'], 2)}</td></tr>"

@@ -212,6 +212,12 @@ def fund_detail(
                 "maturity": r.maturity,
                 "exposure": r.exposure.value,
                 "gics_sector": r.gics_sector,
+                # BICS travels BESIDE gics, never merged into it. The detail
+                # screen falls back to it for a constituent Bloomberg gives no
+                # GICS -- a Treasury bill has no equity sector and BICS says
+                # `Government` -- and a reader must be able to tell which
+                # taxonomy answered.
+                "bics_sector": r.bics_sector,
                 "country": r.country,
             }
             for r in etf.top_holdings(rows, limit)

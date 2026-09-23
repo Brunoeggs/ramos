@@ -141,8 +141,13 @@ def test_a_confirmed_etf_with_no_role_still_links_into_the_fund():
     """
     cell = _cell(ticker="ZZFUND", role=None, sector="Unclassified", asset_type="etf")
     assert _links_to(cell, "ZZFUND"), cell
-    # And it still says what it always said.
-    assert "unclassified" in cell.lower()
+    # SUPERSEDED: this used to require the visible word to stay
+    # `unclassified`. A fund has no issuer, so that word was accurate about
+    # `sector_canonical` and useless as a destination -- the reader saw a dead
+    # word where Ramos holds the whole Bloomberg composition. The cell now
+    # says what the security IS.
+    assert ">Fund</a>" in cell, cell
+    assert "unclassified" not in cell.lower()
 
 
 def test_a_confirmed_fund_with_no_role_links_too():
@@ -242,9 +247,12 @@ def test_the_link_is_named_by_its_destination_and_not_by_the_word_unclassified()
     """
     cell = _cell(ticker="ZZFUND")
     assert '<span class="u-sr">Fund detail for ZZFUND: </span>' in cell
-    # Accessible name = hidden prefix + visible word, in document order.
+    # Accessible name = hidden prefix + visible word, in document order. The
+    # visible word is now `Fund` rather than `unclassified`; the prefix is
+    # what stops every fund in the column sharing one accessible name, and
+    # that is unchanged.
     text = re.sub(r"<[^>]+>", "", cell)
-    assert text == "Fund detail for ZZFUND: unclassified"
+    assert text == "Fund detail for ZZFUND: Fund"
 
 
 def test_the_gap_explanation_does_not_leak_into_the_links_name():

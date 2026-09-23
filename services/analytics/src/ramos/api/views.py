@@ -19,6 +19,7 @@ count in your head.
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 from uuid import UUID
 
@@ -26,6 +27,8 @@ from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
 from ramos.api import design as d
+from ramos.api import funds as funds_ui
+from ramos.api import workspace
 from ramos.pipeline import enrichment as enrichment_pipeline
 from ramos.api.design import esc, icon
 from ramos.db import portfolios as store
@@ -46,6 +49,8 @@ from ramos.portfolio import (
     parse_holdings,
     to_holdings,
 )
+
+log = logging.getLogger(__name__)
 
 router = APIRouter(tags=["screens"])
 
@@ -273,7 +278,63 @@ def _onboard_prompt(view: PortfolioView) -> str:
     )
 
 
-def _holdings_editor(view: PortfolioView, *, extra_rows: int = 0) -> str:
+def _classification(facts: Any, linkable: frozenset[str]) -> str:
+    """The Sector cell, and for a fund the way into its composition.
+
+    **This column used to call `d.sector_cell` directly**, so a fund rendered
+    as the marked gap `unclassified` -- correct about `sector_canonical`, and a
+    dead end. A fund has no issuer, so the vendor taxonomy has no sector for
+    it; the thing Ramos actually knows about EGGQ is its Bloomberg composition,
+    and the fund-detail screen that shows it was unreachable from the table
+    that named it. `api/analytics.py` had been routed through
+    `classification_cell` for exactly this reason since RC7; the Holdings tab
+    was not, and it is the screen people open first.
+
+    The model comes from the ambient workspace rather than a parameter: this
+    builder also renders outside one -- the legacy `/portfolios/{id}` path and
+    a brand-new draft -- and there the destination does not exist, so the cell
+    correctly stays plain text. A href nobody can follow is worse than none.
+
+    No role lookup here, deliberately. The Analytics screen passes the firm's
+    product labels because it already holds them; adding a per-render query to
+    an editable form-grid would buy a word and cost a round trip on every
+    keystroke-driven re-render.
+    """
+    if not facts.known:
+        return d.DASH
+    # CLICKABLE IFF RESOLVABLE. A confirmed fund is not enough: the drill-down
+    # authorizes on a persisted position of the CURRENT version, so a ticker
+    # typed into the builder and not yet saved -- or one held by an older
+    # version -- would answer 404. `linkable` is that same set, so the offer
+    # and the refusal cannot disagree. Offering navigation the destination
+    # will not honour is worse than plain text.
+    ws = workspace.active() if facts.ticker.upper() in linkable else None
+    try:
+        return funds_ui.classification_cell(
+            facts.ticker,
+            role=None,
+            sector=facts.sector,
+            model_id=ws.model_id if ws is not None else None,
+            asset_type=facts.asset_type,
+        )
+    except Exception:  # noqa: BLE001
+        # ONE CELL, NEVER THE TABLE. `enrichment/etf.py::_asset_kind` already
+        # makes this point about itself: a type error raised while rendering a
+        # holdings table takes out the whole screen rather than one cell, and
+        # the Holdings tab is the only route into a model. The line this
+        # replaced could not raise; this one reaches four functions, so the
+        # margin that made it safe has to be restored explicitly rather than
+        # inferred from today's type contracts.
+        log.exception("holdings: classification cell failed for %s", facts.ticker)
+        return d.sector_cell(facts.sector)
+
+
+def _holdings_editor(
+    view: PortfolioView,
+    *,
+    extra_rows: int = 0,
+    linkable: frozenset[str] = frozenset(),
+) -> str:
     """The holdings table, which is also the form.
 
     Editable cells and resolved facts in one grid rather than a form beside a
@@ -317,7 +378,7 @@ def _holdings_editor(view: PortfolioView, *, extra_rows: int = 0) -> str:
             f' value="{ticker_value}" list="tickers" aria-label="ticker"'
             f' autocapitalize="characters" spellcheck="false"{invalid}{title_attr}></td>'
             f'<td class="name" data-resolved>{esc(facts.name or d.DASH)}</td>'
-            f'<td data-resolved>{d.sector_cell(facts.sector) if facts.known else d.DASH}</td>'
+            f"<td data-resolved>{_classification(facts, linkable)}</td>"
             f'<td><select name="side" aria-label="side for {ticker_value}">'
             f'<option value="long"{"" if h.is_short else " selected"}>long</option>'
             f'<option value="short"{" selected" if h.is_short else ""}>short</option>'
@@ -500,6 +561,33 @@ def portfolios_index(archived: bool = False) -> RedirectResponse:
 # -------------------------------------------------------------- builder screen
 
 
+def _linkable_tickers(portfolio_id: Any, conn: Any = None) -> frozenset[str]:
+    """Which tickers on this screen may offer a fund-detail link.
+
+    Empty for a brand-new draft, which has no portfolio and therefore no
+    destination. Empty too if the read fails: the builder must render, and the
+    honest degradation is plain text rather than a link nobody can follow.
+    """
+    if portfolio_id is None:
+        return frozenset()
+    try:
+        # REUSE the caller's connection where there is one. `save_portfolio`
+        # renders this builder from inside its own open transaction, and
+        # opening a second connection there put two live psycopg connections on
+        # one request. Harmless today -- there is no pool and the inner read
+        # takes no locks -- but it is exactly the shape the deployment notes
+        # warn about for the day a transaction-pooling proxy appears, and the
+        # connection was already in scope.
+        if conn is not None:
+            return frozenset(store.current_position_tickers(conn, portfolio_id))
+        with _conn() as fresh:
+            return frozenset(store.current_position_tickers(fresh, portfolio_id))
+    except Exception:  # noqa: BLE001
+        log.exception("holdings: could not resolve linkable tickers for %s",
+                      portfolio_id)
+        return frozenset()
+
+
 def _render_builder(
     view: PortfolioView,
     *,
@@ -508,9 +596,13 @@ def _render_builder(
     versions: list[dict] | None = None,
     extra_rows: int = 1,
     flash: str = "",
+    conn: Any = None,
 ) -> str:
     draft = view.draft
     is_new = portfolio_id is None
+    # Resolved ONCE per render, not per row. One indexed query; the alternative
+    # is a lookup per holding on a screen that re-renders on every save.
+    linkable = _linkable_tickers(portfolio_id, conn)
     action = f"/portfolios/{portfolio_id}" if portfolio_id else "/portfolios/new"
     name = draft.name or "New portfolio"
 
@@ -603,7 +695,7 @@ def _render_builder(
     <span class="meta">{len(view.holdings)} holdings &middot;
       gross {_pct(view.gross_exposure, 1)}</span></div>
   {_weight_meter(view)}
-  <div style="margin:var(--s-3) 0">{_holdings_editor(view, extra_rows=extra_rows)}</div>
+  <div style="margin:var(--s-3) 0">{_holdings_editor(view, extra_rows=extra_rows, linkable=linkable)}</div>
   <div class="actions">
     <button type="submit" class="btn" name="action" value="add">
       {icon("plus")}<span>Add row</span></button>
@@ -793,6 +885,10 @@ async def save_portfolio(
                             portfolio_id=portfolio_id,
                             versions=versions,
                             flash=str(exc),
+                            # This branch renders from INSIDE the open
+                            # transaction above; handing the connection over
+                            # keeps it to one per request.
+                            conn=conn,
                         )
                     )
                 enrichment_pipeline.schedule_sync(background)

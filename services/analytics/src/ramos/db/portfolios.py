@@ -756,3 +756,37 @@ def names_for(conn: Any, portfolio_ids: Sequence[str]) -> dict[str, str]:
         "SELECT id, name FROM portfolio WHERE id = ANY(%s::uuid[])", (wanted,)
     ).fetchall()
     return {str(r[0]): str(r[1]) for r in rows}
+
+
+def current_position_tickers(conn: Any, portfolio_id: Any) -> set[str]:
+    """Tickers held by a portfolio's CURRENT version, upper-cased.
+
+    **The same join `pipeline.funds._holds` authorizes with**, batched. That is
+    the point of it: the Holdings tab offers a fund-detail link, and the
+    drill-down refuses anything this set does not contain. Deriving the offer
+    from a different definition of "held" is how a screen comes to promise a
+    destination that answers 404 -- a ticker typed into the builder and not yet
+    saved resolves to a real security and is not a position.
+
+    The CURRENT version specifically, not the one being viewed. A fund that was
+    in version 3 and is not in version 5 cannot be drilled into either, and
+    `_holds` is what decides that.
+
+    Tenant scope comes from row-level security on `portfolio`, so a portfolio
+    in another workspace yields the empty set rather than raising -- the same
+    thing "no such portfolio" means everywhere else in this module.
+    """
+    if not portfolio_id:
+        return set()
+    rows = conn.execute(
+        """
+        SELECT s.ticker
+        FROM portfolio p
+        JOIN portfolio_version pv ON pv.portfolio_id = p.id AND pv.is_current
+        JOIN position po ON po.portfolio_version_id = pv.id
+        JOIN security s ON s.id = po.security_id
+        WHERE p.id = %s
+        """,
+        (str(portfolio_id),),
+    ).fetchall()
+    return {str(r[0]).upper() for r in rows}
