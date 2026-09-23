@@ -438,6 +438,54 @@ def test_every_workspace_section_carries_the_workspace_permission():
         assert rule.permission is expected, f"{section} is on {rule.permission}"
 
 
+#: Each workspace section beside the pre-Phase-9 path that renders the same
+#: screen without a model in scope.
+#:
+#: Two sections are absent and both deliberately. `holdings` delegates to
+#: `/portfolios/{id}`, which is a 303 INTO the wrapper rather than a second
+#: renderer -- comparing them would assert a route against itself. `stats`
+#: has no legacy path at all: it was built after Phase 9 and has only ever
+#: existed inside a workspace.
+DELEGATES = {
+    "analytics": "/analytics",
+    "benchmarks": "/benchmarks",
+    "risk": "/risk",
+    "options": "/options",
+    "alignment": "/alignment",
+    "scenarios": "/scenarios",
+    "projection": "/projection",
+    "strategies": "/strategies",
+    "monitoring": "/monitoring",
+    "transition": "/transition",
+    "reports": "/reports",
+    "activity": "/activity",
+}
+
+
+@pytest.mark.parametrize("section,delegate", sorted(DELEGATES.items()))
+def test_no_wrapper_is_weaker_than_the_screen_it_delegates_to(section, delegate):
+    """**THE PROPERTY THE FULL SUITE CAUGHT AND THE TARGETED RUN DID NOT.**
+
+    `test_stats_api.py` pinned the stats wrapper to `ANALYTICS_READ` by
+    literal, and moving the workspace onto `MODEL_WORKSPACE` broke it. The
+    literal was never what mattered: a wrapper must not open a screen the
+    caller's own path would refuse, or the workspace becomes a way around the
+    permission on the screen itself.
+
+    Asserted here for every section over every role, so the next permission
+    move fails in the file that owns this decision rather than in a screen
+    test three directories away.
+    """
+    wrapper = ACCESS[("GET", f"/models/{{model_id}}/{section}")].permission
+    target = ACCESS[("GET", delegate)].permission
+    for role in Role:
+        held = permissions_for(role)
+        if wrapper in held:
+            assert target in held, (
+                f"{role.value} opens /models/id/{section} but not {delegate}"
+            )
+
+
 def test_the_two_run_gated_sections_were_not_re_permissioned():
     """**A CHANGE THAT BUYS NOTHING STILL COSTS SOMETHING.**
 

@@ -300,12 +300,34 @@ def test_stats_is_a_declared_workspace_destination():
     assert item.label == "Stats"
 
 
-def test_the_route_is_classified_with_the_permission_its_delegate_needs():
-    from ramos.platform.routes import ACCESS
-    from ramos.platform.types import Permission
+def test_the_route_is_classified_no_weaker_than_its_delegate():
+    """The workspace wrapper must not open a screen its own path would refuse.
 
-    entry = ACCESS[("GET", "/models/{model_id}/stats")]
-    assert entry.permission is Permission.ANALYTICS_READ
+    This asserted `is Permission.ANALYTICS_READ` on the wrapper. That literal
+    stopped being true when the fourteen workspace sections moved to
+    `MODEL_WORKSPACE` -- one permission for one product surface, so an advisor
+    could no longer reach the portfolio manager's workspace by typing a URL --
+    while `/stats`, the pre-Phase-9 path this wrapper delegates to, kept
+    `ANALYTICS_READ`.
+
+    The literal was never the property worth pinning. Stats has no
+    pre-Phase-9 path of its own -- it was built after the workspace existed
+    and has only ever lived inside one -- so what matters is that nobody
+    opens it who could not read the analytics it is assembled from. Asserted
+    over every role, so it survives either permission moving again.
+    """
+    from ramos.platform.routes import ACCESS
+    from ramos.platform.types import Permission, Role, permissions_for
+
+    wrapper = ACCESS[("GET", "/models/{model_id}/stats")].permission
+    assert wrapper is Permission.MODEL_WORKSPACE
+    for role in Role:
+        held = permissions_for(role)
+        if wrapper in held:
+            assert Permission.ANALYTICS_READ in held, (
+                f"{role.value} opens the stats workspace without analytics"
+            )
+
     write = ACCESS[("POST", "/models/{model_id}/refresh")]
     assert write.permission is Permission.PORTFOLIO_WRITE
     assert write.csrf is True
