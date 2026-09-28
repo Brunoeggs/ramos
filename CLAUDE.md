@@ -3845,8 +3845,8 @@ read-sounding name. `/models/{id}/refresh` keeps `PORTFOLIO_WRITE`, untouched.
 
 **And the label says what it refreshes.** `refresh.run` fetches the price
 vendor. It cannot refresh the Bloomberg master -- that is a round trip through
-a Bloomberg workstation and an import classified `TENANT_MANAGE` -- so eight of
-the eighteen columns cannot move when the button is pressed. The sheet states
+a Bloomberg workstation and an import classified `TENANT_MANAGE` -- so eleven of
+the twenty-one columns cannot move when the button is pressed. The sheet states
 two freshness claims separately, `Market data` and `Bloomberg reference data`,
 for the reason `live` became `connected`: a refreshed price must not vouch for
 a reference figure the owner last imported six weeks ago.
@@ -3866,6 +3866,165 @@ analysed. Delivering that with a checkmark and no words would be the quietest
 failure this screen could produce. The query parameter's NAME carries the
 tone, so a hand-edited URL can change the words and never promote a warning
 into a success.
+
+### The sheet became a calculator, and grew a risk block
+
+Twenty-one columns now, not eighteen. **Beta, Standard Deviation and R-Squared
+join Sharpe Ratio in the Risk band**, and adding them was a rendering change
+with no new data path: `pipeline.export.read` has populated all four on
+`export.model.Holding` since the client workbook existed, through the one
+`BLOOMBERG_BACKED` mapping. The advisor sheet was simply not drawing three of
+them. Bands are 6 / 4 / 4 / 7, computed from `COLUMNS` so they cannot claim a
+span the column list does not support.
+
+| column | master | mnemonic | stored as | rendered |
+|---|---|---|---|---|
+| Beta | M | `BETA_RAW_OVERRIDABLE` vs SPX, daily, trailing 1y | ratio | `d.ratio` |
+| Standard Deviation | O | `RK162` falling back to `RK002`, **both `/100`** | FRACTION | `d.pct` |
+| R-Squared | P | `RK398`, **not divided** | fraction in [0,1] | `d.ratio` |
+| Sharpe Ratio | N | `SHARPE_RATIO(range(-1y,0d))` | ratio | `d.ratio` |
+
+**Standard Deviation is the one that could go wrong silently.** The master's
+formula divides by a hundred on both branches, so 18.4% is stored as `0.184`
+and the template formats it `0.00%`. Rendered with `d.ratio` it reads `0.18`
+under a heading everybody takes for a percentage — numerically defensible,
+and wrong by a factor of a hundred to the person reading it. R-Squared is the
+mirror image: also a fraction, but the master formats it `#,##0.0000`, so the
+screen follows the workbook and shows `0.6500`.
+
+### Two inputs, and they edit nothing
+
+Investment Amount and Advisor Fee are the only typeable things on the page.
+They are query parameters on a GET form, so the sheet recomputes server-side
+with scripting off, an illustration is a link somebody can send, and nothing
+reaches a writer. `static/js/advisor.js` repaints the dependent cells as the
+advisor types; the button stays a real submit.
+
+```
+market_value            = investment x allocation          Q = F3*H
+total_shares            = market_value / last_price        R = Q/G
+projected_annual_income = market_value x annual_yield      W = Q*T
+estimated_annual_income = SUM(projected)                   Q3
+estimated_monthly       = annual / 12                      Q5
+average_dividend_yield  = annual / investment              Q7
+advisor_fee_monthly     = (fee / 12) x investment          U5
+net_distribution        = estimated_monthly - fee_monthly  U7 = Q5-U5
+```
+
+**`U5` divides before it multiplies** and the implementation does the same.
+The two orders differ only in the last bits of a float, which is the kind of
+difference that becomes a penny nobody can account for when one surface rounds
+up and the other down.
+
+**An absent income makes Net Distribution absent, never minus the fee.** `U7`
+is a subtraction and `#N/A` propagates through one; telling a client their
+distribution is negative when the truth is that Ramos could not total the
+income would be the worst single sentence this screen can produce.
+
+**The allocation never moves.** A scenario changes what the book would be
+worth, never how it is divided, and nothing on the page can alter a weight, a
+price or a Bloomberg figure. The table carries no `<input>` at all — asserted,
+because an editable cell there is the first step towards the sheet looking
+like the builder.
+
+### Where the fee default comes from
+
+There is **no application-level advisor fee anywhere in this system** — no
+setting, no column, no configuration key. That was searched for before
+`TEMPLATE_ADVISOR_FEE` was written, and finding nothing is why the constant
+carries a paragraph instead of a bare number: it is the literal in cell `U3`
+of the shipped `template.xlsx`, a value with no formula behind it, the firm's
+own assumption. A test reads `U3` out of the template and asserts it equals
+the constant, so the two cannot drift.
+
+**RC13 withheld the fee and the reversal is deliberate.** The old argument was
+that quoting the workbook's 1.49% would turn something somebody typed into
+Excel into a figure the application appears to stand behind. That was right
+about QUOTING it, and is answered by making it an INPUT: a number the advisor
+enters in front of a client is theirs, and the control says "starting point,
+not a Ramos figure" until they change it.
+
+**Portfolio Sharpe and R-squared are still withheld**, and now for a reason
+the reader can see: both are per-holding columns, and a weighted average of
+per-holding ratios is not the portfolio's ratio. Beta stays in the summary
+because beta is linear in the weights.
+
+### The download does not follow the illustration, and says so
+
+`pipeline.export.export` builds the workbook from the model's own NAV and
+leaves `U3` where it is. So an advisor who has typed an illustration and then
+presses Download Excel gets a file about the MODEL. That is the existing
+architecture's own answer — `export()`'s docstring already says the workbook
+and the screen are not claimed to agree and that each says what it is — and
+what was missing was the screen saying it. One sentence appears beside the
+button, and only while a scenario is in force.
+
+Making the workbook follow would mean writing `U3`, threading an amount
+through a `read`/`build`/`export` chain that `pipeline.batch` also calls for
+every active model at once, and adding a third `nav_source` beyond `measured`
+and `assumed`. That is a change to the shared client-workbook pipeline, not a
+web-sheet improvement, and it was reported rather than attempted.
+
+### The fund link moved from the ticker to the sector
+
+RC13 made the TICKER the way into a fund's composition. The rule was right and
+the cell was wrong: a ticker is an identifier, so the one column a reader
+scans to find a row was also the one that took them off the page, and it sat
+in the pinned column under the pointer on every sideways scroll.
+
+It is the GICS Sector cell now, rendered by `funds_ui.classification_cell` —
+the same helper the portfolio manager's Holdings tab uses, so the two screens
+cannot drift into two answers about one security. A fund with no vendor sector
+reads `Fund`; an ordinary security shows its sector and is not a link.
+**CLICKABLE IFF RESOLVABLE is unchanged**: `model_id` is passed only when the
+security is a confirmed fund AND a position on the current version, which is
+what `pipeline.funds._holds` authorizes the destination on. The drill-down
+rechecks all of it server-side, and one cell failing costs that cell and not
+the table.
+
+Nothing about the route, the pipeline, the authorization, `holding_uid`,
+`preferred_snapshot` or the GICS/BICS fallback changed — all of that lives on
+the destination screen, reached only after the navigation lands.
+
+### Four sections, tinted
+
+`ColumnSpec.group` now reaches every body cell as `sec-description`,
+`sec-performance`, `sec-risk` or `sec-distribution`, and `screens.css` mixes
+each toward `--surface` at 6% in light and 9% in dark — a shade rather than a
+colour. Built with `color-mix` inline rather than as tokens, because a token
+must be declared in `:root` and in both dark blocks and
+`test_both_themes_define_every_token` rightly fails one that is not.
+
+Three things the tint had to not break. **The pinned ticker column keeps its
+opaque `--surface`**, or the columns it is meant to cover scroll visibly
+underneath it. **Hover is an inset shadow, not a background**, because a
+background would erase the section colour on the one row a reader is
+studying. And below 720px the tints are dropped entirely: four shades in a
+narrow viewport read as stripes.
+
+### What the advisor stopped seeing
+
+The implementation commentary. `pipeline.export.read` appends eleven kinds of
+sentence to `workbook.warnings` — which mnemonics back which columns, that
+`DVD_PAY_DT` is a most-recently-declared date rather than a forward schedule,
+when somebody last opened the master on a Bloomberg machine, that a refresh
+did not complete. Every one is true and every one is provenance for whoever
+builds and audits the export. An advisor sits beside a client with this page
+open.
+
+**Nothing is deleted.** The sentences are still generated, still carried on
+`Sheet.warnings`, still written onto the workbook's `Export Details` tab and
+still shown to a portfolio manager. Only this screen stops printing them. The
+"Not shown, and why" paragraph went with them, and `WITHHELD` was removed
+rather than left unused.
+
+What the advisor keeps is the part about the DATA rather than the plumbing:
+the two dated freshness claims, and a marked gap on every cell the master does
+not hold, each carrying its own reason.
+
+Testing: `... pytest services/analytics/tests/test_advisor_scenario.py -q`
+(~4 s, no DB; the client/server equivalence cases need `node` and skip
+without it).
 
 Testing: `... pytest services/analytics/tests/test_advisor_model_sheet.py -q`
 (~3 s, no DB), `... test_advisor_role_models.py -q` (~90 s, needs DB).

@@ -61,8 +61,8 @@ WHAT REFRESH DOES NOT DO, SAID ON THE SCREEN
 `pipeline.refresh.run` fetches the PRICE vendor. It does not and cannot
 refresh the Bloomberg master: that is a round trip through a Bloomberg
 workstation and an import classified `TENANT_MANAGE`, which an advisor does
-not hold and must not. So eight of the eighteen columns cannot move when this
-button is pressed, and the page says which freshness claim is which rather
+not hold and must not. So eleven of the twenty-one columns cannot move when
+this button is pressed, and the page says which claim is which rather
 than letting a refreshed price vouch for a six-week-old reference figure. A
 control that promised otherwise would be the one dishonesty this screen
 exists to avoid.
@@ -248,7 +248,9 @@ def _cell(row: modelsheet.Row, spec: modelsheet.ColumnSpec, model_id: str) -> st
     "Ramos does not hold one", never as a security that pays nothing.
     """
     if spec.kind is modelsheet.Kind.TICKER:
-        return _ticker(row, model_id)
+        return _ticker(row)
+    if spec.field == "sector":
+        return _sector(row, model_id)
 
     value = getattr(row, spec.field, None)
     if value is None:
@@ -272,28 +274,60 @@ def _cell(row: modelsheet.Row, spec: modelsheet.ColumnSpec, model_id: str) -> st
     return esc(value)
 
 
-def _ticker(row: modelsheet.Row, model_id: str) -> str:
-    """The ticker, and for a fund the way into its composition.
+def _ticker(row: modelsheet.Row) -> str:
+    """The ticker, as plain text. It is the row's label and nothing else.
 
-    CLICKABLE IFF RESOLVABLE -- the RC11 rule, unchanged and re-used rather
-    than re-derived. `row.opens_composition` is true only for a security
-    something authoritative has typed AS a fund which is also a position on
-    this model's CURRENT version, which is exactly what
-    `pipeline.funds._holds` authorizes the destination on. A cell that
-    knowingly links to a 404 is worse than plain text: the reader cannot tell
-    a missing destination from a broken one.
-
-    The drill-down rechecks all of it server-side. This offers navigation; it
-    grants nothing.
+    **IT USED TO BE THE FUND LINK AND DELIBERATELY IS NOT ANY MORE.** A
+    ticker is an identifier: making the identifier the navigation meant the
+    one column a reader scans to FIND a row was also the one that moved them
+    off the page, and it put the link in the sticky column where it sat under
+    the pointer on every horizontal scroll. The entry point moved one column
+    over to GICS Sector, which is the cell that actually has something to say
+    about a fund -- see `_sector`.
     """
-    word = f'<span class="tick">{esc(row.ticker)}</span>'
-    if not row.opens_composition:
-        return word
-    return (
-        f'<a href="{esc(funds_ui.href(model_id, row.ticker))}">'
-        f'<span class="u-sr">Fund detail for {esc(row.ticker)}: </span>'
-        f"{word}</a>"
-    )
+    return f'<span class="tick">{esc(row.ticker)}</span>'
+
+
+def _sector(row: modelsheet.Row, model_id: str) -> str:
+    """The sector, and for a fund the way into its composition.
+
+    THE SAME RENDERER THE PORTFOLIO MANAGER'S HOLDINGS TAB USES.
+    `funds_ui.classification_cell` already decides this exact question --
+    an ordinary security shows its sector, a confirmed fund with no vendor
+    sector says `Fund` and links, a fund that does carry one shows it and
+    links -- so calling it is what keeps the two screens from drifting into
+    two answers about one security. A fund's `sector_canonical` is
+    `Unclassified` almost by definition, since the vendor taxonomy classifies
+    issuers and a fund has none, so in practice an ETF reads `Fund`.
+
+    CLICKABLE IFF RESOLVABLE, unchanged from RC11. `model_id` is passed only
+    when `row.opens_composition` is true -- a security something authoritative
+    typed AS a fund which is also a position on this model's CURRENT version,
+    which is exactly what `pipeline.funds._holds` authorizes the destination
+    on. Without a model id `classification_cell` cannot build a href, so the
+    gate and the refusal are one decision. The drill-down rechecks all of it
+    server-side; this offers navigation and grants nothing.
+
+    ONE CELL, NEVER THE TABLE. `classification_cell` reaches four functions,
+    and the guard is the same one `api/views.py::_classification` carries for
+    the same call on the same grounds.
+    """
+    try:
+        return funds_ui.classification_cell(
+            row.ticker,
+            # No role lookup. The firm's product label -- `High Growth` --
+            # is not a sector, and this column's heading says GICS Sector.
+            # The PM's Holdings tab passes `None` here for its own reasons;
+            # this screen passes it because putting a marketing word under a
+            # taxonomy heading is the confusion the column exists to avoid.
+            role=None,
+            sector=row.sector,
+            model_id=model_id if row.opens_composition else None,
+            asset_type=row.asset_type,
+        )
+    except Exception:  # noqa: BLE001
+        log.exception("advisor: sector cell failed for %s", row.ticker)
+        return d.sector_cell(row.sector)
 
 
 _NUMERIC = frozenset(
@@ -307,26 +341,79 @@ _NUMERIC = frozenset(
 )
 
 
-def _num_class(spec: modelsheet.ColumnSpec) -> str:
-    """` class="num"` for a numeric column, and nothing for the rest.
+#: The three columns the live calculator repaints, and the attribute each
+#: carries so the script can find it without reading a class or a position.
+#: A class is styling and a column index is a contract nobody declared; a
+#: `data-` attribute is the only one of the three that says what the cell IS.
+_HOOKS = {
+    "market_value": "data-market-value",
+    "total_shares": "data-total-shares",
+    "projected_annual_income": "data-projected-income",
+}
 
-    `.num` is `components.css`'s own right-aligned mono treatment. Written
-    through a helper because the alternative is a conditional carrying escaped
-    quotes inside an f-string expression, which is a `SyntaxError` on the 3.11
-    this project declares as its minimum and silently fine on a newer
+
+def _hook(spec: modelsheet.ColumnSpec) -> str:
+    """The calculator's handle on a cell, for the three that depend on it."""
+    attribute = _HOOKS.get(spec.field)
+    return f" {attribute}" if attribute else ""
+
+
+def _number(value: float | None) -> str:
+    """A number for the script to read back, at full precision.
+
+    Never a formatted string: the script does arithmetic with these, and
+    `1,234.56` parses to 1. Absent stays absent -- an empty attribute is what
+    the script reads as `null`, so a gap the server drew stays a gap.
+    """
+    return "" if value is None else repr(float(value))
+
+
+def _row_data(row: modelsheet.Row) -> str:
+    """The three inputs a row's dependent cells are computed from.
+
+    Allocation, last price and annual yield -- none of which the two scenario
+    inputs can change. THE ALLOCATION IS PUBLISHED HERE AND NEVER WRITTEN
+    BACK: a scenario changes what the book would be worth, never how it is
+    divided, and there is no control on this page that could alter it.
+    """
+    return (
+        " data-holding"
+        f' data-weight="{esc(_number(row.allocation))}"'
+        f' data-price="{esc(_number(row.price))}"'
+        f' data-yield="{esc(_number(row.annual_yield))}"'
+    )
+
+
+def _classes(spec: modelsheet.ColumnSpec) -> str:
+    """The cell's classes: its section, and `num` when it holds a figure.
+
+    **THE SECTION CLASS IS WHAT MAKES THE BANDS READABLE DOWN THE TABLE.**
+    The band strip names four groups across the top and, until this carried
+    them into every cell, nothing tied a column in the body back to the group
+    it belongs to -- on a table twenty-one columns wide a reader scrolling
+    sideways loses the heading and has no way back to it. `spec.group.name`
+    rather than `.value`, because the value is a sentence with an ampersand
+    and a space in it.
+
+    Written through a helper because the alternative is a conditional carrying
+    escaped quotes inside an f-string expression, which is a `SyntaxError` on
+    the 3.11 this project declares as its minimum and silently fine on a newer
     interpreter -- a trap this codebase has already been caught by once.
     """
-    return ' class="num"' if spec.kind in _NUMERIC else ""
+    names = f"sec-{spec.group.name.lower()}"
+    if spec.kind in _NUMERIC:
+        names += " num"
+    return f' class="{names}"'
 
 
 def _table(sheet: advisor_pipeline.Sheet) -> str:
-    """The eighteen columns, in their order, with the workbook's own bands.
+    """The twenty-one columns, in their order, with the workbook's own bands.
 
     Two header rows. The first is the band strip -- Description & Allocation,
     Performance, Risk, Distribution -- whose spans are computed from the
     column list in `modelsheet.bands()` rather than written down, so a band
     cannot claim a span the columns do not support. The second is the
-    eighteen headings themselves.
+    twenty-one headings themselves.
 
     `scope` is written explicitly on every `<th>` here rather than left to
     `d.table`'s injection, because a spanning band header wants
@@ -338,13 +425,14 @@ def _table(sheet: advisor_pipeline.Sheet) -> str:
     as "STX, Last Price, 92.14" rather than as a loose number.
     """
     bands = "".join(
-        f'<th scope="colgroup" colspan="{span}" class="sheet-band">'
+        f'<th scope="colgroup" colspan="{span}" '
+        f'class="sheet-band sec-{group.name.lower()}">'
         f"{esc(group.value)}</th>"
         for group, span in modelsheet.bands()
     )
     names = modelsheet.headings(sheet.prior_year)
     columns = "".join(
-        f'<th scope="col"{_num_class(spec)}>{esc(name)}</th>'
+        f'<th scope="col"{_classes(spec)}>{esc(name)}</th>'
         for spec, name in zip(modelsheet.COLUMNS, names)
     )
     head = f"<tr>{bands}</tr><tr>{columns}</tr>"
@@ -355,11 +443,15 @@ def _table(sheet: advisor_pipeline.Sheet) -> str:
         for spec in modelsheet.COLUMNS:
             rendered = _cell(row, spec, sheet.model_id)
             if spec.kind is modelsheet.Kind.TICKER:
+                # The pinned row label keeps its own opaque background and so
+                # takes no section tint -- a translucent sticky cell lets the
+                # columns it is meant to cover scroll visibly underneath it.
                 cells.append(f'<th scope="row" class="tick">{rendered}</th>')
             else:
-                klass = ' class="num"' if spec.kind in _NUMERIC else ""
-                cells.append(f"<td{klass}>{rendered}</td>")
-        body_rows.append(f'<tr>{"".join(cells)}</tr>')
+                cells.append(
+                    f"<td{_classes(spec)}{_hook(spec)}>{rendered}</td>"
+                )
+        body_rows.append(f"<tr{_row_data(row)}>{''.join(cells)}</tr>")
 
     table = d.table(
         head,
@@ -379,7 +471,7 @@ def _summary(sheet: advisor_pipeline.Sheet) -> str:
 
     **The table never depends on any of this.** Every figure here may be
     absent, and each absent one is one line rather than a reason to withhold
-    the eighteen columns.
+    the twenty-one columns.
     """
     s = sheet.summary
 
@@ -390,6 +482,7 @@ def _summary(sheet: advisor_pipeline.Sheet) -> str:
         why: str,
         *,
         note: str = "",
+        hook: str = "",
     ) -> str:
         """One figure, or the marked gap and the reason it is one.
 
@@ -398,11 +491,10 @@ def _summary(sheet: advisor_pipeline.Sheet) -> str:
         facts, and a generic "not available" under a weighted total is exactly
         the sentence that makes a partial sum look like a small one.
         """
-        return d.figure(
-            label,
-            render(value) if value is not None else d.absent(why),
-            note=note,
-        )
+        shown = render(value) if value is not None else d.absent(why)
+        if hook:
+            shown = f"<span {hook}>{shown}</span>"
+        return d.figure(label, shown, note=note)
 
     partial = (
         "A weighted total is refused when any holding is missing its figure: "
@@ -410,18 +502,7 @@ def _summary(sheet: advisor_pipeline.Sheet) -> str:
         "all of it."
     )
     cells = [
-        cell(
-            "Investment Amount",
-            s.investment_amount,
-            d.money,
-            "This model is held as weights, so Ramos does not know an amount "
-            "for it. The three dollar columns are absent for the same reason.",
-            note=(
-                ""
-                if s.investment_basis == "measured"
-                else "assumed, not measured from held quantities"
-            ),
-        ),
+        _amount_input(s),
         cell(
             modelsheet.prior_year_heading(sheet.prior_year),
             s.prior_year_return,
@@ -436,12 +517,14 @@ def _summary(sheet: advisor_pipeline.Sheet) -> str:
             d.money,
             "A holding with no projected income makes the total absent rather "
             "than smaller.",
+            hook="data-total-annual",
         ),
         cell(
             "Estimated Monthly Income",
             s.estimated_monthly_income,
             d.money,
             "It is the annual figure divided by twelve, and that is absent.",
+            hook="data-total-monthly",
         ),
         cell(
             "Average Dividend Yield",
@@ -449,12 +532,128 @@ def _summary(sheet: advisor_pipeline.Sheet) -> str:
             d.pct,
             "It is annual income over the investment amount, and one of those "
             "is absent.",
+            hook="data-total-yield",
+        ),
+        _fee_input(s),
+        cell(
+            "Advisor Fee (Annual)",
+            s.advisor_fee_annual,
+            d.money,
+            "It is the investment amount times the fee, and the amount is "
+            "absent.",
+            hook="data-fee-annual",
+        ),
+        cell(
+            "Advisor Fee (Monthly)",
+            s.advisor_fee_monthly,
+            d.money,
+            "It is the annual fee divided by twelve, and that is absent.",
+            hook="data-fee-monthly",
+        ),
+        cell(
+            "Net Distribution (Monthly)",
+            s.net_distribution_monthly,
+            d.money,
+            # NEVER the negative of the fee. An absent income makes this
+            # absent, because that is what subtracting from nothing means --
+            # telling a client their distribution is negative when the truth
+            # is that Ramos could not total the income would be the worst
+            # single sentence this screen could produce.
+            "It is monthly income less the monthly fee, and the income is "
+            "absent. It is not the fee on its own.",
+            hook="data-net-monthly",
         ),
     ]
-    withheld = "; ".join(
-        f"{esc(name)} &mdash; {esc(why)}" for name, why in modelsheet.WITHHELD
+    # NO EXPLANATORY PARAGRAPH. This is a sheet an advisor shows a client;
+    # the figures name themselves and every absence carries its own reason on
+    # the cell it belongs to. A block of prose about what is not shown, and
+    # why, is a note to whoever builds this screen next -- it belongs in the
+    # source, where it is, and not under a client's nose.
+    # **THE BROWSER NEEDS THE SERVER'S FALLBACKS, NOT JUST ITS ARITHMETIC.**
+    # `Scenario.of` resolves an unusable amount to the book's own NAV and an
+    # unusable fee to the template's rate. A live calculator that mirrors the
+    # six formulas but not those two rules paints a 149% fee -- the unit error
+    # the cap exists for -- in front of a client, and then silently corrects
+    # itself on submit. Published here so one definition drives both.
+    fallback = (
+        f' data-default-amount="{esc(_number(s.book_investment))}"'
+        f' data-default-fee="{esc(repr(float(modelsheet.TEMPLATE_ADVISOR_FEE)))}"'
+        f' data-max-fee="{esc(repr(float(modelsheet.MAX_ADVISOR_FEE)))}"'
     )
-    return d.figures(cells) + f'<p class="note">Not shown, and why: {withheld}.</p>'
+    return (
+        '<form class="sheet-scenario" method="get" '
+        f'action="/models/{esc(sheet.model_id)}" data-scenario{fallback}>'
+        + d.figures(cells)
+        + '<button type="submit" class="btn sm sheet-scenario-go">Recalculate'
+        "</button></form>"
+    )
+
+
+#: The two controls, and the ONLY two. Named here so the markup, the
+#: JavaScript and the tests agree on one spelling of each.
+AMOUNT_FIELD = "investment"
+FEE_FIELD = "fee"
+
+
+def _amount_input(s: modelsheet.Summary) -> str:
+    """Investment Amount, as something the advisor may type over.
+
+    **THIS IS A CALCULATOR INPUT AND NOT AN EDIT TO THE MODEL.** It changes
+    what this rendering says about what the book would be worth; it changes no
+    allocation, writes no version and is never persisted. Reloading returns it
+    to the book's own NAV.
+
+    It carries the `nav_source` note unchanged, because a reader moving away
+    from an ASSUMED million is doing something different from adjusting a NAV
+    Ramos measured from held quantities, and losing that distinction is how an
+    illustration comes to be read as a valuation.
+    """
+    value = "" if s.investment_amount is None else f"{s.investment_amount:.2f}"
+    note = "your figure" if s.investment_is_scenario else (
+        "" if s.investment_basis == "measured"
+        else "assumed, not measured from held quantities"
+    )
+    field = (
+        '<input class="num-in mono-in sheet-in" type="number" step="any" min="0" '
+        f'name="{AMOUNT_FIELD}" value="{esc(value)}" '
+        'inputmode="decimal" autocomplete="off" '
+        'aria-label="Investment amount for this illustration" '
+        'data-scenario-amount>'
+    )
+    return d.figure("Investment Amount", field, note=note)
+
+
+def _fee_input(s: modelsheet.Summary) -> str:
+    """Advisor Fee, as an annual percentage the advisor types.
+
+    **RC13 WITHHELD THIS AND THE REVERSAL IS DELIBERATE.** The old argument
+    was that the workbook's 1.49% is the firm's own assumption, which Ramos
+    neither writes nor can verify, so quoting it would turn something somebody
+    typed into Excel into a figure the application appears to stand behind.
+    That was right about QUOTING it. It is answered by making it an INPUT: a
+    number the advisor enters in front of a client is theirs, and the value
+    the control opens with is a starting point rather than a claim -- see
+    `modelsheet.TEMPLATE_ADVISOR_FEE` for exactly where it comes from.
+
+    Shown as a percentage because that is how a fee is spoken and how the
+    workbook labels it; the wire value is a fraction, and the conversion
+    happens here and in the matching JavaScript and nowhere else.
+    """
+    percent = f"{s.advisor_fee_rate * 100:.4f}".rstrip("0").rstrip(".")
+    field = (
+        '<input class="num-in mono-in sheet-in" type="number" step="any" min="0" '
+        f'max="{modelsheet.MAX_ADVISOR_FEE * 100:g}" '
+        f'name="{FEE_FIELD}" value="{esc(percent)}" '
+        'inputmode="decimal" autocomplete="off" '
+        'aria-label="Advisor fee, annual percentage" '
+        'data-scenario-fee>'
+    )
+    return d.figure(
+        "Advisor Fee (Annual %)",
+        f'{field}<span class="sheet-in-unit">%</span>',
+        note="your figure" if s.fee_is_scenario else "starting point, not a "
+        "Ramos figure",
+    )
 
 
 def _provenance(p: advisor_pipeline.Provenance) -> str:
@@ -525,7 +724,7 @@ def _provenance(p: advisor_pipeline.Provenance) -> str:
     ) + "</div>"
 
 
-def _controls(model_id: str) -> str:
+def _controls(sheet: advisor_pipeline.Sheet) -> str:
     """Refresh and Download Excel: the advisor's two operational controls.
 
     Both are POSTs and both already carry a CSRF token by the time the reader
@@ -537,6 +736,7 @@ def _controls(model_id: str) -> str:
     workstation, and a button promising to move them would be lying about the
     eight columns it cannot touch.
     """
+    model_id = sheet.model_id
     return (
         f'<form class="sheet-action" method="post" '
         f'action="/models/{esc(model_id)}/market-refresh">'
@@ -554,6 +754,34 @@ def _controls(model_id: str) -> str:
         "</button>"
         '<span class="u-sr" role="status" data-export-status></span>'
         "</form>"
+        + _export_note(sheet)
+    )
+
+
+def _export_note(sheet: advisor_pipeline.Sheet) -> str:
+    """Said out loud when the illustration and the workbook would differ.
+
+    **THE DOWNLOAD DOES NOT CARRY THE SCENARIO, AND SILENCE ABOUT THAT WOULD
+    BE THE DEFECT.** `pipeline.export.export` builds the client workbook from
+    the model's own NAV and leaves the template's own advisor fee exactly
+    where it is -- deliberately, because Ramos does not write `U3` and cannot
+    verify it. So an advisor who has typed an illustration and then presses
+    Download Excel gets a file about the MODEL, not about what is on their
+    screen.
+
+    That is the existing architecture's own answer: `export()`'s docstring
+    already says the workbook and the screen are not claimed to agree and
+    that each says what it is. What was missing was the screen saying it.
+    Shown only while a scenario is actually in force, because a sentence that
+    is always there is one nobody reads.
+    """
+    plan = sheet.scenario
+    if plan is None or not (plan.investment_is_scenario or plan.fee_is_scenario):
+        return ""
+    return (
+        '<p class="note sheet-export-note">The Excel download carries the '
+        "model's own figures. It does not carry the amount or the fee entered "
+        "above.</p>"
     )
 
 
@@ -564,6 +792,8 @@ def model_page(
     refreshed: str = "",
     refresh_note: str = "",
     refresh_error: str = "",
+    investment: str = "",
+    fee: str = "",
 ) -> str:
     """One model, read-only, as the firm's model-construction sheet.
 
@@ -585,7 +815,16 @@ def model_page(
             if record is None:
                 raise HTTPException(404, NO_MODEL)
             try:
-                sheet = advisor_pipeline.model_sheet(conn, key)
+                # RAW numbers, resolved ONCE against the real workbook.
+                # Resolving here would mean defaulting the amount before the
+                # book's own NAV is known, so a reader who typed only a fee
+                # would lose it.
+                sheet = advisor_pipeline.model_sheet(
+                    conn,
+                    key,
+                    investment=_typed(investment),
+                    fee=_fee_fraction(fee),
+                )
             except advisor_pipeline.ExportUnavailable as exc:
                 return _refused(record, str(exc))
     except DatabaseNotConfigured as exc:
@@ -611,24 +850,39 @@ def model_page(
         notices += d.callout(
             esc(export_error), tone="crit", icon_name="alert", alert=True
         )
-    for warning in sheet.warnings:
-        # The reading's own refusals and disclosures, verbatim. These are what
-        # `cockpit.warnings` carries -- a blocked analysis, a weight-basis
-        # drift -- and dropping them here would put the advisor in front of a
-        # table whose caveats only the spreadsheet mentions.
-        notices += d.callout(esc(warning), tone="warn", icon_name="alert")
+    # **THE READING'S OWN COMMENTARY IS NOT SHOWN HERE, AND THAT IS THE
+    # CHANGE.** `workbook.warnings` is written for the person who builds and
+    # audits the export: which mnemonics back which columns, that `DVD_PAY_DT`
+    # is a most-recently-declared date rather than a forward schedule, when
+    # the master was last opened on a Bloomberg machine, that a refresh did
+    # not complete. Every sentence is true and every one is implementation
+    # provenance. An advisor sits beside a client with this page open.
+    #
+    # NOTHING IS DELETED. The sentences are still generated by
+    # `pipeline.export.read`, still carried on `Sheet.warnings`, still written
+    # onto the workbook's `Export Details` tab and still shown to a portfolio
+    # manager on the cockpit. Only this screen stops printing them.
+    #
+    # What the advisor keeps is the part that is about the DATA rather than
+    # about the plumbing: the two dated freshness claims in `_provenance`
+    # above, and a marked gap on every cell the master does not hold, each
+    # carrying its own reason.
 
     head = d.page_head(
         sheet.model_name,
         sub="Current model &mdash; holdings, allocation and current values.",
         strip=_score(sheet.score),
-        actions=_controls(sheet.model_id),
+        actions=_controls(sheet),
     )
     return d.page(
         head + _provenance(sheet.provenance) + notices + _summary(sheet) + _table(sheet),
         title=f"{sheet.model_name} - Model",
         section="models",
         crumb=d.crumbs([("Models", "/models")], sheet.model_name),
+        # The live calculator. An EXTERNAL file and never an inline block:
+        # the CSP admits `'self'` plus one hashed inline script, the theme
+        # bootstrap, and a second would need its own hash in `api/security.py`.
+        scripts=("js/advisor.js",),
     )
 
 
@@ -652,6 +906,38 @@ def _refused(record: dict[str, Any], why: str) -> str:
         section="models",
         crumb=d.crumbs([("Models", "/models")], str(record.get("name") or "Model")),
     )
+
+
+def _typed(raw: str) -> float | None:
+    """A number a person typed, or nothing.
+
+    Reads the way a person types, not the way a machine writes: commas,
+    currency symbols and a trailing percent sign are stripped rather than
+    refused. An unparseable entry becomes `None`, which `Scenario.of`
+    resolves to the authoritative default -- a page that 500s on a stray
+    character would be a worse answer than one that ignores it.
+    """
+    if raw is None:
+        return None
+    cleaned = str(raw).strip().replace(",", "").replace("$", "").replace("%", "")
+    if not cleaned:
+        return None
+    try:
+        return float(cleaned)
+    except ValueError:
+        return None
+
+
+def _fee_fraction(raw: str) -> float | None:
+    """The typed annual percentage as a fraction.
+
+    **THE PERCENT-TO-FRACTION CONVERSION LIVES HERE AND IN THE JAVASCRIPT AND
+    NOWHERE ELSE.** A fee is spoken and typed as `1.49`; every function from
+    `Scenario` down works in fractions. Two places converting is already one
+    more than ideal, which is why a test asserts the two agree.
+    """
+    percent = _typed(raw)
+    return None if percent is None else percent / 100.0
 
 
 # ================================================================ the refresh

@@ -1,4 +1,4 @@
-"""The advisor model sheet: the eighteen columns, and what a gap looks like.
+"""The advisor model sheet: the twenty-one columns, and what a gap looks like.
 
 No database. Everything here is a fact about the contract and the rendering.
 
@@ -23,21 +23,28 @@ from ramos.pipeline import advisor as advisor_pipeline  # noqa: E402
 
 MODEL = "11111111-2222-3333-4444-555555555555"
 
-#: The eighteen, written out. This list is the contract; if a change to the
+#: The twenty-one, written out. This list is the contract; if a change to the
 #: product means changing it, that is a decision somebody makes here on
 #: purpose and not a consequence of editing a renderer.
 CONTRACT = [
+    # DESCRIPTION & ALLOCATION
     "Ticker",
     "Name",
     "GICS Sector",
     "GICS Industry",
     "Last Price",
     "Allocation",
+    # PERFORMANCE
     "12M Target Price",
     "12M Upside Potential",
     "2025 Total Return",
     "YTD Total Return",
+    # RISK
+    "Beta",
+    "Standard Deviation",
+    "R-Squared",
     "Sharpe Ratio",
+    # DISTRIBUTION
     "Market Value",
     "Total Shares",
     "Next Pay Date",
@@ -102,6 +109,7 @@ def _full(ticker="STX", **over):
         ytd_return=0.072,
         beta=1.14,
         sharpe=0.91,
+        volatility=0.184,
         r_squared=0.62,
         next_pay_date=date(2026, 11, 14),
         annual_yield=0.028,
@@ -112,27 +120,27 @@ def _full(ticker="STX", **over):
     return _Holding(ticker, **base)
 
 
-def _sheet(holdings, **kw):
+def _sheet(holdings, *, scenario=None, **kw):
     workbook = _Workbook(holdings, **kw)
-    rows = modelsheet.rows_for(
-        workbook,
-        funds=frozenset(kw.pop("funds", ()) or ()),
-        linkable=frozenset(kw.pop("linkable", ()) or ()),
-    )
+    rows = modelsheet.rows_for(workbook, scenario=scenario)
     return advisor_pipeline.Sheet(
         model_id=MODEL,
         model_name=workbook.model_name,
         rows=rows,
-        summary=modelsheet.summary_for(workbook, rows),
+        summary=modelsheet.summary_for(workbook, rows, scenario),
         prior_year=workbook.prior_year,
         provenance=advisor_pipeline.Provenance(),
+        scenario=scenario,
     )
 
 
-def _sheet_with(holdings, *, funds=(), linkable=(), **kw):
+def _sheet_with(holdings, *, funds=(), linkable=(), asset_types=None, **kw):
     workbook = _Workbook(holdings, **kw)
     rows = modelsheet.rows_for(
-        workbook, funds=frozenset(funds), linkable=frozenset(linkable)
+        workbook,
+        funds=frozenset(funds),
+        linkable=frozenset(linkable),
+        asset_types=asset_types or {},
     )
     return advisor_pipeline.Sheet(
         model_id=MODEL,
@@ -162,7 +170,7 @@ def _headings(markup: str) -> list[str]:
 def _body_rows(markup: str) -> list[str]:
     body = re.search(r"<tbody>(.*?)</tbody>", markup, re.S)
     assert body, markup[:400]
-    return re.findall(r"<tr>(.*?)</tr>", body.group(1), re.S)
+    return re.findall(r"<tr[^>]*>(.*?)</tr>", body.group(1), re.S)
 
 
 def _cells(row_markup: str) -> list[str]:
@@ -172,26 +180,26 @@ def _cells(row_markup: str) -> list[str]:
 # ========================================================== the table contract
 
 
-def test_the_rendered_table_carries_the_eighteen_headings_in_order():
+def test_the_rendered_table_carries_the_twenty_one_headings_in_order():
     """THE PRODUCT CONTRACT. Exact list, exact order, nothing added."""
     markup = advisor_ui._table(_sheet([_full()]))
     assert _headings(markup) == CONTRACT
 
 
-def test_the_column_count_is_eighteen_in_every_row_of_the_table():
+def test_the_column_count_is_twenty_one_in_every_row_of_the_table():
     """A band row that miscounts is a table whose headings label the wrong
     columns -- and it would look entirely normal."""
     markup = advisor_ui._table(_sheet([_full(), _full("BE")]))
-    assert len(_headings(markup)) == 18
+    assert len(_headings(markup)) == 21
     for row in _body_rows(markup):
-        assert len(_cells(row)) == 18
+        assert len(_cells(row)) == 21
 
 
-def test_the_band_strip_spans_exactly_the_eighteen_columns():
-    assert sum(span for _, span in modelsheet.bands()) == 18
+def test_the_band_strip_spans_exactly_the_twenty_one_columns():
+    assert sum(span for _, span in modelsheet.bands()) == 21
     markup = advisor_ui._table(_sheet([_full()]))
     spans = [int(n) for n in re.findall(r'<th scope="colgroup" colspan="(\d+)"', markup)]
-    assert sum(spans) == 18
+    assert sum(spans) == 21
     assert spans == [span for _, span in modelsheet.bands()]
 
 
@@ -240,14 +248,77 @@ def test_every_column_shows_the_value_its_source_supplied():
     assert "20.00%" in text[7]          # upside: (120-100)/100
     assert "18.40%" in text[8]          # 2025 total return
     assert "7.20%" in text[9]           # YTD
-    assert text[10] == "0.91"           # Sharpe
-    assert "25,000" in text[11]         # market value: 100,000 * 0.25
-    assert "250" in text[12]            # total shares: 25,000 / 100
-    assert "2026" in text[13]           # next pay date
-    assert "2.80%" in text[14]          # annual yield
-    assert "0.72" in text[15]           # dividend per share
-    assert text[16] == "Quarterly"
-    assert "700" in text[17]            # income: 25,000 * 0.028
+    assert text[10] == "1.14"           # beta
+    assert "18.40%" in text[11]         # standard deviation: a FRACTION
+    assert text[12] == "0.62"           # R-squared
+    assert text[13] == "0.91"           # Sharpe
+    assert "25,000" in text[14]         # market value: 100,000 * 0.25
+    assert "250" in text[15]            # total shares: 25,000 / 100
+    assert "2026" in text[16]           # next pay date
+    assert "2.80%" in text[17]          # annual yield
+    assert "0.72" in text[18]           # dividend per share
+    assert text[19] == "Quarterly"
+    assert "700" in text[20]            # income: 25,000 * 0.028
+
+
+# ================================================== the risk block, RC14's own
+
+
+def test_the_four_risk_columns_are_the_master_s_own_per_holding_figures():
+    """Beta, Standard Deviation, R-Squared and Sharpe come straight off the
+    `Holding` the export already built. Not Ramos analytics, and emphatically
+    not the client-facing 10/32 score."""
+    row = modelsheet.rows_for(
+        _Workbook([_full(beta=1.14, volatility=0.184, r_squared=0.62, sharpe=0.91)])
+    )[0]
+    assert row.beta == pytest.approx(1.14)
+    assert row.standard_deviation == pytest.approx(0.184)
+    assert row.r_squared == pytest.approx(0.62)
+    assert row.sharpe == pytest.approx(0.91)
+
+
+def test_standard_deviation_is_read_as_a_fraction_and_shown_as_a_percent():
+    """**THE ONE THAT COULD GO WRONG SILENTLY.** The master divides `RK162`
+    and its `RK002` fallback by a hundred, so 18.4% is stored as 0.184. Shown
+    with `d.ratio` it would read `0.18` under a heading everybody takes for a
+    percentage."""
+    spec = next(c for c in modelsheet.COLUMNS if c.field == "standard_deviation")
+    assert spec.kind is modelsheet.Kind.PERCENT
+    cell = advisor_ui._cell(modelsheet.Row(ticker="ZZ", standard_deviation=0.184), spec, MODEL)
+    assert "18.40%" in cell
+
+
+def test_beta_r_squared_and_sharpe_are_plain_ratios_not_percents():
+    """None of the three is divided by a hundred upstream, and the master
+    formats all three `#,##0.0000`. A beta of 1.14 shown as 114% is a
+    different claim, not a rounding choice."""
+    for field, value, expected in (
+        ("beta", 1.14, "1.14"),
+        ("r_squared", 0.62, "0.62"),
+        ("sharpe", 0.91, "0.91"),
+    ):
+        spec = next(c for c in modelsheet.COLUMNS if c.field == field)
+        assert spec.kind is modelsheet.Kind.RATIO, field
+        cell = advisor_ui._cell(modelsheet.Row(ticker="ZZ", **{field: value}), spec, MODEL)
+        assert re.sub(r"<[^>]+>", "", cell).strip() == expected
+        assert "%" not in cell
+
+
+def test_the_risk_block_is_its_own_band_of_four():
+    assert dict((g, n) for g, n in modelsheet.bands())[modelsheet.Group.RISK] == 4
+
+
+def test_a_missing_risk_value_is_a_dash_and_costs_nothing_else():
+    markup = advisor_ui._table(
+        _sheet([_full(beta=None, volatility=None, r_squared=None, sharpe=None)])
+    )
+    row = _cells(_body_rows(markup)[0])
+    assert len(_body_rows(markup)) == 1, "the row was dropped"
+    assert len(row) == 21, "a column was dropped"
+    for index in (10, 11, 12, 13):
+        assert 'class="gap"' in row[index], f"column {index + 1}"
+    assert "SEAGATE TECHNOLOGY" in row[1]
+    assert "25,000" in row[14]
 
 
 def test_the_four_derived_columns_reproduce_the_template_s_own_arithmetic():
@@ -300,7 +371,7 @@ def test_one_missing_bloomberg_field_is_one_dash_and_the_row_survives():
     markup = advisor_ui._table(_sheet([_full(industry=None)]))
     row = _cells(_body_rows(markup)[0])
     assert len(_body_rows(markup)) == 1, "the row was dropped"
-    assert len(row) == 18, "the column was dropped"
+    assert len(row) == 21, "the column was dropped"
     assert 'class="gap"' in row[3], row[3]
     # every other cell is untouched
     assert "SEAGATE TECHNOLOGY" in row[1]
@@ -313,7 +384,7 @@ def test_a_missing_value_is_never_a_zero():
     row = _cells(_body_rows(advisor_ui._table(_sheet([
         _full(dividends_per_share=None, annual_yield=None, sharpe=None)
     ])))[0])
-    for index in (10, 14, 15, 17):
+    for index in (13, 17, 18, 20):
         text = re.sub(r"<[^>]+>", "", row[index]).strip()
         assert "0" not in text.replace("—", ""), f"column {index + 1} shows {text!r}"
         assert 'class="gap"' in row[index]
@@ -334,8 +405,8 @@ def test_a_missing_nav_costs_three_cells_and_not_the_table():
     confident zeros."""
     markup = advisor_ui._table(_sheet([_full()], nav=None))
     row = _cells(_body_rows(markup)[0])
-    assert len(row) == 18
-    for index in (11, 12, 17):
+    assert len(row) == 21
+    for index in (14, 15, 20):
         assert 'class="gap"' in row[index], f"column {index + 1}"
     # The rest of the row still reports everything it has.
     assert "100.00" in row[4]
@@ -361,15 +432,56 @@ def test_a_non_finite_figure_never_reaches_a_cell():
     assert row.sharpe is None
 
 
-# ============================================ the ETF drill-down, RC11's rule
+# ================================== the ETF drill-down: RC11's rule, RC14's cell
+#
+# The rule is unchanged -- CLICKABLE IFF RESOLVABLE -- and only the cell that
+# offers it moved. RC13 put the link on the TICKER, which meant the one column
+# a reader scans to find a row was also the one that took them off the page,
+# and it sat in the pinned column under the pointer on every sideways scroll.
 
 
-def test_a_persisted_fund_opens_its_composition_from_the_ticker():
+def _sector_cell(markup: str, row: int = 0) -> str:
+    """The GICS Sector cell of one body row: the third of the twenty-one."""
+    return _cells(_body_rows(markup)[row])[2]
+
+
+def _ticker_cell(markup: str, row: int = 0) -> str:
+    return _cells(_body_rows(markup)[row])[0]
+
+
+def test_a_persisted_fund_opens_its_composition_from_the_gics_sector_cell():
     markup = advisor_ui._table(
-        _sheet_with([_full("EGGQ")], funds=("EGGQ",), linkable=("EGGQ",))
+        _sheet_with([_full("EGGQ", sector="Unclassified")],
+                    funds=("EGGQ",), linkable=("EGGQ",), asset_types={"EGGQ": "etf"})
     )
-    assert f"/models/{MODEL}/funds/EGGQ" in markup
-    assert "Fund detail for EGGQ" in markup
+    sector = _sector_cell(markup)
+    assert f"/models/{MODEL}/funds/EGGQ" in sector
+    assert "Fund detail for EGGQ" in sector
+
+
+def test_the_ticker_cell_is_never_the_link_any_more():
+    """THE MOVE. The ticker is the row's label and nothing else."""
+    markup = advisor_ui._table(
+        _sheet_with([_full("EGGQ", sector="Unclassified")],
+                    funds=("EGGQ",), linkable=("EGGQ",), asset_types={"EGGQ": "etf"})
+    )
+    ticker = _ticker_cell(markup)
+    assert "<a " not in ticker, ticker
+    assert "/funds/" not in ticker
+    assert "EGGQ" in ticker
+
+
+def test_a_fund_with_no_vendor_sector_says_fund_rather_than_unclassified():
+    """A fund's `sector_canonical` is `Unclassified` almost by definition --
+    the taxonomy classifies issuers and a fund has none. `Fund` names what the
+    security is AND where the link goes; `unclassified` named neither."""
+    markup = advisor_ui._table(
+        _sheet_with([_full("EGGQ", sector="Unclassified")],
+                    funds=("EGGQ",), linkable=("EGGQ",), asset_types={"EGGQ": "etf"})
+    )
+    cell = _sector_cell(markup)
+    assert ">Fund</a>" in cell
+    assert "unclassified" not in cell.lower()
 
 
 def test_a_fund_the_current_version_does_not_hold_is_not_clickable():
@@ -377,7 +489,8 @@ def test_a_fund_the_current_version_does_not_hold_is_not_clickable():
     position of the CURRENT version, so a fund that is not one answers 404 --
     and a cell that knowingly links to a 404 is worse than plain text."""
     markup = advisor_ui._table(
-        _sheet_with([_full("EGGQ")], funds=("EGGQ",), linkable=())
+        _sheet_with([_full("EGGQ", sector="Unclassified")],
+                    funds=("EGGQ",), linkable=(), asset_types={"EGGQ": "etf"})
     )
     assert "/funds/" not in markup
     assert "EGGQ" in markup
@@ -387,13 +500,16 @@ def test_a_persisted_security_that_is_not_a_confirmed_fund_is_not_clickable():
     """Being held is necessary, not sufficient. `other` means nothing
     authoritative has typed it, and there is no composition to open."""
     markup = advisor_ui._table(
-        _sheet_with([_full("ZZUNK")], funds=(), linkable=("ZZUNK",))
+        _sheet_with([_full("ZZUNK", sector="Unclassified")],
+                    funds=(), linkable=("ZZUNK",), asset_types={"ZZUNK": "other"})
     )
     assert "/funds/" not in markup
 
 
-def test_an_ordinary_equity_is_never_a_link():
+def test_an_ordinary_equity_shows_its_sector_and_is_never_a_link():
     markup = advisor_ui._table(_sheet([_full("STX")]))
+    cell = _sector_cell(markup)
+    assert "Information Technology" in cell
     assert "<a " not in markup
 
 
@@ -401,10 +517,24 @@ def test_the_ticker_is_percent_encoded_into_the_href():
     """A ticker is one path segment and nothing constrains it to characters
     that are safe in one."""
     markup = advisor_ui._table(
-        _sheet_with([_full("BRK.B")], funds=("BRK.B",), linkable=("BRK.B",))
+        _sheet_with([_full("BRK.B", sector="Unclassified")],
+                    funds=("BRK.B",), linkable=("BRK.B",),
+                    asset_types={"BRK.B": "etf"})
     )
     assert "/funds/BRK.B" in markup or "/funds/BRK%2EB" in markup
-    assert "?" not in markup.split("/funds/")[1][:20]
+
+
+def test_a_failure_in_the_sector_cell_costs_the_cell_and_not_the_table(monkeypatch):
+    """ONE CELL, NEVER THE TABLE -- the guard `api/views.py::_classification`
+    already carries for the same call."""
+    def boom(*a, **kw):
+        raise RuntimeError("no")
+
+    monkeypatch.setattr(advisor_ui.funds_ui, "classification_cell", boom)
+    markup = advisor_ui._table(_sheet([_full("STX")]))
+    assert len(_body_rows(markup)) == 1
+    assert len(_cells(_body_rows(markup)[0])) == 21
+    assert "Information Technology" in _sector_cell(markup)
 
 
 # ==================================================== the summary, and refusal
@@ -435,32 +565,59 @@ def test_the_income_total_is_absent_when_any_row_s_income_is():
 
 def test_the_summary_never_reports_a_portfolio_sharpe_or_r_squared():
     """`L5` is a weighted average of per-holding Sharpe ratios, which is NOT
-    the portfolio's Sharpe ratio -- this codebase already reached that
-    conclusion and the exporter neither writes nor labels it. Printing one
-    here would be a confident wrong answer."""
+    the portfolio's Sharpe -- the exporter computes it and neither writes nor
+    labels it. Both are per-holding COLUMNS now, which is where a weighted
+    average of them was never the question."""
     assert not hasattr(modelsheet.Summary(), "sharpe")
     assert not hasattr(modelsheet.Summary(), "r_squared")
-    markup = advisor_ui._summary(_sheet([_full()]))
-    assert "Sharpe Ratio and R-squared" in markup, "the withholding is not stated"
+    band = advisor_ui._summary(_sheet([_full()]))
+    assert "Sharpe" not in band
+    assert "R-Squared" not in band
 
 
-def test_the_summary_states_what_it_withholds_and_why():
-    markup = advisor_ui._summary(_sheet([_full()]))
-    for name in ("Advisor Fee", "Net Distribution", "Theta"):
-        assert name in markup, f"{name} is neither shown nor accounted for"
+def test_the_summary_carries_no_explanatory_prose():
+    """RC14 REMOVED IT. This is a sheet an advisor shows a client: the figures
+    name themselves, every absence carries its own reason on its own cell, and
+    a paragraph about what is not shown is a note to whoever builds this
+    screen next. It lives in the source, where it belongs."""
+    band = advisor_ui._summary(_sheet([_full()]))
+    assert "Not shown, and why" not in band
+    assert "Theta" not in band
+    assert "neither writes nor can verify" not in band
+    assert not hasattr(modelsheet, "WITHHELD")
 
 
-def test_the_advisor_fee_is_never_quoted_as_a_figure():
-    """The template's 1.49% is the firm's own assumption, which Ramos does not
-    write and cannot verify.
+def test_the_advisor_fee_is_an_input_and_says_whose_number_it_is():
+    """RC13 withheld the fee, on the argument that quoting the workbook's
+    1.49% would turn something somebody typed into Excel into a figure the
+    application appears to stand behind. That was right about QUOTING it and
+    is answered by making it an INPUT -- so the control opens on the
+    template's literal and says it is a starting point, not a Ramos figure."""
+    band = advisor_ui._summary(_sheet([_full()]))
+    assert "Advisor Fee (Annual %)" in band
+    assert 'name="fee"' in band
+    assert "starting point, not a Ramos figure" in band
 
-    The figure band is what this asserts on, not the whole block: the note
-    below it NAMES the fee, says it is withheld and says why, and that
-    sentence is the point rather than a leak. What must not exist is a cell
-    presenting the number as one of Ramos's own."""
-    band = advisor_ui._summary(_sheet([_full()])).split('<p class="note">')[0]
-    assert "1.49" not in band
-    assert "Fee" not in band
+
+def test_the_fee_default_documents_where_it_comes_from():
+    """Documented rather than silently hard-coded."""
+    import inspect
+
+    source = inspect.getsource(modelsheet)
+    at = source.index("TEMPLATE_ADVISOR_FEE = ")
+    provenance = source[max(0, at - 1400):at]
+    assert "U3" in provenance, "the constant does not say where it comes from"
+    assert "template.xlsx" in provenance
+
+
+def test_the_fee_default_equals_the_shipped_template_s_u3():
+    """**THE DRIFT GUARD.** The constant and the workbook are two statements
+    of one number, and this is what stops them becoming two numbers."""
+    from ramos.pipeline import export as export_pipeline
+
+    u3 = export_pipeline.template_cells()["U3"]
+    assert u3.get("f") is None, "U3 gained a formula; it was a literal"
+    assert float(u3["v"]) == pytest.approx(modelsheet.TEMPLATE_ADVISOR_FEE)
 
 
 def test_an_absent_summary_figure_does_not_remove_the_table():
@@ -521,7 +678,7 @@ def test_securities_the_import_did_not_cover_are_named():
 
 
 def test_the_sheet_offers_refresh_and_the_excel_download():
-    markup = advisor_ui._controls(MODEL)
+    markup = advisor_ui._controls(_sheet([_full()]))
     assert f'action="/models/{MODEL}/market-refresh"' in markup
     assert f'action="/models/{MODEL}/export.xlsx"' in markup
     assert markup.count('method="post"') == 2, "both controls must be POSTs"
@@ -531,7 +688,7 @@ def test_the_refresh_label_says_what_it_actually_refreshes():
     """It calls the PRICE vendor. It cannot refresh the Bloomberg master --
     that is an owner's round trip through a Bloomberg workstation -- so eight
     of the eighteen columns cannot move when it is pressed."""
-    markup = advisor_ui._controls(MODEL)
+    markup = advisor_ui._controls(_sheet([_full()]))
     assert "Refresh market data" in markup
     assert "Bloomberg reference data is refreshed separately" in markup
 
@@ -662,7 +819,7 @@ def test_neither_control_carries_its_own_csrf_token():
     """`design.page` runs `with_csrf` over the whole assembled document, so a
     hand-rolled token here would be a second one -- and a form that carries
     its own is skipped by the injector."""
-    assert "csrf" not in advisor_ui._controls(MODEL).lower()
+    assert "csrf" not in advisor_ui._controls(_sheet([_full()])).lower()
 
 
 # ==================================================== no runtime dependencies

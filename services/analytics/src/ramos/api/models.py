@@ -883,6 +883,8 @@ def model_overview(
     refreshed: str = Query(default=""),
     refresh_note: str = Query(default=""),
     refresh_error: str = Query(default=""),
+    investment: str = Query(default=""),
+    fee: str = Query(default=""),
 ) -> str:
     """One model, as a cockpit.
 
@@ -909,6 +911,11 @@ def model_overview(
             refreshed=refreshed,
             refresh_note=refresh_note,
             refresh_error=refresh_error,
+            # The advisor's two scenario inputs. Query parameters, so the
+            # sheet works with scripting off and a particular illustration is
+            # a link somebody can send. They reach no writer.
+            investment=investment,
+            fee=fee,
         )
 
     try:

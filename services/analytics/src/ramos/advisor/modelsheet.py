@@ -1,4 +1,4 @@
-"""The eighteen columns of the RCG model-construction sheet, as data.
+"""The twenty-one columns of the RCG model-construction sheet, as data.
 
 ---------------------------------------------------------------------------
 THE COLUMN LIST IS THE PRODUCT CONTRACT
@@ -9,7 +9,7 @@ workbook have always shown, in the order they show it. It is not a selection
 this module made and it is not a superset anybody may reorder: the thing an
 advisor reads across is the ROW, and a column that moved is a column whose
 neighbour they will misread. `test_advisor_model_sheet.py` asserts the
-eighteen headings and their order against the rendered page.
+twenty-one headings and their order against the rendered page.
 
 Nothing here reads the historical workbook. The workbook decided WHAT is
 shown; every VALUE comes from `pipeline.export.read`, which reads persisted
@@ -75,7 +75,7 @@ class Group(str, Enum):
 
     Presentation only, and deliberately separate from `COLUMNS`' order: the
     bands exist so a reader can find the distribution block on a table
-    eighteen columns wide. Regrouping changes what the second header row spans
+    twenty-one columns wide. Regrouping changes what the second header row spans
     and changes NOTHING about which column sits where.
     """
 
@@ -114,6 +114,105 @@ class ColumnSpec:
     kind: Kind
     #: Why the cell is empty when it is, carried on the marked gap itself.
     absence: str = ""
+
+
+# ------------------------------------------------------------ the two inputs
+
+
+#: The advisor fee the sheet opens with, as an annual FRACTION.
+#:
+#: **WHERE THIS NUMBER COMES FROM, because it must not look like Ramos's.**
+#: It is the literal in cell `U3` of the client workbook template that ships
+#: in `ramos/export/assets/template.xlsx` -- `1.49E-2`, a value with no
+#: formula behind it. It is the firm's own assumption, typed into a
+#: spreadsheet, and Ramos neither writes it, sources it nor can verify it.
+#:
+#: There is NO application-level advisor fee anywhere in this system: no
+#: setting, no column, no configuration key. That was searched for before
+#: this constant was written, and finding nothing is why the constant carries
+#: this paragraph instead of a bare number.
+#:
+#: It is a STARTING POINT for a control the advisor types over, not a figure
+#: the product asserts. `test_advisor_model_sheet.py` reads `U3` out of the
+#: shipped template and asserts it equals this, so the two cannot drift and
+#: nobody has to remember which is authoritative.
+TEMPLATE_ADVISOR_FEE = 0.0149
+
+#: An annual fee at or above this is refused and the default is used instead.
+#: 100% of the investment is not a fee, it is a typo or a unit error -- most
+#: likely somebody typing `149` meaning `1.49`. Refusing beats rendering a
+#: net distribution of minus a million dollars.
+MAX_ADVISOR_FEE = 1.0
+
+
+@dataclass(frozen=True, slots=True)
+class Scenario:
+    """The two values an advisor may type, resolved.
+
+    **NEITHER IS AN EDIT TO THE MODEL.** They are inputs to a calculator the
+    advisor drives in front of a client: they change what this rendering of
+    the sheet says and nothing else. Nothing here is written to a portfolio, a
+    version, a position, the enrichment store or the master workbook, and
+    reloading the page returns both to their authoritative defaults.
+
+    `investment` defaults to the book's own NAV, which `pipeline.export.read`
+    resolves and stamps `measured` or `assumed`. `fee` defaults to
+    `TEMPLATE_ADVISOR_FEE` -- read that constant's note before assuming it is
+    Ramos's number.
+    """
+
+    investment: float | None
+    fee: float
+    #: True when `investment` is the advisor's own entry rather than the
+    #: book's NAV, so the screen can say which it is showing.
+    investment_is_scenario: bool = False
+    fee_is_scenario: bool = False
+    #: The book's OWN net asset value, whatever was typed over it.
+    #:
+    #: Carried because the browser has to fall back to the same figure this
+    #: class does. Without it the live calculator cannot reproduce "an
+    #: unusable amount means the book's NAV" -- it would only know the
+    #: resolved value, which on a rejected input is already the fallback and
+    #: on an accepted one is not.
+    book_investment: float | None = None
+
+    @classmethod
+    def of(
+        cls,
+        workbook: Any,
+        *,
+        investment: Any = None,
+        fee: Any = None,
+    ) -> Scenario:
+        """Resolve typed inputs against the authoritative defaults.
+
+        Every rejection falls back to the default rather than raising: these
+        arrive from a hand-editable query string, and a page that 500s on a
+        stray character is worse than one that ignores it. A rejected value is
+        simply not a scenario, so the flags stay false and the screen goes on
+        reporting the book's own figures.
+        """
+        nav = _finite(getattr(workbook, "nav", None))
+
+        typed = _finite(investment)
+        if typed is not None and typed > 0.0:
+            amount, scenario_amount = typed, True
+        else:
+            amount, scenario_amount = nav, False
+
+        rate = _finite(fee)
+        if rate is not None and 0.0 <= rate < MAX_ADVISOR_FEE:
+            charge, scenario_fee = rate, True
+        else:
+            charge, scenario_fee = TEMPLATE_ADVISOR_FEE, False
+
+        return cls(
+            investment=amount,
+            fee=charge,
+            investment_is_scenario=scenario_amount,
+            fee_is_scenario=scenario_fee,
+            book_investment=nav,
+        )
 
 
 #: The heading column 9 carries when the calendar year behind it is unknown.
@@ -197,6 +296,53 @@ COLUMNS: tuple[ColumnSpec, ...] = (
         Kind.SIGNED_PERCENT,
         _NO_BLOOMBERG,
     ),
+    # ---------------------------------------------------------------- risk
+    #
+    # Four PER-HOLDING Bloomberg figures, and every one of them was already on
+    # `export.model.Holding` before this sheet displayed any of them: the
+    # export has read all four through `BLOOMBERG_BACKED` since the client
+    # workbook existed. Adding them here is a rendering change and nothing
+    # else -- no new read, no new field, no second pipeline.
+    #
+    # NONE of these is Ramos's own analytics, and none is the client-facing
+    # 10/32 risk score. They are the master workbook's columns M, O, P and N.
+    ColumnSpec(
+        "Beta",
+        "beta",
+        Group.RISK,
+        # A plain coefficient. `BETA_RAW_OVERRIDABLE` against the SPX INDEX --
+        # not the benchmark ETF Ramos's own beta uses -- raw, daily, over a
+        # trailing twelve months. `d.ratio`, never `d.pct`: a beta of 1.14
+        # shown as 114% is a different claim, not a rounding choice.
+        Kind.RATIO,
+        _NO_BLOOMBERG,
+    ),
+    ColumnSpec(
+        "Standard Deviation",
+        "standard_deviation",
+        Group.RISK,
+        # **A FRACTION, AND THIS IS THE ONE THAT COULD GO WRONG SILENTLY.**
+        # The master's formula is `IFERROR(BDP(...,"RK162")/100,
+        # BDP(...,"RK002")/100)` -- divided by a hundred on BOTH branches --
+        # so what is stored is 0.184, not 18.4, and the template renders it
+        # under a `0.00%` number format. `Kind.PERCENT` is therefore correct
+        # and `Kind.RATIO` would print `0.18` beside a heading everybody reads
+        # as a percentage.
+        Kind.PERCENT,
+        _NO_BLOOMBERG,
+    ),
+    ColumnSpec(
+        "R-Squared",
+        "r_squared",
+        Group.RISK,
+        # A fraction in [0, 1] -- `_NUMBER_BOUNDS` enforces it -- but NOT a
+        # percent here, because `RK398` arrives already divided and the master
+        # formats this column `#,##0.0000` rather than `0.00%`. The screen
+        # follows the workbook: `0.6500`, the way an R-squared is conventionally
+        # read, and the way the file an advisor downloads shows it.
+        Kind.RATIO,
+        _NO_BLOOMBERG,
+    ),
     ColumnSpec("Sharpe Ratio", "sharpe", Group.RISK, Kind.RATIO, _NO_BLOOMBERG),
     ColumnSpec(
         "Market Value",
@@ -250,12 +396,12 @@ COLUMNS: tuple[ColumnSpec, ...] = (
     ),
 )
 
-#: The eighteen headings, in order. What the contract test compares against.
+#: The twenty-one headings, in order. What the contract test compares against.
 HEADINGS: tuple[str, ...] = tuple(c.heading for c in COLUMNS)
 
 
 def headings(prior_year: int | None) -> tuple[str, ...]:
-    """The eighteen headings with column 9's year resolved."""
+    """The twenty-one headings with column 9's year resolved."""
     return tuple(
         prior_year_heading(prior_year) if c.field == "prior_year_return" else c.heading
         for c in COLUMNS
@@ -351,12 +497,56 @@ def projected_annual_income(value: Any, annual_yield: Any) -> float | None:
     return _finite(money * rate)
 
 
+def fee_monthly(investment: Any, fee: Any) -> float | None:
+    """`(fee / 12) * investment` -- the template's `U5`.
+
+    **DIVIDED FIRST, THEN MULTIPLIED**, because that is the order `U5` states
+    and this screen exists to agree with that file. The two orders differ only
+    in the last bits of a float, which is exactly the kind of difference that
+    turns into a penny nobody can account for when one surface rounds it up
+    and the other down.
+    """
+    amount, rate = _finite(investment), _finite(fee)
+    if amount is None or rate is None:
+        return None
+    return _finite((rate / 12.0) * amount)
+
+
+def fee_annual(investment: Any, fee: Any) -> float | None:
+    """`investment * fee` -- the annual charge the monthly one is twelfths of.
+
+    The template has no cell for this: `U3` is the rate and `U5` is the
+    monthly amount, so the annual amount was only ever implied. Stated here
+    because an advisor reading a fee line wants the year's figure beside the
+    month's, and computing it as `fee_monthly * 12` would report the rounding
+    of a division rather than the product.
+    """
+    amount, rate = _finite(investment), _finite(fee)
+    if amount is None or rate is None:
+        return None
+    return _finite(amount * rate)
+
+
+def net_distribution_monthly(monthly_income: Any, monthly_fee: Any) -> float | None:
+    """`monthly income - monthly fee` -- the template's `U7` (`Q5-U5`).
+
+    **AN ABSENT INCOME MAKES THIS ABSENT, never the negative of the fee.**
+    That is not a choice: `U7` is a subtraction, `#N/A` propagates through
+    one, and reporting "minus the fee" would tell a client their distribution
+    is negative when the truth is that Ramos could not total the income.
+    """
+    income, charge = _finite(monthly_income), _finite(monthly_fee)
+    if income is None or charge is None:
+        return None
+    return _finite(income - charge)
+
+
 # ------------------------------------------------------------------- the rows
 
 
 @dataclass(frozen=True, slots=True)
 class Row:
-    """One holding, as the eighteen columns see it.
+    """One holding, as the twenty-one columns see it.
 
     Every field but `ticker` is optional and `None` is drawn as a marked gap.
     `is_fund` and `linkable` are not columns: they decide whether the ticker
@@ -374,6 +564,13 @@ class Row:
     upside: float | None = None
     prior_year_return: float | None = None
     ytd_return: float | None = None
+    beta: float | None = None
+    #: The master's `RK162`/`RK002`, already divided by a hundred upstream --
+    #: a FRACTION. Named for the column rather than for the mnemonic because
+    #: `Holding.volatility` is the same number and the workbook heading is
+    #: `Standard Deviation`.
+    standard_deviation: float | None = None
+    r_squared: float | None = None
     sharpe: float | None = None
     market_value: float | None = None
     total_shares: float | None = None
@@ -387,6 +584,11 @@ class Row:
     #: than "might be one": `enrichment.etf.is_confirmed_fund`, never
     #: `is_fund_candidate`, because `'other'` means nothing has typed it.
     is_fund: bool = False
+    #: The security's own `asset_type`, carried ONLY so the shared
+    #: `api/funds.py::classification_cell` can be called with the value it
+    #: expects. `is_fund` remains the gate; both come from one
+    #: `security_facts` read, so they cannot disagree.
+    asset_type: str | None = None
     #: This ticker is a position on the model's CURRENT version, so the
     #: fund-detail route will resolve it.
     linkable: bool = False
@@ -414,34 +616,28 @@ class Summary:
 
     **The table does not depend on any of this.** A summary figure that cannot
     be produced is one absent line; it is never a reason to withhold the
-    eighteen columns, which are what the screen exists for.
+    twenty-one columns, which are what the screen exists for.
 
-    Five of the workbook's own summary fields are deliberately NOT here, and
-    `WITHHELD` names them on the screen rather than leaving a reader to wonder
-    whether they missed something:
+    **The fee is the advisor's own entry, and the block says so.** RC13
+    withheld Advisor Fee and Net Distribution entirely, on the argument that
+    quoting the template's 1.49% would turn something somebody typed into
+    Excel into a figure the application appears to stand behind. That argument
+    was right about QUOTING it and is answered by making it an INPUT: a number
+    the advisor types in front of a client is theirs, not Ramos's, and
+    `TEMPLATE_ADVISOR_FEE` is a starting point rather than an assertion.
 
-    - **Advisor Fee**, annual and monthly. The template's `U3` is a hard-coded
-      1.49% that Ramos does not write and cannot verify -- it is the firm's
-      own assumption, the same number in every workbook. Quoting it on a
-      screen would turn something somebody typed into Excel into a figure the
-      application appears to stand behind.
-    - **Net Distribution (Monthly)**, which is `Q5 - U5`: monthly income less
-      that same unverifiable fee. It cannot be more trustworthy than its
-      inputs.
-    - **Sharpe Ratio** and **R-squared**, at the portfolio level. The
-      template's `L5` is `SUMPRODUCT(N13:N31, H13:H31)`, and a weighted
-      average of per-holding Sharpe ratios is NOT the portfolio's Sharpe
-      ratio -- a diversified book's own is normally higher. This codebase
-      already reached that conclusion and acted on it: the export computes
-      `L5` and deliberately neither writes nor labels it. R-squared is the
-      same shape of error one column over. Printing either under the
-      portfolio's name would be a confident wrong answer, which is worse than
-      a stated absence.
-    - **Beta is the counter-example and is kept.** `Sigma w_i * beta_i` IS the
-      portfolio's beta: beta is linear in the weights, so the weighted average
-      and the portfolio figure are the same quantity rather than two that
-      happen to look alike. That is why `L3` is written and labelled where
-      `L5` is not.
+    **Portfolio Sharpe and R-squared are still absent, and still deliberately.**
+    The template's `L5` is `SUMPRODUCT(N13:N31, H13:H31)`, and a weighted
+    average of per-holding Sharpe ratios is NOT the portfolio's Sharpe ratio --
+    a diversified book's own is normally higher. The export computes `L5` and
+    neither writes nor labels it. R-squared is the same error one column over.
+    Both are now per-holding COLUMNS on the table, which is where a weighted
+    average of them was never the question.
+
+    **Beta is the counter-example and is kept.** `Sigma w_i * beta_i` IS the
+    portfolio's beta: beta is linear in the weights, so the weighted average
+    and the portfolio figure are one quantity rather than two that look alike.
+    That is why `L3` is written and labelled where `L5` is not.
     """
 
     #: Net asset value. The workbook's `Investment Amount`.
@@ -458,30 +654,20 @@ class Summary:
     estimated_monthly_income: float | None = None
     average_dividend_yield: float | None = None
 
-
-#: What the workbook's summary block carries and this one will not, with the
-#: reason each is withheld. Rendered as one line under the block: a reader who
-#: finds nothing cannot otherwise tell whether they missed it, the product
-#: lacks it, or this book has none.
-WITHHELD: tuple[tuple[str, str], ...] = (
-    (
-        "Advisor Fee",
-        "the workbook's 1.49% is the firm's own assumption, which Ramos "
-        "neither writes nor can verify",
-    ),
-    ("Net Distribution", "it is monthly income less that same unverified fee"),
-    (
-        "Sharpe Ratio and R-squared",
-        "a weighted average of per-holding ratios is not the portfolio's "
-        "ratio, and this is why the workbook computes but never labels them",
-    ),
-    (
-        "Theta",
-        "no measure of that name exists in this application, and guessing "
-        "which column the workbook meant would put a number under a Greek "
-        "letter on the strength of a heading",
-    ),
-)
+    #: The annual rate in force for this rendering, as a fraction. Always
+    #: present -- `Scenario` resolves a default -- because a fee line with no
+    #: rate beside it cannot be checked by the person reading it.
+    advisor_fee_rate: float = TEMPLATE_ADVISOR_FEE
+    advisor_fee_annual: float | None = None
+    advisor_fee_monthly: float | None = None
+    net_distribution_monthly: float | None = None
+    #: Whether each figure reflects something the advisor typed rather than
+    #: the book's own value, so the screen can label it.
+    investment_is_scenario: bool = False
+    fee_is_scenario: bool = False
+    #: The book's own NAV, published to the browser as its fallback so the
+    #: live calculator resolves an unusable amount the way the server does.
+    book_investment: float | None = None
 
 
 def weighted(pairs: Any) -> float | None:
@@ -510,7 +696,11 @@ def weighted(pairs: Any) -> float | None:
     return _finite(total) if seen else None
 
 
-def summary_for(workbook: Any, rows: tuple[Row, ...] = ()) -> Summary:
+def summary_for(
+    workbook: Any,
+    rows: tuple[Row, ...] = (),
+    scenario: Scenario | None = None,
+) -> Summary:
     """The summary block, quoting the same inputs the table quotes.
 
     Each weighted figure is `SUMPRODUCT(column, allocation)` over the holdings
@@ -518,12 +708,16 @@ def summary_for(workbook: Any, rows: tuple[Row, ...] = ()) -> Summary:
     `Holding` fields the sheet reads, so the block and the rows beneath it
     cannot disagree.
 
-    Beta appears here and in no column. That is not an oversight: the
-    eighteen-column contract does not carry it per holding, and a portfolio
-    figure whose per-holding inputs are off screen is still a figure with one
-    established definition. It is Bloomberg-backed
-    (`BETA_RAW_OVERRIDABLE` against the SPX index), so it goes absent when the
-    master has not been imported -- the honest reading, not a fault.
+    Beta appears here AND as a column now. The two are different questions
+    and both are worth answering: the column is each holding's own beta
+    against the SPX index, the summary is `Sigma w_i * beta_i`, which IS the
+    portfolio's beta because beta is linear in the weights. Sharpe and
+    R-squared get columns and no summary, for the reason the class docstring
+    gives.
+
+    `scenario` supplies the advisor's typed Investment Amount and Advisor Fee.
+    `None` means "use the book's own", which is what every non-interactive
+    caller wants and what the export already does.
     """
     holdings = tuple(getattr(workbook, "holdings", ()) or ())
 
@@ -532,7 +726,12 @@ def summary_for(workbook: Any, rows: tuple[Row, ...] = ()) -> Summary:
             (getattr(h, field, None), getattr(h, "weight", None)) for h in holdings
         ]
 
-    nav = _finite(getattr(workbook, "nav", None))
+    plan = scenario if scenario is not None else Scenario.of(workbook)
+    # THE SCENARIO'S AMOUNT, not the book's, because every dollar figure the
+    # rows already show was computed from it. A summary reading the book's NAV
+    # while the rows read the advisor's entry is a block that contradicts the
+    # table directly beneath it.
+    nav = plan.investment
     # The income total is the sum of the column the reader can see, not a
     # second derivation of it -- so a row showing a gap is a row that makes
     # the total a gap, visibly, rather than one quietly dropped from it.
@@ -560,6 +759,15 @@ def summary_for(workbook: Any, rows: tuple[Row, ...] = ()) -> Summary:
         estimated_annual_income=income,
         estimated_monthly_income=monthly,
         average_dividend_yield=average_yield,
+        advisor_fee_rate=plan.fee,
+        advisor_fee_annual=fee_annual(nav, plan.fee),
+        advisor_fee_monthly=fee_monthly(nav, plan.fee),
+        net_distribution_monthly=net_distribution_monthly(
+            monthly, fee_monthly(nav, plan.fee)
+        ),
+        investment_is_scenario=plan.investment_is_scenario,
+        fee_is_scenario=plan.fee_is_scenario,
+        book_investment=plan.book_investment,
     )
 
 
@@ -581,6 +789,8 @@ def rows_for(
     *,
     funds: frozenset[str] = frozenset(),
     linkable: frozenset[str] = frozenset(),
+    asset_types: Any = None,
+    scenario: Scenario | None = None,
 ) -> tuple[Row, ...]:
     """The sheet's rows, from the workbook the client export is built from.
 
@@ -594,8 +804,15 @@ def rows_for(
     are separate because they answer separate questions, and conflating them
     is the RC11 defect: one says this security IS a fund, the other says THIS
     MODEL holds it on its current version. A link needs both.
+
+    `scenario` supplies the advisor's typed Investment Amount. `None` means
+    "use the book's own NAV" -- the behaviour every non-interactive caller
+    wants. THE ALLOCATION IS NEVER TOUCHED BY IT: a scenario changes what the
+    book would be worth, never how it is divided.
     """
-    nav = getattr(workbook, "nav", None)
+    plan = scenario if scenario is not None else Scenario.of(workbook)
+    nav = plan.investment
+    types = asset_types or {}
     out: list[Row] = []
     for holding in getattr(workbook, "holdings", ()) or ():
         ticker = str(getattr(holding, "ticker", "") or "").strip().upper()
@@ -622,6 +839,12 @@ def rows_for(
                 upside=upside(target, price),
                 prior_year_return=_finite(getattr(holding, "prior_year_return", None)),
                 ytd_return=_finite(getattr(holding, "ytd_return", None)),
+                beta=_finite(getattr(holding, "beta", None)),
+                # `Holding.volatility` under this sheet's own heading. One
+                # number, two names: the master calls the column Standard
+                # Deviation and the enrichment field calls it volatility.
+                standard_deviation=_finite(getattr(holding, "volatility", None)),
+                r_squared=_finite(getattr(holding, "r_squared", None)),
                 sharpe=_finite(getattr(holding, "sharpe", None)),
                 market_value=value,
                 total_shares=total_shares(value, price),
@@ -633,6 +856,7 @@ def rows_for(
                 frequency=_text(getattr(holding, "frequency", None)),
                 projected_annual_income=projected_annual_income(value, rate),
                 is_fund=ticker in funds,
+                asset_type=types.get(ticker),
                 linkable=ticker in linkable,
             )
         )

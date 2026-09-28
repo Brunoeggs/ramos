@@ -107,6 +107,10 @@ class Sheet:
     summary: modelsheet.Summary
     prior_year: int | None
     provenance: Provenance
+    #: The two values this rendering was computed with. Carried so the screen
+    #: can populate its own inputs with what it actually used, rather than
+    #: with what it was asked for.
+    scenario: modelsheet.Scenario | None = None
     #: The client-facing risk score. `pipeline.modelrisk.displayed_for_portfolio`
     #: -- the model's own band midpoint, resolved from its name. NOT the
     #: measured figure, and nothing on this page depends on risk analytics
@@ -160,7 +164,7 @@ def opened_model(conn: Any, model_id: Any) -> dict[str, Any] | None:
 
 
 def _funds_and_links(conn: Any, model_id: str, tickers: list[str]) -> tuple[
-    frozenset[str], frozenset[str]
+    frozenset[str], frozenset[str], dict[str, str]
 ]:
     """Which tickers are confirmed funds, and which the drill-down resolves.
 
@@ -172,11 +176,16 @@ def _funds_and_links(conn: Any, model_id: str, tickers: list[str]) -> tuple[
     """
     funds: frozenset[str] = frozenset()
     linkable: frozenset[str] = frozenset()
+    # The raw `asset_type`, carried so the shared `classification_cell` can be
+    # called with the value it expects. `funds` stays the gate; both come from
+    # this one read, so they cannot disagree about what a security is.
+    types: dict[str, str] = {}
     try:
         facts = portfolio_store.security_facts(conn, tickers)
         funds = frozenset(
             t for t, f in facts.items() if etf.is_confirmed_fund(f.asset_type)
         )
+        types = {t: f.asset_type for t, f in facts.items() if f.asset_type}
     except Exception:  # noqa: BLE001 - one column, never the table
         log.exception("advisor: could not type the securities of %s", model_id)
     try:
@@ -186,7 +195,7 @@ def _funds_and_links(conn: Any, model_id: str, tickers: list[str]) -> tuple[
         linkable = frozenset(portfolio_store.current_position_tickers(conn, model_id))
     except Exception:  # noqa: BLE001
         log.exception("advisor: could not resolve linkable tickers for %s", model_id)
-    return funds, linkable
+    return funds, linkable, types
 
 
 def _provenance(conn: Any, model_id: str, reading: Any) -> Provenance:
@@ -229,8 +238,14 @@ def _provenance(conn: Any, model_id: str, reading: Any) -> Provenance:
     )
 
 
-def model_sheet(conn: Any, model_id: str) -> Sheet:
-    """One model's eighteen columns, its summary and its provenance.
+def model_sheet(
+    conn: Any,
+    model_id: str,
+    *,
+    investment: float | None = None,
+    fee: float | None = None,
+) -> Sheet:
+    """One model's twenty-one columns, its summary and its provenance.
 
     Raises `ExportUnavailable` for the refusals `export.read` already makes --
     no such model, a version that cannot be found, a book that prices out
@@ -250,8 +265,19 @@ def model_sheet(conn: Any, model_id: str) -> Sheet:
     tickers = [
         str(h.ticker).upper() for h in workbook.holdings if getattr(h, "ticker", None)
     ]
-    funds, linkable = _funds_and_links(conn, key, tickers)
-    rows = modelsheet.rows_for(workbook, funds=funds, linkable=linkable)
+    funds, linkable, types = _funds_and_links(conn, key, tickers)
+    # ONE resolution of the two inputs, against the real workbook, reused by
+    # the rows and the summary. Resolving twice would let a rejected amount
+    # reach one and not the other; resolving in the route would default the
+    # amount before this book's own NAV is known.
+    plan = modelsheet.Scenario.of(workbook, investment=investment, fee=fee)
+    rows = modelsheet.rows_for(
+        workbook,
+        funds=funds,
+        linkable=linkable,
+        asset_types=types,
+        scenario=plan,
+    )
 
     score = None
     try:
@@ -267,7 +293,8 @@ def model_sheet(conn: Any, model_id: str) -> Sheet:
         model_id=key,
         model_name=workbook.model_name,
         rows=rows,
-        summary=modelsheet.summary_for(workbook, rows),
+        summary=modelsheet.summary_for(workbook, rows, plan),
+        scenario=plan,
         prior_year=workbook.prior_year,
         provenance=_provenance(conn, key, reading),
         score=score,

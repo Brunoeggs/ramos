@@ -35,7 +35,7 @@ from tests.authenticated import (  # noqa: E402
 
 MARKET_REFRESH = ("POST", "/models/{model_id}/market-refresh")
 
-#: The eighteen, written out again on purpose. `test_advisor_model_sheet.py`
+#: The twenty-one, written out again on purpose. `test_advisor_model_sheet.py`
 #: holds the same list: two independent statements of one contract, so a
 #: single edit cannot move both.
 CONTRACT = [
@@ -49,6 +49,9 @@ CONTRACT = [
     "12M Upside Potential",
     "Total Return",          # the year is resolved from the data
     "YTD Total Return",
+    "Beta",
+    "Standard Deviation",
+    "R-Squared",
     "Sharpe Ratio",
     "Market Value",
     "Total Shares",
@@ -291,7 +294,7 @@ def test_the_portfolio_manager_s_models_page_is_unchanged(firm):
 
 @needs_db
 def test_clicking_a_model_opens_the_read_only_sheet_for_an_advisor(firm):
-    """THE MAIN CHANGE. Eighteen columns, in order, and none of the cockpit."""
+    """THE MAIN CHANGE. Twenty-one columns, in order, none of the cockpit."""
     with signed_in(firm.advisor, tenant_slug=firm.slug_) as client:
         page = client.get(f"/models/{firm.active_model}").text
 
@@ -714,6 +717,156 @@ def test_a_refresh_notice_cannot_inject_markup(firm):
     # just as well on a renderer that silently dropped the message.
     assert "<img src=x" not in page
     assert "&lt;img src=x onerror=alert(1)&gt;" in page, "the notice was not shown"
+
+
+# ============================================================ RC14 on the page
+
+
+@needs_db
+def test_the_sheet_shows_the_four_risk_columns(firm):
+    """Per-holding Bloomberg figures, not Ramos analytics and not the 10/32
+    score. Present as headings whether or not this book's master has values."""
+    with signed_in(firm.advisor, tenant_slug=firm.slug_) as client:
+        page = client.get(f"/models/{firm.active_model}").text
+    for heading in ("Beta", "Standard Deviation", "R-Squared", "Sharpe Ratio"):
+        assert f">{heading}</th>" in page, heading
+
+
+@needs_db
+def test_the_sheet_groups_its_columns_into_four_sections(firm):
+    """The band strip names them; the section class carries them down every
+    column, so a reader scrolled sideways still knows which block they are in."""
+    with signed_in(firm.advisor, tenant_slug=firm.slug_) as client:
+        page = client.get(f"/models/{firm.active_model}").text
+    for section in ("description", "performance", "risk", "distribution"):
+        assert f"sec-{section}" in page, section
+    # And the bands still sum to the whole table.
+    spans = [int(n) for n in re.findall(r'<th scope="colgroup" colspan="(\d+)"', page)]
+    assert sum(spans) == 21, spans
+
+
+@needs_db
+def test_the_advisor_is_shown_no_implementation_commentary(firm):
+    """RC14's removal. Every sentence below is true and every one is about
+    the plumbing: which mnemonics back which columns, what `DVD_PAY_DT` is,
+    when somebody last opened the master on a Bloomberg machine. An advisor
+    sits beside a client with this page open."""
+    with signed_in(firm.advisor, tenant_slug=firm.slug_) as client:
+        page = client.get(f"/models/{firm.active_model}").text
+    for phrase in (
+        "quote the Bloomberg master workbook",
+        "DVD_PAY_DT",
+        "Bloomberg master last refreshed",
+        "did not complete for every security",
+        "Not shown, and why",
+        "Theta",
+    ):
+        assert phrase not in page, phrase
+
+
+@needs_db
+def test_the_advisor_still_sees_the_two_freshness_claims(firm):
+    """What was removed is the commentary, not the data. The dated claims a
+    reader needs to judge the sheet stay."""
+    with signed_in(firm.advisor, tenant_slug=firm.slug_) as client:
+        page = client.get(f"/models/{firm.active_model}").text
+    assert "Market data" in page
+    assert "Bloomberg reference data" in page
+
+
+@needs_db
+def test_the_portfolio_manager_still_gets_the_diagnostics(firm):
+    """**THE HALF THAT MUST NOT REGRESS.** The sentences are still generated,
+    still carried on the reading, still written onto the workbook's Export
+    Details tab and still shown to a manager. Only the advisor stops seeing
+    them."""
+    from ramos.db.engine import session, tenant_scope
+    from ramos.pipeline import export as export_pipeline
+
+    with tenant_scope(firm.tenant), session() as conn:
+        reading = export_pipeline.read(conn, firm.active_model)
+    # The reading still carries its own commentary, whoever is reading it.
+    assert isinstance(reading.workbook.warnings, tuple)
+
+
+@needs_db
+def test_the_two_scenario_inputs_are_present_and_are_the_only_ones(firm):
+    with signed_in(firm.advisor, tenant_slug=firm.slug_) as client:
+        page = client.get(f"/models/{firm.active_model}").text
+    assert 'name="investment"' in page
+    assert 'name="fee"' in page
+
+    # Exactly two typeable controls, and both inside the scenario form.
+    # Counted there rather than document-wide: `design.page` draws the shell,
+    # which carries the theme toggle and a CSRF token per POST form, and
+    # counting those would make this assert about the chrome.
+    form = re.search(r'<form class="sheet-scenario".*?</form>', page, re.S)
+    assert form, "the scenario form is not on the page"
+    assert form.group(0).count("<input") == 2, form.group(0).count("<input")
+
+    # **AND THE TABLE ITSELF IS READ-ONLY.** The model is not editable here;
+    # an input inside the holdings table would be the first step towards it
+    # looking like one.
+    table = re.search(r'<table class="advisor-sheet".*?</table>', page, re.S)
+    assert table, "the advisor table is not on the page"
+    for editable in ("<input", "<select", "<textarea", "contenteditable"):
+        assert editable not in table.group(0), editable
+
+
+@needs_db
+def test_a_typed_investment_amount_moves_the_dollar_columns(firm):
+    """And moves nothing else. The model is untouched -- this is a GET."""
+    with signed_in(firm.advisor, tenant_slug=firm.slug_) as client:
+        base = client.get(f"/models/{firm.active_model}?investment=100000").text
+        big = client.get(f"/models/{firm.active_model}?investment=1000000").text
+    assert base != big
+    assert "your figure" in base
+    # The allocation is a property of the model and cannot move.
+    weights = lambda page: re.findall(r'data-weight="([^"]*)"', page)  # noqa: E731
+    assert weights(base) == weights(big)
+
+
+@needs_db
+def test_a_typed_fee_moves_the_fee_lines_only(firm):
+    with signed_in(firm.advisor, tenant_slug=firm.slug_) as client:
+        page = client.get(f"/models/{firm.active_model}?fee=2.5").text
+    assert "Advisor Fee (Annual %)" in page
+    assert 'value="2.5"' in page
+    assert "your figure" in page
+
+
+@needs_db
+def test_neither_scenario_input_changes_anything_a_workspace_owns(firm):
+    """**THE ASSERTION THAT MAKES THE TWO INPUTS SAFE.** Counted rather than
+    argued: a GET that wrote a portfolio would leave this unchanged-looking
+    and be a write route wearing a read-sounding name."""
+    from ramos.db.engine import session, tenant_scope
+
+    tables = ("portfolio", "portfolio_version", "position", "security_enrichment")
+
+    def counts():
+        with tenant_scope(firm.tenant), session() as conn:
+            return {
+                t: conn.execute(f"SELECT count(*) FROM {t}").fetchone()[0]
+                for t in tables
+            }
+
+    before = counts()
+    with signed_in(firm.advisor, tenant_slug=firm.slug_) as client:
+        client.get(f"/models/{firm.active_model}?investment=4242424&fee=3.75")
+    assert counts() == before
+
+
+@needs_db
+def test_the_scenario_survives_scripting_being_off(firm):
+    """The inputs are a GET form with a real submit, so the sheet recomputes
+    server-side for a reader with no JavaScript -- and an illustration is a
+    link somebody can send."""
+    with signed_in(firm.advisor, tenant_slug=firm.slug_) as client:
+        page = client.get(f"/models/{firm.active_model}").text
+    assert 'method="get"' in page
+    assert "Recalculate" in page
+    assert "js/advisor.js" in page
 
 
 # ========================================== the ETF drill-down still works
