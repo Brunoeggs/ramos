@@ -30,6 +30,8 @@ reference data every other module reads.
 
 from __future__ import annotations
 
+import ast
+import inspect
 import math
 import os
 import re
@@ -41,6 +43,7 @@ import pytest
 import cleanup
 from authenticated import signed_in
 from ramos.db import enrichment as store
+from ramos.db import risk as risk_store
 from ramos.db.engine import (
     reset_tenant_scope,
     session,
@@ -52,6 +55,7 @@ from ramos.db.repository import (
     upsert_price_bars,
     upsert_security,
 )
+from ramos.enrichment import etf
 from ramos.enrichment import workbook as wb
 from ramos.enrichment.types import Field, Source, Status
 from ramos.marketdata.types import (
@@ -1402,3 +1406,311 @@ def test_a_one_security_book_agrees_with_phase_2s_own_sharpe(securities, _scope)
 # days, so it covers the boundary those tests were built around without
 # depending on a knob to express it.
 
+
+
+# ====================================== RC15: a model-level ETF is an ordinary
+#                                        member of the master universe
+#
+# THE CONTRACT THESE PROVE WAS ALREADY TRUE, AND THAT IS THE FINDING. RC15
+# investigated whether a PM adding a brand-new ETF to a model has to type that
+# ticker into the master Bloomberg workbook by hand. It does not, and no
+# production code was changed to make it so: `active_universe` recomputes the
+# union straight from `position` with no `asset_type` filter, `sync_quietly`
+# fires from every mutating model handler, the universe hash moves the moment a
+# new `security_id` appears, and `_write_universe` writes a row and all twelve
+# formulas for every entry it is given.
+#
+# What was missing was a test that ADDED AN ETF. The existing regression --
+# `test_a_new_security_gets_a_row_and_its_formulas_without_intervention` -- uses
+# AAA/BBB/CCC, all fixtured as `asset_type="equity"`, so the equity case was
+# proven and the fund case was composed by inspection. These close that, and
+# they are the whole of RC15's Part 2: regression tests over behaviour that was
+# already correct, rather than a rewrite of it.
+
+ETF_NEW = "ZZENE"
+
+
+@pytest.fixture
+def new_etf(securities, _scope):
+    """A brand-new ETF nobody has held, created the way onboarding creates one.
+
+    `asset_type="etf"` is what `pipeline.onboard.ASSET_TYPE` writes when the
+    vendor answers "ETF". The `'other'` case -- the vendor answering nothing --
+    is covered separately below, because it is the one a genuinely unknown new
+    fund actually arrives as.
+    """
+    days = _weekdays(BARS, end=date.today())
+    with unscoped_session() as conn:
+        sid = upsert_security(
+            conn,
+            ETF_NEW,
+            name="Enrich A NEW FUND",
+            asset_type="etf",
+            issue_type="ETF",
+            has_dividend=False,
+        )
+        upsert_price_bars(
+            conn,
+            sid,
+            [
+                PriceBar(day=day, open=c, high=c * 1.01, low=c * 0.99,
+                         close=c, volume=1e6)
+                for day, c in zip(days, _closes(1.3, base=64.0))
+            ],
+        )
+    yield str(sid)
+    # `_clean()` FIRST. `position` carries a foreign key to `security`, so
+    # removing the security while any test's book still holds it raises
+    # `ForeignKeyViolation` -- and because that aborts the connection, the
+    # price-bar delete below never runs either.
+    _clean()
+    with unscoped_session() as conn:
+        conn.execute("DELETE FROM price_bar WHERE security_id = %s", (sid,))
+        conn.execute("DELETE FROM security WHERE id = %s", (sid,))
+
+
+def test_an_etf_added_to_a_model_enters_the_master_universe(new_etf, _scope):
+    """THE OWNER'S QUESTION, answered against the executing code.
+
+    A PM adds a brand-new ETF to a model. Nobody edits a workbook. The next
+    master Ramos generates contains it.
+    """
+    _clean()
+    model = _model("EtfA", {AAA: 1.0})
+    first = _sync(_scope)
+    assert first.status == "ok"
+    assert ETF_NEW not in first.added
+
+    _reweight(model, {AAA: 0.5, ETF_NEW: 0.5})
+    second = _sync(_scope)
+    assert second.status == "ok"
+    assert ETF_NEW in second.added, f"the ETF was not added: {second.added}"
+    assert _universe()[ETF_NEW]["is_active"]
+
+
+def test_an_ordinary_share_and_an_etf_enter_by_the_identical_path(new_etf, _scope):
+    """One universe, not two. No `asset_type` branch decides membership.
+
+    If a fund ever needed its own route into the master, that is the moment a
+    second Bloomberg pipeline starts -- so the property worth pinning is that
+    the two arrive indistinguishably.
+    """
+    _clean()
+    _model("EtfB", {BBB: 0.5, ETF_NEW: 0.5})
+    _sync(_scope)
+    universe = _universe()
+    assert {BBB, ETF_NEW} <= set(universe)
+    assert universe[BBB]["is_active"] and universe[ETF_NEW]["is_active"]
+
+
+def test_the_etf_gets_its_row_and_every_formula_without_intervention(
+    new_etf, _scope, tmp_path, monkeypatch
+):
+    """The equity regression, run for a fund. Nobody types a ticker.
+
+    Every one of the twelve enrichment columns arrives populated with the
+    Bloomberg call for THIS row's ticker cell -- not copied down, not offset by
+    one, not pointing at whichever row happened to be first.
+    """
+    _clean()
+    monkeypatch.setattr(
+        pipeline, "workbook_path", lambda _t=None: tmp_path / "master.xlsx"
+    )
+    _model("EtfC", {ETF_NEW: 1.0})
+    assert _sync(_scope).status == "ok"
+
+    book = openpyxl.load_workbook(tmp_path / "master.xlsx")
+    try:
+        sheet = book[wb.UNIVERSE_SHEET]
+        rows = {
+            sheet[f"B{r}"].value: r
+            for r in range(wb.FIRST_ROW, (sheet.max_row or 0) + 1)
+            if sheet[f"B{r}"].value
+        }
+        assert ETF_NEW in rows, "the new ETF has no row in the master workbook"
+        row = rows[ETF_NEW]
+        for field, formula_col, _kept in wb._field_columns():
+            formula = sheet[f"{formula_col}{row}"].value
+            assert formula and formula.startswith("="), (
+                f"{field.value} has no formula on the ETF's row"
+            )
+            assert f"{wb.TICKER_COLUMN}{row}" in formula, (
+                f"{field.value}'s formula points at the wrong row"
+            )
+    finally:
+        book.close()
+
+
+def test_an_untyped_new_security_is_still_offered_to_bloomberg(_scope, tmp_path,
+                                                               monkeypatch):
+    """`'other'` is how a genuinely new fund actually arrives, and it converges.
+
+    `pipeline.onboard` writes `UNKNOWN_ASSET_TYPE` when the vendor does not
+    classify a ticker, and a security nothing authoritative has typed is
+    exactly the one whose composition is worth asking Bloomberg about. It is a
+    fund candidate, so it gets an ETF Master row and its own holdings sheet;
+    once Bloomberg answers that it is a share, `apply_classification` retypes
+    it and it drops out on the next sync. Nothing here is special-cased.
+    """
+    _clean()
+    monkeypatch.setattr(
+        pipeline, "workbook_path", lambda _t=None: tmp_path / "master.xlsx"
+    )
+    days = _weekdays(BARS, end=date.today())
+    with unscoped_session() as conn:
+        sid = upsert_security(conn, "ZZENU", name="Enrich UNTYPED",
+                              asset_type="other", has_dividend=False)
+        upsert_price_bars(
+            conn, sid,
+            [PriceBar(day=d, open=c, high=c * 1.01, low=c * 0.99, close=c,
+                      volume=1e6)
+             for d, c in zip(days, _closes(0.4, base=31.0))],
+        )
+    try:
+        _model("EtfD", {"ZZENU": 1.0})
+        assert _sync(_scope).status == "ok"
+        assert etf.is_fund_candidate("other")
+        book = openpyxl.load_workbook(tmp_path / "master.xlsx")
+        try:
+            tickers = {
+                book[wb.UNIVERSE_SHEET][f"B{r}"].value
+                for r in range(wb.FIRST_ROW,
+                               (book[wb.UNIVERSE_SHEET].max_row or 0) + 1)
+            }
+            assert "ZZENU" in tickers
+        finally:
+            book.close()
+    finally:
+        _clean()
+        with unscoped_session() as conn:
+            conn.execute("DELETE FROM price_bar WHERE security_id = %s", (sid,))
+            conn.execute("DELETE FROM security WHERE id = %s", (sid,))
+
+
+def test_an_etfs_constituents_do_not_enter_the_master_universe(new_etf, _scope):
+    """THE OTHER HALF, and the one that would hurt if it were wrong.
+
+    A model holding SPY must not put five hundred company tickers into a
+    workbook whose every row is twelve volatile Bloomberg formulas --
+    `MAX_UNIVERSE` is 500 and the bound is about Excel rather than about Ramos.
+    Only the fund's OWN ticker is enriched; its look-through constituents are a
+    separate concern reached through `etf_holding`, which this query does not
+    name.
+
+    Asserted twice: on the stored composition not reaching the universe, and on
+    the SQL itself, because a future join would be invisible in the first check
+    if no snapshot happened to be stored.
+    """
+    _clean()
+    with unscoped_session() as conn:
+        risk_store.upsert_bloomberg_holdings(
+            conn,
+            new_etf,
+            as_of=date(2026, 6, 30),
+            rows=[
+                etf.HoldingRow(key="ZZCON1", name="A CONSTITUENT", weight=0.6),
+                etf.HoldingRow(key="ZZCON2", name="ANOTHER ONE", weight=0.4),
+            ],
+            disclosed_weight=1.0,
+            request_id="rc15-constituents",
+        )
+    _model("EtfE", {ETF_NEW: 1.0})
+    assert _sync(_scope).status == "ok"
+
+    universe = _universe()
+    assert ETF_NEW in universe
+    assert "ZZCON1" not in universe
+    assert "ZZCON2" not in universe
+
+    source = inspect.getsource(store.active_universe)
+    assert "etf_holding" not in source, (
+        "the master universe query now reads fund constituents"
+    )
+
+
+def test_the_universe_query_filters_on_no_asset_type(new_etf, _scope):
+    """The structural reason a fund needs no special handling.
+
+    Asserted on the SQL rather than on an outcome: a filter added later would
+    be invisible to the behavioural tests above on any workspace that happened
+    to hold no funds.
+    """
+    source = inspect.getsource(store.active_universe)
+    assert "asset_type" in source, "the query no longer even selects asset_type"
+    lowered = source.lower()
+    for forbidden in ("where s.asset_type", "and s.asset_type", "asset_type ="):
+        assert forbidden not in lowered, (
+            f"the master universe now filters on {forbidden!r}"
+        )
+
+
+def test_there_is_one_bloomberg_pipeline_and_the_etf_uses_it(new_etf, _scope):
+    """No second orchestration, and no second workbook.
+
+    The ETF layer is written into the SAME file by the SAME `sync` call --
+    `_fund_candidates` runs inside it -- rather than by a parallel path with
+    its own trigger, its own generation and its own import.
+    """
+    # `_sync` is the worker; `sync` is the wrapper that takes the advisory
+    # lock around it. The fund layer is built inside the worker, in the same
+    # pass as the twelve advisor columns.
+    source = inspect.getsource(pipeline._sync)
+    assert "_fund_candidates(" in source
+    assert "_write_universe" not in inspect.getsource(pipeline._fund_candidates)
+    # And the ETF layer is written into the file the universe already names --
+    # one `workbook_path`, so there is no second master to keep in step.
+    assert inspect.getsource(pipeline._sync).count("workbook_path") <= 1
+
+
+def test_nothing_in_the_enrichment_path_calls_bloomberg_at_runtime(new_etf):
+    """The master is a FILE a person refreshes on a Bloomberg workstation.
+
+    Production runs in AWS with no terminal and no add-in. Ramos writes BQL
+    formulas into a workbook and reads back what somebody else's Excel
+    computed; it never dials Bloomberg, and a network call appearing in this
+    path would be a production outage rather than a feature.
+    """
+    import ramos.enrichment.workbook as workbook_module
+
+    # COMMENTS AND DOCSTRINGS STRIPPED FIRST. `pipeline/enrichment.py` carries
+    # a comment ending "...between requests." and the first draft of this test
+    # failed on it -- the same trap as `assert "head-object" in script` passing
+    # on a comment saying not to use head-object. Assert on what runs.
+    for module in (pipeline, workbook_module, etf):
+        tree = ast.parse(inspect.getsource(module))
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                 ast.ClassDef, ast.Module)):
+                body = getattr(node, "body", [])
+                if (
+                    body
+                    and isinstance(body[0], ast.Expr)
+                    and isinstance(body[0].value, ast.Constant)
+                    and isinstance(body[0].value.value, str)
+                ):
+                    node.body = body[1:] or [ast.Pass()]
+        executable = ast.unparse(tree)
+        for forbidden in ("blpapi", "requests.", "httpx.", "urlopen", "socket."):
+            assert forbidden not in executable, (
+                f"{module.__name__} reaches {forbidden}"
+            )
+
+
+def test_a_bloomberg_absence_stays_a_cell_level_absence_for_a_fund(new_etf):
+    """`#N/A Field Not Applicable` is a fact about ONE field of ONE security.
+
+    An ETF has no GICS industry and Bloomberg says so. That must cost that
+    cell and nothing else -- not the fund's other eleven columns, and not any
+    other security's. `sentinel_reason` is keyed on the `#N/A` prefix rather
+    than on a list of remembered reasons, so a wording nobody has seen still
+    reads as an absence instead of being stored as an industry name.
+    """
+    from ramos.enrichment import types as etypes
+
+    for sentinel in (
+        "#N/A N/A",
+        "#N/A Field Not Applicable",
+        "#N/A Invalid Security",
+    ):
+        assert etypes.sentinel_reason(sentinel), sentinel
+    assert etypes.sentinel_reason("Biotechnology") is None

@@ -3490,16 +3490,23 @@ interval of [−0.0809, +0.0705]. Every linear model that satisfies all five ban
 needs a coefficient that is economically backwards. Deciding it needs the real
 composition of those four funds, which needs the owner's Bloomberg round trip.
 
-**SUPERSEDED FOR THE DISPLAYED SCORE (RC10).** The figure the product shows is
-now the strategic model's own band midpoint -- Model 1 -> 10, 2 -> 15, 3 -> 19,
-4 -> 23, 5 -> 29 -- resolved from the portfolio's canonical name and carrying
-`assignment_source: "name"`. It is a restatement of the assignment and cannot
-detect a book running away from its model; `modelrisk.score()` still computes
-the measured figure as an internal diagnostic, and the paragraph below still
-governs THAT function. See the banner at the top of
-`docs/ramos-8-32-risk-score.md`. The change was made because calibration
-3.0.0's beta requirement blanked the Models page whenever no benchmark
-resolved.
+**SUPERSEDED FOR THE DISPLAYED SCORE (RC10, REPLACED AGAIN IN RC15).** RC10
+made the displayed figure the strategic model's own band midpoint -- Model 1 ->
+10, 2 -> 15, 3 -> 19, 4 -> 23, 5 -> 29 -- resolved from the portfolio's
+canonical NAME and carrying `assignment_source: "name"`. That was always
+declared a stand-in, and RC15 removed it: `model_for_name`,
+`normalise_model_name`, `MODEL_ASSIGNMENT_SOURCE` and `Model.canonical_score`
+are gone, and the figure is now `portfolio.risk_score_min` /
+`risk_score_max` -- two integers a portfolio manager enters. A model called
+"Model 1" receives nothing until somebody classifies it. See *The risk score
+becomes a decision, and a fund shows its shape* below.
+
+What is unchanged is everything this section is actually about.
+`modelrisk.score()` still computes the MEASURED figure as an internal
+diagnostic, it is still the only thing that can detect a book running away
+from its model, and every paragraph below still governs THAT function. RC10's
+reason for moving off it also stands: calibration 3.0.0's beta requirement
+blanked the Models page whenever no benchmark resolved.
 
 **So do not implement any of the rejected candidates** -- in the MEASURED
 score -- in particular
@@ -4028,6 +4035,281 @@ without it).
 
 Testing: `... pytest services/analytics/tests/test_advisor_model_sheet.py -q`
 (~3 s, no DB), `... test_advisor_role_models.py -q` (~90 s, needs DB).
+
+## The risk score becomes a decision, and a fund shows its shape
+
+Not a phase. It moves no engine, no formula, no hash, no window and no
+methodology. Three changes: the fund drill-down draws its composition, the
+model risk score stops being derived from a portfolio's NAME and becomes two
+integers a portfolio manager enters, and the ETF-to-Bloomberg contract is
+pinned by tests rather than by inspection.
+
+| Concern | File |
+|---|---|
+| **The ring: top-n, the remainder, and what has no arc** | `ramos/enrichment/etf.py` — `Allocation`, `allocation_slices` |
+| The arcs themselves | `ramos/api/charts.py` — `donut_chart` |
+| The section, above the table | `ramos/api/funds.py` — `_allocation` |
+| Legend/arc emphasis, progressive only | `api/static/js/funds.js` |
+| **The axis a PM may use, and its validator** | `ramos/alignment/modelscale.py` — `RiskRange`, `parse_risk_range` |
+| The displayed figure | `ramos/alignment/modelrisk.py` — `ModelAssignment` |
+| Reading and writing it | `ramos/db/portfolios.py` — `risk_ranges_for`, `set_risk_range` |
+| The two columns | migration `018_model_risk_range.sql` |
+
+### The ring cannot flatter the fund
+
+**The circle is the fund, not the disclosed part of it.** An arc's sweep is its
+published weight against `Allocation.denominator`, which is `1.0` unless the
+published weights exceed it. So a fund that discloses 43.87% of itself — IWM
+does, publishing 250 of 1,941 holdings — draws a ring nine-twentieths full and
+leaves the rest as a labelled track.
+
+Scaling those arcs to close the ring would assert that the undisclosed tail
+resembles the disclosed head. `risk/lookthrough.py`,
+`etf_holding_summary.residual_weight` and `WeightAudit` were each built
+separately to avoid making exactly that claim, and a donut is the fourth place
+it could have got in — because a full ring looks finished and a partial one
+looks broken. **Every number the reader sees is the published one; only the
+geometry is bounded.**
+
+**Top-n plus `Other` equals the snapshot by construction**, not by careful
+arithmetic at the call site. `other` is `audit_weights(rows).total` less the
+weights drawn individually, so every countable weight is either its own arc or
+inside the remainder. Ten or fewer constituents get no `Other` at all, and an
+`ALLOCATION_EPSILON` of 5e-7 stops a ring whose slices account for everything
+sprouting a hairline remainder out of the last bits of a float.
+
+**A weight that cannot be an arc is excluded and named.** A negative weight is
+a short or an offsetting cash line; an absent one is a holding Ramos could not
+size. Taking the magnitude of a negative would draw a hedge as a second long
+position, which `risk/decomposition.py` already refuses to produce. Both stay
+in the table, and the screen says how many have no arc and why.
+
+**`overflow` is measured against the denominator, never against coverage**, and
+the difference is the whole of the CLIP case. CLIP publishes positive bills
+against a negative cash line, so its weights total 100% while the arcs that can
+be drawn total 110%. Read off `coverage` the screen would have said nothing,
+and a holding labelled 50.00% would have been drawn as 45.5% of a circle with
+nothing anywhere to explain it.
+
+**One snapshot, one ranking.** `pipeline.funds.fund_detail` builds
+`top_holdings` and `allocation` from the same `HoldingRow` list in the same
+call, through the same `top_holdings` function. A chart describing a different
+composition from the table beneath it is unreachable rather than merely
+unlikely — there is one list and it is on the payload.
+
+**A sequential ramp, not a palette.** The slices are already ordered largest to
+smallest, and one hue mixed toward the surface in decreasing strength encodes
+that ordering a second time. Eleven unrelated hues would assert eleven
+unrelated categories, which is both the rainbow this was asked not to be and a
+claim the data does not support. `Other` is a neutral rather than the faintest
+step, because it is a bag of holdings rather than the eleventh one. Built with
+`color-mix` inline for the reason RC14's section tints were: a token must be
+declared in `:root` and in both dark blocks, and
+`test_both_themes_define_every_token` rightly fails one that is not.
+
+The ring is `aria-hidden` with the legend beside it as the accessible reading —
+the pattern `api/stats.py`'s chord diagram established — and the table below
+carries every figure a third time. `funds.js` pairs a legend row with its arc
+on hover and does nothing else: no element is created, no `innerHTML` written,
+no number read. A fund with no composition draws **nothing**, because a
+zero-slice ring reads as "this fund is empty" rather than "Ramos holds no
+composition", and the screen already has a worded empty state.
+
+### A name is not a risk assessment
+
+**`model_for_name` is gone, with `normalise_model_name`, `_CANONICAL_NAMES`,
+`MODEL_ASSIGNMENT_SOURCE` and `Model.canonical_score`.** Together they resolved
+a portfolio called "Model 3" to the third strategic band and displayed its
+midpoint, 19, as that portfolio's risk score. It was always declared a stand-in
+— the comment that shipped with it said in as many words that there was no
+persisted assignment to read — and this is the release that persists one.
+
+A model newly created and called "Model 1" now receives **nothing** until
+somebody classifies it. That was the defect: a name that merely looks like a
+classification is worse than no figure at all.
+
+`MODELS` stays. Its `low`/`high` are the questionnaire's own authoritative
+bands and `model_for_questionnaire` / `model_for_score` still classify against
+them for the MEASURED score. What went is the step that turned a band into a
+portfolio's score.
+
+**The stored range is 0–32 while the questionnaire's own floor is 8**, and the
+difference is deliberate. A client cannot score below 8 — eight questions, one
+point minimum — but a cash or short-duration sleeve is less risky than anything
+that instrument can say about a person, and forcing a PM to file it as
+Conservative would be the application overruling them. `RANGE_MAX` is derived
+from `QUESTIONNAIRE_MAX` rather than retyped, so a ninth question would move
+both together.
+
+**Integers, and `bool` is refused before `int`.** `isinstance(True, int)` is the
+oldest silent accept in Python and would store a risk range of 1 to 1 for a
+checkbox. A whole float is narrowed (an HTML number input round-trips `8.0`);
+`8.5` is refused rather than truncated, because truncating answers a different
+question from the one asked. Every refusal names the field and the reason — a
+form that answers "invalid input" teaches the reader to guess.
+
+**One presentation, chosen once.** `8–10`, and a single-point range as `10`
+rather than `10–10`, decided by `RiskRange.label` so the PM list, the advisor
+list, the cockpit and the client workbook cannot disagree about which form to
+use.
+
+**`ModelAssignment` is deliberately not a `ModelScore`.** A `ModelScore`
+carries a volatility, a downside, an adjustment total, a history state and an
+observation count, and every one of those would be permanently `None` here. A
+type whose fields are mostly absent invites a reader to wonder what would fill
+them, and the answer — nothing, ever, because this was not measured — is better
+said by not having them. `modelrisk.score` is untouched and still measures a
+book on this axis; it remains the only thing that can answer "is this book
+running at the risk its model claims?".
+
+**The cockpit section shrank, and that is the point.** It used to print the
+history state, the observation count, the coverage and a paragraph explaining
+the 95% six-month decline ladder the figure came off. None of that is true of a
+typed-in range. Keeping them beside it would have been the screen asserting an
+evidential basis that does not exist — the most expensive kind of leftover,
+because it reads as rigour.
+
+**The wire dropped `risk_score`, and its absence is the contract.** A range of
+8 to 10 has no scalar that is not an invention, so the key is replaced by the
+two bounds rather than filled with one of them. A consumer still reading it
+gets a `KeyError` rather than a plausible wrong number. `band` went for a
+related reason: 15 to 18 spans Model 2 and Model 3, so naming one would infer a
+strategic model from a range entered for its own sake. The route is
+browser-session JSON — not `/api/v1`, not MCP, not `pipeline.readonly` — so
+nothing outside this application held the old shape.
+
+**Column F of the client comparison sheet is text now.** It holds the range,
+styled with the index column O already used, so no new style enters
+`xl/styles.xml`. Writing the minimum would report every model as more
+conservative than its own classification; a midpoint would put a figure in a
+client's spreadsheet that no screen shows. `Risk Band` became `Risk Score
+Basis` and says who assigned it — the column existed so a reader would not have
+a figure on an axis the workbook never explains, and that is what explains it
+now.
+
+### Where the range lives, and why not on the version
+
+`portfolio`, beside `name`, `status`, `basis` and `rebalance_policy`. Three
+reasons, in the order they matter:
+
+1. **`portfolio_version` has no forward-copy.** `save_version` writes an
+   explicit column list and re-inserts positions from the draft; it clones
+   nothing. A version-level range would need threading through create, save,
+   restore and duplicate, and the first site anybody forgot would silently null
+   a model's classification on its next save.
+2. **`portfolio_version` has taken no column in nine phases.** Its whole
+   contract is that it is never edited after creation — one writer module, one
+   `UPDATE` in the entire codebase, and that one only clears `is_current`. A
+   field a PM revises is the wrong shape for it.
+3. **Activation is a single-column `UPDATE` on `portfolio`**, tested to change
+   nothing else, so a sibling column survives it by construction.
+
+So changing a range changes it for the model, and every historical version is
+read with today's range — exactly as `rebalance_policy` has behaved since Phase
+0. Where a figure must be pinned to a moment, Phase 7 **copies** it into
+`AnalysisSnapshot` at build time, which already freezes `portfolio_name` and
+`rebalance_policy` that way. That, and not a version column, is this codebase's
+mechanism for "what did this say in March".
+
+**Nullable with no default, because there is nothing to default to.** `status`
+could default to `'active'` since every existing row genuinely was active; no
+model has ever carried a PM-assigned range, so any default would be the
+migration inventing a classification and attributing it to a person. `NULL`
+means "nobody has classified this yet", which is true of every row and is a
+state the screens render as `Not classified` — never as a dash, a zero or a
+failure.
+
+`pf_risk_range` makes a half-set pair unrepresentable. A row with a minimum and
+no maximum is not a range, and every reader would have to invent the missing
+end or refuse.
+
+**The backfill is a one-time preservation of state, not name-based behaviour.**
+Migration 018 gives the five strategic models the single-point ranges equal to
+what they displayed the day before — 10, 15, 19, 23, 29 — matching on the same
+whole normalised name the deleted resolver matched. Deploying changes nothing a
+reader sees for those five, and a PM can widen each into a real band. After
+that statement runs, no code path reads a portfolio's name to reach a score,
+and `test_risk_range.py` asserts that over the executable source with
+docstrings and comments stripped — because the modules carry tombstone comments
+that name the deleted function.
+
+**Getting "one-time" actually right took two corrections, and both were found
+in review after a dev run had already looked correct.**
+
+*It is a loop over workspaces.* `portfolio` carries FORCE row-level security,
+and FORCE binds the table's owner too. `jobs.migrate` applies every file on one
+connection, and migration 004 sets `ramos.tenant_id` to the **bootstrap**
+workspace at session level so its own population statements can see their rows
+— a scope still in force when 018 runs. So a bare `UPDATE portfolio SET …` does
+not no-op: it succeeds for bootstrap and silently skips every other workspace.
+On a single-workspace database — which is what a developer checks against — it
+looks perfectly correct. Measured before the fix: a model named "Model 3" in a
+second workspace kept a NULL range while the migration reported success.
+`set_config(…, true)` is transaction-local, so the loop cannot leave the
+session pinned to the last tenant it touched.
+
+*And `IS NULL` is not a "never applied" marker.* `jobs.migrate` keeps no
+ledger and re-executes every file on every deployment. RC15 also ships
+**clearing** a classification as a supported act, which writes `NULL, NULL` —
+the exact state that guard reads as "never backfilled". So the sequence was:
+RC15 ships and "Model 1" becomes 10; a PM deliberately un-classifies it; the
+next release deploys; 018 re-runs, the name still matches, and the range is
+restored **from the model's name**. The one defect this release exists to
+delete, reintroduced on a schedule, against the portfolio most likely to be
+named "Model 1" for real. The boundary is therefore *recorded* —
+`model_risk_backfill`, a write-once singleton — rather than inferred from the
+data, on the same reasoning `enrichment_epoch` is built on. It is global
+rather than per tenant, because a workspace created after RC15 has nothing to
+preserve and a model somebody names "Model 1" next year must receive nothing.
+
+The name predicate is **not** character-for-character identical to
+`normalise_model_name`, and the comment claiming it was is corrected in the
+migration: Postgres's `\s` collapses U+180E where Python's `str.split()` does
+not, and the reverse holds for U+001C–U+001F. Both need an invisible control
+character inside a stored name, and the marker bounds the exposure to one
+statement against names that already exist.
+
+**Only a PM role may set it, server-side.** The two inputs ride the builder's
+existing `POST /portfolios/{id}`, which is `PORTFOLIO_WRITE`. No route was
+added and no permission created, so a viewer is refused by the middleware
+before any handler runs — which holds whether or not a form was rendered and
+whether or not one was hand-built. A refusal re-renders the form with the
+reason and **keeps what was typed**, because clearing the box on a refusal is
+how somebody saves a model with no classification while believing they set one.
+
+### The ETF contract was already correct, and is now pinned
+
+A brand-new ETF added to a model enters the master Bloomberg workbook
+automatically, and **no production code was changed to make that true**.
+`db.enrichment.active_universe` recomputes the union straight from
+`position`/`portfolio_version`/`portfolio` with no ticker allow-list and no
+`asset_type` filter; `schedule_sync` fires from every mutating model handler;
+`record_generation` advances the moment a new `security_id` moves the universe
+hash; `_write_universe` writes a row and all twelve BQL formulas for every
+entry. `_fund_candidates` accepts `etf`, `fund` and `other` in the same `_sync`
+pass, so the fund also gets its ETF Master row and its own `_BQL_<TICKER>`
+sheet.
+
+What was missing was a test that added an ETF: the existing regression uses
+tickers fixtured as `asset_type="equity"`, so the equity case was proven and
+the fund case was composed by inspection. RC15 adds that, plus the other half —
+**an ETF's constituents never enter the master universe.** A model holding SPY
+must not put five hundred company tickers into a workbook whose every row is
+twelve volatile Bloomberg formulas; `MAX_UNIVERSE` is 500 and the bound is
+about Excel. Asserted twice: behaviourally, and on `active_universe`'s SQL
+never naming `etf_holding`, because a future join would be invisible to the
+first check on a workspace holding no funds.
+
+One correction worth recording: a brand-new ticker needs the builder's
+**Onboard** action before a save will accept it. There is no auto-create path —
+`_resolve_security_ids` raises `UnknownTickerError` and both the JSON API and
+the browser builder refuse the save. So "add an ETF and it appears in the
+master" means *after the security legitimately exists*, which is the workflow
+the owner described.
+
+Testing: `... pytest services/analytics/tests/test_fund_chart.py
+tests/test_risk_range.py -q` (~3 s, no DB), `... test_risk_range_api.py -q`
+(~60 s, needs DB), `... test_fund_detail_api.py -q` (~40 s, needs DB).
 
 ---
 

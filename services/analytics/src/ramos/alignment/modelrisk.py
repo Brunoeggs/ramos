@@ -85,11 +85,14 @@ from ramos.alignment.portfolio import (
 
 __all__ = [
     "ADJUSTMENT_SCALE",
+    "ASSIGNMENT_SOURCE_PM",
     "FULL_HISTORY_SESSIONS",
     "HistoryState",
+    "ModelAssignment",
     "ModelScore",
     "MODEL_RISK_VERSION",
     "SHORT_HISTORY_SESSIONS",
+    "assignment_for_range",
     "history_coverage",
     "history_state",
     "score",
@@ -308,60 +311,128 @@ def _observations(risk: dict[str, Any], analytics: dict[str, Any]) -> int | None
     return None
 
 
-def score_for_model_name(name: Any) -> ModelScore:
-    """THE DISPLAYED RISK SCORE. A model's own band, not a measurement.
+#: Where a model's risk classification came from. One value, because there is
+#: now one source: a portfolio manager typed it and this application stored it.
+#:
+#: RC14 and earlier carried `"name"` here, which said honestly that no
+#: assignment had been recorded and the figure had been resolved from the
+#: portfolio's own name. That is gone. A payload carrying `"pm_range"` is
+#: making a much stronger claim -- that a person decided this -- and it is now
+#: a claim the database can be asked to substantiate.
+ASSIGNMENT_SOURCE_PM = "pm_range"
 
-    **This is a deliberate product change and it replaces `score()` on every
-    client-facing surface.** The displayed figure is now the canonical score of
-    the strategic model the portfolio IS -- `modelscale.Model.canonical_score`,
-    the midpoint of the model's documented questionnaire range. It is a
-    restatement of the model's classification, and the honest way to read
-    "Model 2 -> 15 / 32" is "this book is run as Model 2, whose band is 13-16".
 
-    Say plainly what that costs, because a future reader will otherwise assume
-    it is analysis: this number CANNOT detect that a Model 3 book is carrying
-    Model 5 risk. The measured score could, and `score()` below still computes
-    it. What changed is which of the two a client sees.
+@dataclass(frozen=True, slots=True)
+class ModelAssignment:
+    """A model's PM-entered risk classification, ready to render.
 
-    **Nothing in the risk engine can withhold it.** Not beta, not modelled
-    volatility, not a benchmark, not shared return history, not the covariance
-    matrix. That is the whole point: calibration 3.0.0 added a beta gate
-    (`modelrisk.py` `score()`, the `factor.beta` branch), portfolio beta is
-    absent whenever no benchmark resolves, and the Models page went blank for
-    books whose data was fine. A band cannot be withheld by an estimator it
-    does not consult.
+    **Deliberately not a `ModelScore`.** A `ModelScore` is the result of a
+    measurement: it carries a volatility, a downside, an adjustment total, a
+    history state and a count of the observations behind it, and every one of
+    those fields would be permanently `None` here. A type whose fields are
+    mostly absent is a type inviting a reader to wonder what would fill them,
+    and the answer -- nothing, ever, because this was not measured -- is better
+    said by not having them.
 
-    An unrecognised name returns `ScoreStatus.RISK_UNAVAILABLE` with a stated
-    reason. It does NOT return a number: a portfolio that is not one of the
-    five has no band on this axis, and inventing one would fabricate the only
-    thing this figure is.
+    It is also not a score in the ordinary sense: there is no single number. A
+    PM who classifies a model as 8 to 10 has said something a midpoint would
+    throw away, and computing one would be this application inferring a risk
+    figure, which is the whole practice RC15 removes.
+
+    `None` for `risk_range` is the ordinary state of a model nobody has
+    classified yet, and it renders as a stated absence rather than as a blank
+    or a zero.
     """
-    model = modelscale.model_for_name(name)
-    if model is None:
-        return ModelScore(
-            status=ScoreStatus.RISK_UNAVAILABLE,
-            note=(
-                "This portfolio is not one of the five strategic models, so it "
-                "has no model risk score. The score shown for a model is that "
-                "model's own band; a book outside them has no band to show, "
-                "and a number here would be invented rather than assigned."
-            ),
-            assignment_source=None,
-        )
 
-    value = float(model.canonical_score)
-    return ModelScore(
+    status: ScoreStatus = ScoreStatus.AVAILABLE
+    risk_range: modelscale.RiskRange | None = None
+    assignment_source: str | None = None
+    note: str = ""
+    model_risk_version: str = MODEL_RISK_VERSION
+
+    @property
+    def available(self) -> bool:
+        return self.risk_range is not None
+
+    @property
+    def label(self) -> str:
+        """`8-10`, `10`, or empty. The one place every screen asks."""
+        return "" if self.risk_range is None else self.risk_range.label
+
+    def as_dict(self) -> dict[str, Any]:
+        """The wire shape.
+
+        **`risk_score` is deliberately absent, and its absence is the change.**
+        RC14's payload carried a single `risk_score` float because the figure
+        was a band midpoint. There is no such number now -- a range of 8 to 10
+        has no scalar that is not an invention -- so the key is replaced by the
+        two bounds rather than filled with one of them. A consumer reading
+        `risk_score` will get a `KeyError` rather than a plausible wrong
+        number, which is the correct way for this particular contract to
+        change: silently returning the minimum, or a midpoint, would let a
+        caller keep displaying a figure nobody assigned.
+
+        `band` is absent for a related reason. A PM range need not sit inside
+        one questionnaire band -- 15 to 18 spans Model 2 and Model 3 -- so
+        naming one would be inferring a strategic model from a range the PM
+        entered for its own sake.
+        """
+        return {
+            "status": self.status.value,
+            "risk_score_min": None if self.risk_range is None else self.risk_range.low,
+            "risk_score_max": None if self.risk_range is None else self.risk_range.high,
+            "risk_score_label": self.label or None,
+            "scale": f"{modelscale.RANGE_MIN}-{modelscale.RANGE_MAX}",
+            "scale_min": modelscale.RANGE_MIN,
+            "scale_max": modelscale.RANGE_MAX,
+            "assignment_source": self.assignment_source,
+            "model_risk_version": self.model_risk_version,
+            "note": self.note,
+        }
+
+
+#: What a model with no classification says. Written once so the Models list,
+#: the cockpit and the advisor sheet cannot describe the same absence three
+#: ways.
+UNCLASSIFIED_NOTE = (
+    "No risk score range has been set for this model. A portfolio manager "
+    "assigns it; Ramos does not infer one from the model's name, its holdings "
+    "or its measured volatility."
+)
+
+
+def assignment_for_range(low: Any, high: Any) -> ModelAssignment:
+    """A stored `(min, max)` pair as something a screen can draw.
+
+    THE ONLY PATH TO THE DISPLAYED FIGURE. It takes two integers out of the
+    database and nothing else -- no name, no holdings, no volatility, no
+    benchmark, no history. That is what makes the figure unforgeable in the way
+    RC14's was not: there is no input here that could be mistaken for evidence,
+    because the only input IS the decision.
+
+    A pair that cannot be read as a range -- one bound null, or a value the
+    axis does not contain -- reports the model as unclassified rather than
+    guessing at the other end. `pf_risk_range` makes the half-set pair
+    unrepresentable in the database, so that branch is a backstop against a row
+    written by something that bypassed it.
+    """
+    stored = modelscale.risk_range_or_none(low, high)
+    if stored is None:
+        return ModelAssignment(
+            status=ScoreStatus.RISK_UNAVAILABLE,
+            risk_range=None,
+            assignment_source=None,
+            note=UNCLASSIFIED_NOTE,
+        )
+    return ModelAssignment(
         status=ScoreStatus.AVAILABLE,
-        score=value,
-        raw=value,
-        base=value,
-        adjustment_points=0.0,
-        assignment_source=modelscale.MODEL_ASSIGNMENT_SOURCE,
+        risk_range=stored,
+        assignment_source=ASSIGNMENT_SOURCE_PM,
         note=(
-            f"{model.label} is the {model.profile} strategic model, whose "
-            f"questionnaire range is {model.low}-{model.high}. The score shown "
-            f"is that range's midpoint. It is the model's own classification "
-            f"rather than a measurement of this book's holdings."
+            f"{stored.label} of {modelscale.RANGE_MAX} is the risk score range "
+            "a portfolio manager assigned to this model. It is a "
+            "classification of the model rather than a measurement of its "
+            "holdings, and it does not move when the book does."
         ),
     )
 
@@ -370,7 +441,7 @@ def score(risk: dict[str, Any], analytics: dict[str, Any] | None = None) -> Mode
     """Measure one portfolio version on the 8-32 axis. **NOT the displayed score.**
 
     Retained as an internal diagnostic and for anything that needs the measured
-    figure; `score_for_model_name` is what every client-facing surface renders.
+    figure; `assignment_for_range` is what every client-facing surface renders.
     Kept rather than deleted because it is the only thing in the application
     that can answer "is this book actually running at its model's risk?", and
     deleting it would remove the ability to ask.

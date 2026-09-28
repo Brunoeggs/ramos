@@ -30,6 +30,7 @@ from uuid import UUID
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import HTMLResponse
 
+from ramos.api import charts
 from ramos.api import design as d
 from ramos.db.engine import session
 from ramos.enrichment.etf import Exposure, is_confirmed_fund
@@ -187,12 +188,22 @@ def _render(model_id: UUID, ticker: str, as_of: date | None) -> str:
             strip=_strip(detail),
         )
         + _what_it_is(detail)
+        + _allocation(detail)
         + _composition(detail)
         + _exposure(detail)
         + _fee(detail)
         + _provenance(detail)
     )
-    return d.page(body, title=f"{title} - Ramos", section="models")
+    # `js/funds.js` is emphasis only -- it pairs a legend row with its arc on
+    # hover and focus. Every figure it can highlight is already in the
+    # document as text, so the screen is complete before it loads and
+    # unchanged if it never does.
+    return d.page(
+        body,
+        title=f"{title} - Ramos",
+        section="models",
+        scripts=("js/funds.js",),
+    )
 
 
 def _subtitle(detail: dict[str, Any]) -> str:
@@ -297,6 +308,100 @@ def _constituent_sector(holding: dict) -> str:
         "Bloomberg published neither a GICS nor a BICS classification for "
         "this constituent.",
         word="unclassified",
+    )
+
+
+def _allocation(detail: dict[str, Any]) -> str:
+    """The composition as a ring, above the table listing the very same rows.
+
+    `detail["allocation"]` is built in `pipeline.funds` from the one
+    `HoldingRow` list the table below is also built from, so the two cannot
+    describe different compositions -- not because both were written
+    carefully, but because there is one list and one ranking function and they
+    are shared. See the comment beside `allocation` in that module.
+
+    Nothing here is drawn without being said in words as well. The ring is
+    `aria-hidden`; the legend beside it is ordinary text carrying every label
+    and every percentage; the table below carries them a third time with the
+    identifier, sector, exposure and maturity the ring has no room for. A
+    reader with no scripting, no colour vision or no sight loses the picture
+    and keeps all of the data.
+    """
+    allocation = detail["allocation"]
+    if not allocation.available:
+        # Deliberately nothing. `_composition` below already renders the
+        # "No composition stored" empty state carrying the reason, and a
+        # second empty panel saying the same thing in a different shape reads
+        # as two faults where there is one absence.
+        return ""
+
+    notes = ""
+    if allocation.shortfall > 0.001:
+        # NOT a warning, and not a defect. A fund publishing part of itself is
+        # ordinary -- IWM discloses 250 of 1,941 holdings -- and the empty arc
+        # is the honest drawing of it. Worded as a fact so a reader does not
+        # read a complete ring as the only healthy one.
+        #
+        # QUOTES WHAT THE RING DRAWS, NOT `coverage`, and the difference is a
+        # review finding. `coverage` is the snapshot's NET total; the arcs are
+        # the POSITIVE weights, because a negative has no arc. On an ordinary
+        # long-only fund the two are the same number. On a fund carrying a
+        # large short they are not, and quoting the net put "this snapshot
+        # accounts for 0.00% of the fund" beside a ring that visibly covered
+        # almost all of it. `shortfall` is measured against `drawn`, so
+        # quoting `drawn` makes the sentence and the picture the same
+        # statement by construction.
+        notes += d.callout(
+            f"<p>The ring accounts for <strong>{d.pct(allocation.drawn, 2)}"
+            "</strong> of the fund. The remainder is left empty rather than "
+            "filled: scaling these weights to close it would assert that "
+            "whatever the fund has not published resembles what it has.</p>"
+            + (
+                # Said only when the two figures actually diverge, so an
+                # ordinary fund is not handed a sentence about shorts.
+                "<p>Its published weights total "
+                f"<strong>{d.pct(allocation.coverage, 2)}</strong> net of the "
+                "negative lines below, which have no arc.</p>"
+                if allocation.negative
+                else ""
+            )
+        )
+    if allocation.overflow > 0.001:
+        notes += d.callout(
+            "<p>The weights that can be drawn total "
+            f"<strong>{d.pct(allocation.denominator, 2)}</strong>, more than a "
+            "whole. The ring is drawn against that total so no slice is "
+            "shrunk below its published share; every percentage beside it is "
+            "the published one.</p>"
+        )
+    if allocation.excluded:
+        items = "; ".join(
+            f"{d.esc(label)} ({d.esc(why)})" for label, why in allocation.excluded
+        )
+        notes += d.callout(
+            f"<p><strong>{d.count(len(allocation.excluded))} constituent(s) "
+            "have no arc.</strong> A negative weight is an offsetting or short "
+            "line and an absent one is a holding Ramos could not size; neither "
+            "is a sector of a circle. Taking the size of a negative would draw "
+            f"a hedge as a second long position. {items}.</p>"
+        )
+
+    shown = allocation.named
+    total = detail["holdings_count"]
+    meta = (
+        f"The largest {d.count(shown)} of {d.count(total)} constituents at "
+        "their published weights"
+    )
+    if allocation.has_other:
+        meta += ", with the rest of the snapshot as one slice"
+    return d.section(
+        charts.donut_chart(
+            detail["allocation"],
+            label=f"Allocation of {detail['ticker']} by constituent weight",
+        )
+        + notes,
+        heading="Allocation",
+        meta=meta,
     )
 
 

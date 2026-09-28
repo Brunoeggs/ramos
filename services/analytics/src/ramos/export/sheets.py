@@ -202,8 +202,17 @@ COLUMNS: tuple[Column, ...] = (
     # risk classification travelling to clients in the same workbook the
     # advisor's own screens had already moved off. One client-facing score, and
     # it is the one the firm's models and its client questionnaire are both
-    # defined on. `S_INT` is the General format, so 14.5 prints as 14.5.
-    Column("F", "Ramos Portfolio Risk Score", "score", S_INT),
+    # defined on.
+    #
+    # TEXT SINCE RC15, AND THAT IS THE POINT. The figure is a RANGE a portfolio
+    # manager assigned -- `8-10` -- and there is no number that represents it.
+    # The obvious alternatives were both worse: writing the minimum silently
+    # reports a model as more conservative than its own classification, and
+    # writing a midpoint puts a figure in a client's spreadsheet that nobody
+    # chose and no screen shows. `S_TEXT` is the style column O already uses,
+    # so no new style enters `xl/styles.xml`. A single-point range still prints
+    # as one number, because `RiskRange.label` decides that for every surface.
+    Column("F", "Ramos Portfolio Risk Score", "score", S_TEXT),
     Column("G", "Modeled Volatility", "modeled_volatility", S_PCT1),
     Column("H", "Realized Volatility", "realized_volatility", S_PCT1),
     Column("I", "Max Drawdown", "max_drawdown", S_PCT1),
@@ -217,10 +226,21 @@ COLUMNS: tuple[Column, ...] = (
     Column("N", "Fund Expense", "fund_expense", S_PCT2),
     # APPENDED rather than inserted beside the score, deliberately: every column
     # letter here is written into the sheet directly, so slotting a column in
-    # the middle would renumber every one after it for a label. The band is the
-    # score's own words -- "Model 4 - Moderate High Growth & Income" -- and
-    # without it a reader has a number on an axis the workbook never explains.
-    Column("O", "Risk Band", "band", S_TEXT),
+    # the middle would renumber every one after it for a label.
+    #
+    # THIS WAS `Risk Band` AND IT COULD NOT STAY. It carried the score's own
+    # words -- "Model 4 - Moderate High Growth & Income" -- derived from which
+    # questionnaire band the single figure fell in. A PM-assigned range need
+    # not fall in one band at all: 15 to 18 spans Model 2 and Model 3, so
+    # naming either would be this workbook inferring a strategic model from a
+    # range somebody entered for its own sake, which is the exact practice
+    # RC15 removes.
+    #
+    # The column's STATED PURPOSE survives it. It existed so a reader would not
+    # have a number on an axis the workbook never explains; what explains the
+    # figure now is who put it there, which is the one thing about it a client
+    # most needs to know -- that it is a classification and not a measurement.
+    Column("O", "Risk Score Basis", "band", S_TEXT),
 )
 
 BANDS: tuple[Band, ...] = (
@@ -288,7 +308,10 @@ class Row:
 
     name: str
     since: date | None = None
-    score: float | None = None
+    #: The PM-assigned range as words -- `8-10`, or `10` for a point range.
+    #: A STRING because that is what it is; an empty string is the absence,
+    #: written as a real `#N/A` like every other absent cell on this sheet.
+    score: str = ""
     modeled_volatility: float | None = None
     realized_volatility: float | None = None
     max_drawdown: float | None = None
@@ -297,9 +320,8 @@ class Row:
     annual_income: float | None = None
     annual_yield: float | None = None
     fund_expense: float | None = None
-    #: The questionnaire band this row's score falls in, as words. A string
-    #: rather than a number because that is what it is; an empty string is the
-    #: absence, matching how the other text cell on this sheet reports one.
+    #: Where the score came from, in words. Empty when the model carries no
+    #: classification, so F and O report the same absence as each other.
     band: str = ""
     #: The tab this row's detail sheet is on, so a reader can find it. Not a
     #: hyperlink: that needs a relationship part per sheet, and the tab name is
@@ -539,8 +561,8 @@ def sheet_xml(
             elif value is None:
                 written[column.letter] = _cell(ref, column.style, na=True)
             elif isinstance(value, str):
-                # A TEXT column other than the model name -- the risk band is
-                # the first. An empty string is an absence and is written as a
+                # A TEXT column other than the model name -- the risk score
+                # and its basis are both this. An empty string is an absence and is written as a
                 # real `#N/A` rather than a blank, for the reason every numeric
                 # cell here does: Excel reads a blank as nothing-in-particular,
                 # and a model with no score must not look like a model whose

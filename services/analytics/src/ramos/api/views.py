@@ -26,6 +26,7 @@ from uuid import UUID
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
+from ramos.alignment import modelscale
 from ramos.api import design as d
 from ramos.api import funds as funds_ui
 from ramos.api import workspace
@@ -81,6 +82,48 @@ def _health() -> str:
 
 
 # ------------------------------------------------------------------ form <-> draft
+
+
+def _risk_from_form(form: Any) -> tuple[str, str]:
+    """The two Risk Score Range fields, raw and untouched.
+
+    STRINGS, NOT NUMBERS, and that is the point. A refused entry has to be
+    rendered back into the form exactly as the portfolio manager typed it --
+    parsing here and re-rendering the parsed value would quietly correct `8.5`
+    to `8` in the box while the message said it was rejected, and clearing the
+    box on a refusal is how somebody saves a model with no classification
+    while believing they set one.
+
+    `alignment.modelscale.parse_risk_range` does the deciding, once, at save.
+    """
+    return (
+        str(form.get("risk_score_min") or "").strip(),
+        str(form.get("risk_score_max") or "").strip(),
+    )
+
+
+def _risk_bounds(
+    raw_min: str, raw_max: str
+) -> tuple[int | None, int | None, str]:
+    """`(min, max, error)` for a save. Both blank is a valid, unclassified model.
+
+    Three outcomes and the caller can tell them apart: a range to store, no
+    range at all, and a refusal with a sentence for the form. The refusal is
+    returned rather than raised because every caller is a form handler whose
+    job is to re-render with a message -- an exception here would have to be
+    caught in each of them and turned back into this.
+
+    ONE BOUND BLANK IS A REFUSAL, not an unclassified model. Somebody who
+    typed a minimum and tabbed away meant to classify this model, and silently
+    storing nothing would lose that with no sign it had happened.
+    """
+    if not raw_min and not raw_max:
+        return None, None, ""
+    try:
+        parsed = modelscale.parse_risk_range(raw_min or None, raw_max or None)
+    except modelscale.RiskRangeError as exc:
+        return None, None, f"Risk Score Range: {exc}"
+    return parsed.low, parsed.high, ""
 
 
 def _draft_from_form(form: Any) -> PortfolioDraft:
@@ -597,6 +640,8 @@ def _render_builder(
     extra_rows: int = 1,
     flash: str = "",
     conn: Any = None,
+    risk_min: str = "",
+    risk_max: str = "",
 ) -> str:
     draft = view.draft
     is_new = portfolio_id is None
@@ -683,11 +728,28 @@ def _render_builder(
       <input id="f-cash" class="num-in" type="text" inputmode="decimal" name="cash"
              value="{draft.cash or ""}"></fieldset>
   </div>
+  <div class="field-row" role="group" aria-labelledby="f-risk-legend">
+    <p id="f-risk-legend" class="field-legend">Risk Score Range</p>
+    <fieldset><label for="f-risk-min">Minimum</label>
+      <input id="f-risk-min" class="num-in" type="number" inputmode="numeric"
+             name="risk_score_min" min="{modelscale.RANGE_MIN}"
+             max="{modelscale.RANGE_MAX}" step="1"
+             value="{esc(risk_min)}"></fieldset>
+    <fieldset><label for="f-risk-max">Maximum</label>
+      <input id="f-risk-max" class="num-in" type="number" inputmode="numeric"
+             name="risk_score_max" min="{modelscale.RANGE_MIN}"
+             max="{modelscale.RANGE_MAX}" step="1"
+             value="{esc(risk_max)}"></fieldset>
+  </div>
 </div></div>''',
     heading="Definition",
     note="Rebalancing is not cosmetic: holding weights constant versus letting them "
          "drift changes long-horizon results by percentage points, so a model "
-         "has no return series until this is set.",
+         "has no return series until this is set. The Risk Score Range is your "
+         f"own classification of this model on the {modelscale.RANGE_MIN}"
+         f"-{modelscale.RANGE_MAX} questionnaire axis: Ramos never infers it "
+         "from the name, the holdings or any measured figure. Leave both blank "
+         "to leave the model unclassified.",
 )}
 
 <section class="section">
@@ -771,6 +833,7 @@ def new_portfolio(add: str = "") -> str:
 async def create_portfolio(request: Request, background: BackgroundTasks):
     form = await request.form()
     draft = _draft_from_form(form)
+    raw_min, raw_max = _risk_from_form(form)
     action = form.get("action") or "save"
     draft, extra = _apply_action(draft, action)
 
@@ -781,6 +844,22 @@ async def create_portfolio(request: Request, background: BackgroundTasks):
 
         if action == "save":
             view = resolve_draft(conn, draft)
+            risk_min, risk_max, risk_error = _risk_bounds(raw_min, raw_max)
+            if risk_error:
+                # Refused BEFORE anything is written. A range the axis does not
+                # contain must not reach the database and be stopped by
+                # `pf_risk_range`, which would surface as an integrity error
+                # rather than as a sentence beside the field.
+                return HTMLResponse(
+                    _render_builder(
+                        view,
+                        portfolio_id=None,
+                        extra_rows=1,
+                        flash=risk_error,
+                        risk_min=raw_min,
+                        risk_max=raw_max,
+                    )
+                )
             if view.validation.is_valid:
                 try:
                     user_id = store.current_user_id(conn)
@@ -790,7 +869,12 @@ async def create_portfolio(request: Request, background: BackgroundTasks):
                     # JSON API deliberately keeps the 'active' default: it is a
                     # published contract whose callers never asked for a lifecycle.
                     new_id = store.create_portfolio(
-                        conn, user_id, draft, status="draft"
+                        conn,
+                        user_id,
+                        draft,
+                        status="draft",
+                        risk_score_min=risk_min,
+                        risk_score_max=risk_max,
                     )
                 except UnknownTickerError as exc:
                     return HTMLResponse(
@@ -799,6 +883,8 @@ async def create_portfolio(request: Request, background: BackgroundTasks):
                             portfolio_id=None,
                             extra_rows=1,
                             flash=str(exc),
+                            risk_min=raw_min,
+                            risk_max=raw_max,
                         )
                     )
                 # The Overview rather than the builder it was just typed into:
@@ -808,7 +894,14 @@ async def create_portfolio(request: Request, background: BackgroundTasks):
                 return RedirectResponse(f"/models/{new_id}", status_code=303)
         view = resolve_draft(conn, draft)
     return HTMLResponse(
-        _render_builder(view, portfolio_id=None, extra_rows=extra, flash=flash)
+        _render_builder(
+            view,
+            portfolio_id=None,
+            extra_rows=extra,
+            flash=flash,
+            risk_min=raw_min,
+            risk_max=raw_max,
+        )
     )
 
 
@@ -845,12 +938,20 @@ def edit_portfolio(portfolio_id: UUID, version: int | None = None) -> str:
             raise HTTPException(404, "no such portfolio")
         view = resolve_draft(conn, store.as_draft(record))
         versions = store.list_versions(conn, portfolio_id)
+    # Prefilled, because a two-field input that opens blank on a model somebody
+    # already classified invites them to save the classification away by not
+    # retyping it. `""` for an unclassified model, which is the same thing the
+    # boxes show for a new one.
+    stored_min = record.get("risk_score_min")
+    stored_max = record.get("risk_score_max")
     return _render_builder(
         view,
         portfolio_id=portfolio_id,
         version_no=record["version_no"],
         versions=versions,
         extra_rows=1,
+        risk_min="" if stored_min is None else str(stored_min),
+        risk_max="" if stored_max is None else str(stored_max),
     )
 
 
@@ -860,6 +961,7 @@ async def save_portfolio(
 ):
     form = await request.form()
     draft = _draft_from_form(form)
+    raw_min, raw_max = _risk_from_form(form)
     action = form.get("action") or "save"
     draft, extra = _apply_action(draft, action)
 
@@ -873,9 +975,30 @@ async def save_portfolio(
 
         if action == "save":
             view = resolve_draft(conn, draft)
+            risk_min, risk_max, risk_error = _risk_bounds(raw_min, raw_max)
+            if risk_error:
+                # Refused before the version is written, so a bad range cannot
+                # cost the holdings edit somebody made in the same submission.
+                versions = store.list_versions(conn, portfolio_id)
+                return HTMLResponse(
+                    _render_builder(
+                        view,
+                        portfolio_id=portfolio_id,
+                        versions=versions,
+                        flash=risk_error,
+                        conn=conn,
+                        risk_min=raw_min,
+                        risk_max=raw_max,
+                    )
+                )
             if view.validation.is_valid:
                 try:
                     store.update_portfolio_meta(conn, portfolio_id, draft)
+                    # Portfolio-level and version-free, exactly like
+                    # `update_portfolio_meta` beside it: no version is created
+                    # for a classification change and none is needed. See
+                    # migration 018 for why this is not on the version.
+                    store.set_risk_range(conn, portfolio_id, risk_min, risk_max)
                     store.save_version(conn, portfolio_id, draft)
                 except UnknownTickerError as exc:
                     versions = store.list_versions(conn, portfolio_id)
@@ -889,6 +1012,8 @@ async def save_portfolio(
                             # transaction above; handing the connection over
                             # keeps it to one per request.
                             conn=conn,
+                            risk_min=raw_min,
+                            risk_max=raw_max,
                         )
                     )
                 enrichment_pipeline.schedule_sync(background)
@@ -904,6 +1029,8 @@ async def save_portfolio(
             versions=versions,
             extra_rows=extra,
             flash=flash,
+            risk_min=raw_min,
+            risk_max=raw_max,
         )
     )
 

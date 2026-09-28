@@ -898,23 +898,29 @@ def test_the_sheet_marks_its_funds_as_openable(firm):
 
 
 @needs_db
-def test_the_sheet_uses_the_model_name_risk_score_and_no_other(firm):
-    """RC10's contract. Nothing on this page may depend on risk analytics
-    being available, and the old beta/volatility mathematics must not come
-    back."""
+def test_the_sheet_uses_the_stored_risk_range_and_no_other(firm):
+    """RC10's contract, carried forward onto RC15's figure.
+
+    The half that is unchanged: nothing on this page may depend on risk
+    analytics being available, and the old beta/volatility mathematics must
+    not come back. The half that changed: the figure is no longer the midpoint
+    of whichever band the model's NAME resolved to -- it is the range a
+    portfolio manager stored, and a name reaches nothing.
+    """
     from ramos.alignment import modelrisk
 
-    for name, expected in (
-        ("MODEL 1", 10),
-        ("MODEL 2", 15),
-        ("MODEL 3", 19),
-        ("MODEL 4", 23),
-        ("MODEL 5", 29),
+    for low, high, expected in (
+        (8, 10, "8–10"),
+        (0, 5, "0–5"),
+        (28, 32, "28–32"),
+        (10, 10, "10"),
     ):
-        assert modelrisk.score_for_model_name(name).score == expected
+        assert modelrisk.assignment_for_range(low, high).label == expected
 
-    # This model is not one of the five, so it reports an explicit absence
-    # rather than a number -- and the page still renders.
+    # An unclassified model reports an explicit absence rather than a number
+    # -- and the page still renders, which is the part that matters here.
+    assert not modelrisk.assignment_for_range(None, None).available
+
     with signed_in(firm.advisor, tenant_slug=firm.slug_) as client:
         page = client.get(f"/models/{firm.active_model}").text
-    assert "Ramos Portfolio Risk Score" in page
+    assert "Risk Score" in page

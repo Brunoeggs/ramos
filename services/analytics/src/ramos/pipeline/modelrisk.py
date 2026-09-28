@@ -21,10 +21,10 @@ from collections.abc import Sequence
 from typing import Any
 
 from ramos.alignment import modelrisk
-from ramos.alignment.modelrisk import ModelScore
+from ramos.alignment.modelrisk import ModelAssignment, ModelScore
 from ramos.alignment.portfolio import ScoreStatus
 from ramos.pipeline.analytics import analyze_version, result_payload
-from ramos.db.portfolios import names_for
+from ramos.db.portfolios import risk_ranges_for
 from ramos.pipeline.risk import PortfolioNotFound, build_state, risk_payload
 
 log = logging.getLogger(__name__)
@@ -76,26 +76,31 @@ def for_portfolio(
     return modelrisk.score(risk, analytics)
 
 
-def displayed_for_portfolio(conn: Any, portfolio_id: str) -> ModelScore | None:
-    """THE SCORE THE PRODUCT SHOWS. One query, no risk engine.
+def displayed_for_portfolio(conn: Any, portfolio_id: str) -> ModelAssignment | None:
+    """THE FIGURE THE PRODUCT SHOWS. One query, no risk engine, no name.
 
-    `None` still means and only means "no such portfolio", exactly as
-    `for_portfolio` documents -- so the route's 404 keeps its meaning. Anything
-    else returns a `ModelScore`, and an unrecognised name returns an explicit
-    unavailable state rather than a number.
+    `None` still means and only means "no such portfolio in this workspace",
+    exactly as `for_portfolio` documents -- so the route's 404 keeps its
+    meaning. A model that exists but carries no classification returns a
+    `ModelAssignment` in an explicit unavailable state, because "nobody has
+    classified this model" is an answer about the model and a caller has to be
+    able to say it. Collapsing the two into `None` would make a mistyped id and
+    an unclassified model the same reply.
 
     Nothing here can fail for want of a benchmark, a covariance matrix or a
-    year of returns, because it consults none of them.
+    year of returns, because it consults none of them -- and, since RC15,
+    nothing here can succeed for want of a well-chosen name either.
     """
-    # `str()` for the same reason `scores_for` does it: `names_for` keys its
-    # result on Postgres's canonical UUID text, and a caller passing a
+    # `str()` for the same reason `scores_for` does it: `risk_ranges_for` keys
+    # its result on Postgres's canonical UUID text, and a caller passing a
     # `uuid.UUID` would otherwise miss and get a 404 for a portfolio that
     # exists.
     key = str(portfolio_id)
-    names = names_for(conn, [key])
-    if key not in names:
+    ranges = risk_ranges_for(conn, [key])
+    if key not in ranges:
         return None
-    return modelrisk.score_for_model_name(names[key])
+    low, high = ranges[key]
+    return modelrisk.assignment_for_range(low, high)
 
 
 def scores_for(
@@ -103,29 +108,32 @@ def scores_for(
     portfolio_ids: Sequence[str],
     *,
     lookback: int | None = None,
-) -> dict[str, ModelScore | None]:
-    """The displayed score for every row of the Models page, in one query.
+) -> dict[str, ModelAssignment | None]:
+    """The displayed classification for every row of the Models page, one query.
 
-    **This no longer builds a risk state per row.** It used to, and that is
-    precisely what made the Models page go blank: under calibration 3.0.0 the
-    measured score requires portfolio beta, `risk["factor"]` is `None` whenever
-    no benchmark resolves, and every row fell to `VOLATILITY_UNAVAILABLE` --
-    labelled "Insufficient history", which was not what had happened.
+    **This builds no risk state per row, and since RC15 reads no name.** It
+    used to build a risk state, and that is precisely what made the Models page
+    go blank: under calibration 3.0.0 the measured score requires portfolio
+    beta, `risk["factor"]` is `None` whenever no benchmark resolves, and every
+    row fell to `VOLATILITY_UNAVAILABLE` -- labelled "Insufficient history",
+    which was not what had happened. RC14 replaced that with a lookup on the
+    portfolio's name, which could not fail but could only ever restate what the
+    model was called. What it reads now is what a portfolio manager decided.
 
-    The displayed figure is the strategic model's own band, so the only input
-    is the portfolio's name. `lookback` is accepted and ignored: it selected an
-    estimation window for a measurement this function no longer performs, and
-    removing the parameter would break every existing caller for no gain.
+    `lookback` is accepted and ignored: it selected an estimation window for a
+    measurement this function does not perform, and removing the parameter
+    would break every existing caller for no gain.
 
     `None` for an id means "no such portfolio in this workspace", unchanged.
     """
     del lookback  # no estimation window: nothing here is estimated
-    names = names_for(conn, portfolio_ids)
-    return {
-        str(pid): (
-            None
-            if str(pid) not in names
-            else modelrisk.score_for_model_name(names[str(pid)])
-        )
-        for pid in portfolio_ids
-    }
+    ranges = risk_ranges_for(conn, portfolio_ids)
+    out: dict[str, ModelAssignment | None] = {}
+    for pid in portfolio_ids:
+        key = str(pid)
+        if key not in ranges:
+            out[key] = None
+            continue
+        low, high = ranges[key]
+        out[key] = modelrisk.assignment_for_range(low, high)
+    return out

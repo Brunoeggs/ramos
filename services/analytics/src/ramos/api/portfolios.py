@@ -256,17 +256,29 @@ def analytics(
 
 @router.get("/portfolios/{portfolio_id}/model-risk")
 def model_risk(portfolio_id: str, version: int | None = None) -> dict[str, Any]:
-    """The Ramos Portfolio Risk Score on the 8-32 model-alignment axis.
+    """The model's PM-assigned Risk Score Range on the 0-32 axis.
 
-    Separate from `/risk`, which serves Phase 4's full state, because this is
-    one figure with its own scale, its own calibration version and its own
-    history metadata -- and because a caller comparing it against a client's
-    questionnaire score needs those four things and none of the covariance
-    matrix.
+    **THE PAYLOAD CHANGED IN RC15 AND `risk_score` IS GONE FROM IT.** It
+    carried a single float because the figure was the midpoint of whichever
+    questionnaire band the portfolio's NAME resolved to. There is no such
+    number now: a portfolio manager assigns a range, and `risk_score_min` /
+    `risk_score_max` are what this returns. A consumer still reading
+    `risk_score` gets a `KeyError` rather than a plausible wrong figure, which
+    is the correct way for this contract to break -- silently substituting the
+    minimum, or a midpoint, would let a caller go on displaying a number
+    nobody assigned.
 
-    A portfolio that cannot be measured answers **200 with a status**: "this
-    book has no usable risk model" is a result about the book, not a malformed
-    request. Only a portfolio that does not exist is a 404.
+    This is a browser-session JSON route. It is not on `/api/v1`, it is not an
+    MCP tool, and `pipeline.readonly` does not reach it, so nothing outside
+    this application is holding the old shape.
+
+    `band` is absent for a related reason: a PM range need not sit inside one
+    questionnaire band -- 15 to 18 spans Model 2 and Model 3 -- so naming one
+    would be inferring a strategic model from a range entered for its own sake.
+
+    A model that exists but carries no range answers 200 with an explicit
+    unavailable status, not 404. 404 is reserved for "no such portfolio", so
+    that a mistyped id and an unclassified model stay distinguishable.
     """
     with _conn() as conn:
         # The DISPLAYED score: the strategic model's own band. `version` is

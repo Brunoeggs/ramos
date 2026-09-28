@@ -3656,3 +3656,131 @@ a.chip:focus-visible {
     background: var(--surface);
   }
 }
+
+/* ============================================================ allocation ring
+
+   The fund drill-down's donut. Arcs are stroked circular segments rather than
+   filled wedges, which is what makes the ring a ring: one radius, one
+   stroke-width, no inner circle painted over an outer one. It also means an
+   arc's colour is its `stroke`, not its `fill`, and `fill: none` is
+   load-bearing rather than tidy -- an unfilled path would otherwise close
+   itself across the chord and paint the middle.
+
+   Every tone arrives as `--ring-tone` on the element, mixed in Python from
+   `--accent` and `--surface`. Nothing here declares a colour token, because a
+   token has to exist in `:root` and in both dark blocks and
+   `test_both_themes_define_every_token` rightly fails one that does not -- and
+   a ramp of eleven would be eleven declarations, three times over. */
+
+.ring-fig {
+  margin: 0;
+}
+
+.ring-body {
+  display: flex;
+  align-items: center;
+  gap: var(--s-6);
+  flex-wrap: wrap;
+}
+
+.ring {
+  flex: 0 0 auto;
+  width: 240px;
+  max-width: 100%;
+  height: auto;
+}
+
+/* The track is the whole circle, always drawn, always underneath. It is what
+   makes an under-disclosed fund legible: the arcs cover what the snapshot
+   accounts for and the track shows, in the same stroke, how much they do not.
+   A fund publishing 43.87% of itself should look like one. */
+.ring-track {
+  fill: none;
+  stroke: var(--sunken);
+  stroke-width: var(--ring-thickness, 34);
+}
+
+.ring-arc {
+  fill: none;
+  stroke: var(--ring-tone, var(--accent));
+  stroke-width: var(--ring-thickness, 34);
+  stroke-linecap: butt;
+  transition: opacity var(--d-fast) ease;
+}
+
+/* Emphasis dims the rest rather than brightening the one, so the ring keeps
+   its total weight on screen and the eye is drawn by contrast instead of by a
+   colour that would collide with the ramp. */
+.ring-fig[data-focus] .ring-arc { opacity: 0.25; }
+.ring-fig[data-focus] .ring-arc[data-on] { opacity: 1; }
+
+.ring-keys {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  flex: 1 1 15rem;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-1);
+}
+
+.ring-key {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: baseline;
+  gap: var(--s-2);
+  padding: var(--s-1) var(--s-2);
+  border-radius: var(--r-sm);
+  font-size: var(--t-micro);
+  transition: background var(--d-fast) ease;
+}
+
+.ring-fig[data-focus] .ring-key { opacity: 0.45; }
+.ring-fig[data-focus] .ring-key[data-on] { opacity: 1; background: var(--sunken); }
+
+.ring-swatch {
+  width: 0.7rem;
+  height: 0.7rem;
+  border-radius: 2px;
+  background: var(--ring-tone, var(--accent));
+  align-self: center;
+}
+
+/* The remainder is an absence, so it reads as the track it represents rather
+   than as a twelfth holding: the background nothing was drawn on, outlined. */
+.ring-swatch-rest {
+  background: var(--sunken);
+  border: var(--hair) solid var(--rule-2);
+}
+
+.ring-rest .ring-label,
+.ring-rest .ring-weight {
+  color: var(--ink-2);
+}
+
+.ring-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ring-weight {
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-2);
+}
+
+/* Below this the ring and a three-column legend cannot share a row without the
+   labels truncating to nothing. The ring keeps its meaning at any size; the
+   legend needs the width more, so it takes the whole of it. */
+@media (max-width: 720px) {
+  .ring-body {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .ring {
+    align-self: center;
+    width: 200px;
+  }
+}

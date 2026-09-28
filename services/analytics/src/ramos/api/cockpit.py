@@ -38,6 +38,8 @@ from __future__ import annotations
 
 from typing import Sequence
 
+from ramos.alignment import modelscale
+from ramos.alignment.portfolio import ScoreStatus
 from ramos.api import design as d
 from ramos.api import workspace
 from ramos.api.design import esc, icon
@@ -161,91 +163,82 @@ def _scale_axis(anchors: Sequence[scale_model.Anchor]) -> str:
 
 
 def _model_alignment(cockpit: Cockpit, *, wrapped: bool = True) -> str:
-    """The Ramos Portfolio Risk Score on the questionnaire's own 8-32 axis.
+    """The model's Risk Score Range, on the questionnaire's own 0-32 axis.
 
     A SEPARATE section from `_risk_scale`, and separately named, because §21 of
     the specification is right: two user-facing fields both called "Ramos Risk
     Score" on incompatible scales is how an advisor reads 47 as a number
     between 8 and 32. This one always prints its denominator.
 
-    Deliberately compact. The advisor's question is "does this book match the
-    band the client's questionnaire indicated", which needs the score, the
-    band and how much history is behind it -- and not the covariance matrix.
-    Owner-level diagnostics live on the JSON route.
+    **RC15 CHANGED WHAT THIS IS, AND THE SECTION SHRANK BECAUSE OF IT.** It
+    used to render a measured score with its history state, its observation
+    count, its coverage and a paragraph explaining the 95% six-month decline
+    ladder the figure came off. None of that survives, because none of it is
+    true of the figure any more: a portfolio manager types this range and no
+    estimator contributes to it. Keeping the History and Observations figures
+    beside it would have been the section asserting an evidential basis that
+    does not exist -- the most expensive kind of leftover, because it reads as
+    rigour.
+
+    What is gone is not lost. `modelrisk.score` still measures this book on
+    this axis and `pipeline.modelrisk.for_portfolio` still calls it; that
+    figure carries exactly the history, coverage and volatility this section
+    used to print, and it is the thing to surface if the firm ever wants "is
+    this book running at its assigned range" on a screen. It is a different
+    question from "what is this model classified as", which is what a PM
+    assigns and what this draws.
     """
     payload = cockpit.model_risk
     if not payload:
         return ""
 
-    score = payload.get("risk_score")
-    if score is None:
+    label = payload.get("risk_score_label")
+    if not label:
+        # WHICH absence, in the meta as well as in the callout. "not set" is
+        # true of a model nobody has classified and FALSE of one whose read
+        # failed -- somebody did set that one, and the screen could not read
+        # it. The two list screens already distinguish them by word
+        # (`Not classified` against `Score failed`); this section said "not
+        # set" for both and left the distinction to the prose underneath.
+        failed = payload.get("status") == ScoreStatus.ERROR.value
         return _section(wrapped)(
             d.callout(f"<p>{esc(payload.get('note') or '')}</p>", tone="warn"),
-            heading="Ramos Portfolio Risk Score",
-            meta="not available",
+            heading="Risk Score",
+            meta="could not be read" if failed else "not set",
         )
 
-    band = payload.get("band") or {}
-    observations = payload.get("observations_used")
-    required = payload.get("full_history_required")
-    coverage = payload.get("history_coverage")
-
-    figures = [
-        d.figure(
-            "Ramos Portfolio Risk Score",
-            f'<span class="u-num">{score:.1f}</span>'
-            f'<span class="rs-of"> / {int(payload.get("scale_max") or 32)}</span>',
-            lead=True,
-        ),
-        d.figure(
-            "Risk band",
-            esc(f"{band.get('label', '')} - {band.get('profile', '')}".strip(" -")),
-            note=(
-                f"questionnaire {band.get('questionnaire_low')}-"
-                f"{band.get('questionnaire_high')}"
-                if band.get("questionnaire_low") is not None
-                else ""
-            ),
-        ),
-        d.figure("History", esc(payload.get("history_label") or "")),
-    ]
-    if observations is not None and required:
-        figures.append(
-            d.figure(
-                "Observations",
-                f'<span class="u-num">{d.count(observations)}</span>'
-                f'<span class="rs-of"> / {d.count(required)}</span>',
-                note=(
-                    f"history coverage {coverage * 100:.1f}%"
-                    if coverage is not None
-                    else ""
-                ),
-            )
-        )
-
-    notes = "".join(f"<p>{esc(n)}</p>" for n in (payload.get("notes") or []))
-    callout = d.callout(notes) if notes else ""
-
-    # Named, not implied. A reader must be able to tell what the number is a
-    # reading of without opening the methodology.
     method = (
-        "<p>This is the book's 95% six-month probable decline placed on the "
-        "client questionnaire's own 8-32 axis, through the ladder in its "
-        "question 7: every doubling of the decline is 8 points, which is one "
-        "full response level across the eight questions. It is an independent "
-        "measurement of the portfolio, not a restatement of any client's "
-        "answers, and it does not know which model it is scoring.</p>"
+        "<p>This range is a <strong>classification a portfolio manager "
+        "assigned to this model</strong>. Ramos does not calculate it and "
+        "does not infer it -- not from the model's name, its holdings, its "
+        "measured volatility, its Sharpe ratio or any Bloomberg field. It "
+        "does not move when the book does.</p>"
+        "<p>It is not the per-holding Beta, Standard Deviation, R-Squared or "
+        "Sharpe Ratio shown elsewhere. Those are Bloomberg readings of "
+        "individual securities; this is a statement about the model.</p>"
+        f"<p>The axis is the client questionnaire's own: eight questions "
+        f"scoring one to four apiece, so {modelscale.RANGE_MAX} is its top. A "
+        "model may be placed below the questionnaire's own floor of "
+        f"{int(modelscale.SCORE_MIN)}, because a cash or short-duration sleeve "
+        "sits below anything that instrument can express about a person.</p>"
     )
-    if not payload.get("authoritative"):
-        method += (
-            "<p><strong>This reading is provisional.</strong> It rests on less "
-            "than one trading year of common history.</p>"
-        )
 
     return _section(wrapped)(
-        d.figures(figures) + callout + d.disclosure("How this is produced", method),
-        heading="Ramos Portfolio Risk Score",
-        meta=f"{band.get('profile', '')}" if band else "",
+        d.figures(
+            [
+                d.figure(
+                    "Risk Score",
+                    f'<span class="u-num">{esc(label)}</span>'
+                    f'<span class="rs-of"> / '
+                    f'{int(payload.get("scale_max") or modelscale.RANGE_MAX)}</span>',
+                    lead=True,
+                ),
+                d.figure("Assigned by", "Portfolio manager"),
+            ]
+        )
+        + d.disclosure("What this is", method),
+        heading="Risk Score",
+        meta="set by a portfolio manager",
     )
 
 

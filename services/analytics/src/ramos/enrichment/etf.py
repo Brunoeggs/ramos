@@ -66,6 +66,9 @@ from typing import Any, Collection, Iterable, Mapping, Sequence
 from ramos.marketdata import sources as _sources
 
 __all__ = [
+    "ALLOCATION_EPSILON",
+    "Allocation",
+    "AllocationSlice",
     "BLOOMBERG",
     "Exposure",
     "FundField",
@@ -76,6 +79,7 @@ __all__ = [
     "WEIGHT_MIN_FRACTION",
     "WeightAudit",
     "asset_type_for",
+    "allocation_slices",
     "audit_weights",
     "bucket_for",
     "expense_ratio_fraction",
@@ -1675,3 +1679,173 @@ def as_date(raw: Any) -> date | None:
         except ValueError:
             continue
     return None
+
+
+#: A share this small is nothing at all. It exists so that a ring whose top
+#: slices account for the whole snapshot does not sprout a hairline `Other`
+#: out of the last bits of a float: nineteen weights summed one way and the
+#: same nineteen summed another differ around 1e-16, and a slice drawn for
+#: that would read as a real holding nobody can find in the table.
+ALLOCATION_EPSILON = 5e-7
+
+
+@dataclass(frozen=True, slots=True)
+class AllocationSlice:
+    """One arc of the allocation ring, carrying its own published weight."""
+
+    key: str
+    label: str
+    weight: float
+    is_other: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class Allocation:
+    """The ring: the largest constituents, the remainder, and what is missing.
+
+    **Top-n plus `other` equals `coverage` by construction**, not by careful
+    arithmetic at the call site. `other` is the snapshot's own total minus the
+    weights of the constituents drawn individually, so every countable weight
+    in the snapshot is either its own arc or inside the remainder, and nothing
+    can be double-counted or dropped in between.
+
+    **The published weights are never scaled.** `AllocationSlice.weight` is
+    what the vendor or Bloomberg returned, and it is what the legend prints.
+    What the geometry needs and this object supplies separately is
+    `denominator` -- the whole the circle represents -- which is `1.0` unless
+    the published weights exceed it. A fund whose composition totals 98.7%
+    therefore draws arcs covering 98.7% of the circle and leaves the rest as a
+    visible, labelled gap rather than a full ring, because filling it would
+    assert that whatever is missing resembles what is present. That is the
+    claim `etf_holding_summary.residual_weight` and `WeightAudit` both exist to
+    avoid making, and a chart is the easiest place in an application to make it
+    by accident.
+
+    A fund whose published weights total MORE than 100% -- rounding, or a
+    double-counted aggregate row, both of which are observed -- gets a
+    denominator equal to that total, so the ring closes without any one arc
+    being shrunk below its published share. `overflow` says so, and the screen
+    prints it.
+
+    **A weight that cannot be an arc is excluded and named, never coerced.** A
+    negative weight is a short or an offsetting cash line and has no arc; an
+    absent weight is a holding Ramos could not size. Taking an absolute value
+    would draw a hedge as though it were a second long position, which is the
+    reading `risk/decomposition.py` already refuses to produce. Both stay in
+    the table above their exclusion, both are counted here, and the screen says
+    how many.
+    """
+
+    slices: tuple[AllocationSlice, ...]
+    #: The whole the circle represents. `1.0`, or the drawn total when that
+    #: exceeds it.
+    denominator: float
+    #: The snapshot's own total, from `audit_weights`. Reported, never a target.
+    coverage: float
+    #: Constituents excluded from the ring, by label, with why.
+    excluded: tuple[tuple[str, str], ...] = ()
+    unsized: int = 0
+    negative: int = 0
+
+    @property
+    def drawn(self) -> float:
+        """What the arcs add up to."""
+        return sum(s.weight for s in self.slices)
+
+    @property
+    def shortfall(self) -> float:
+        """Circle deliberately left empty, because nothing accounts for it."""
+        return max(0.0, self.denominator - self.drawn)
+
+    @property
+    def overflow(self) -> float:
+        """How far the RING represents more than a whole, if it does.
+
+        Measured against `denominator` and deliberately not against
+        `coverage`, because those two come apart on exactly the fund this has
+        to be right for. CLIP's published composition is positive bills against
+        a negative cash line, so its weights total 100% while the arcs that can
+        be drawn total 110% -- the negative has no arc. Read off `coverage`
+        this property would have returned zero, the screen would have said
+        nothing, and a holding labelled 50.00% would have been drawn as 45.5%
+        of a circle with nothing anywhere to explain the gap. Read off the
+        denominator it fires whenever the geometry needed more than a whole,
+        which is the only condition under which a reader needs telling.
+        """
+        return max(0.0, self.denominator - 1.0)
+
+    @property
+    def named(self) -> int:
+        """Constituents drawn as themselves rather than folded into `Other`."""
+        return sum(1 for s in self.slices if not s.is_other)
+
+    @property
+    def has_other(self) -> bool:
+        return any(s.is_other for s in self.slices)
+
+    @property
+    def available(self) -> bool:
+        return bool(self.slices)
+
+
+def allocation_slices(
+    rows: Sequence[HoldingRow], *, limit: int = 10
+) -> Allocation:
+    """The allocation ring for one snapshot, from the SAME rows the table shows.
+
+    Takes the `HoldingRow` list rather than a payload, so the chart and the
+    holdings table cannot be reading two different snapshots -- they are one
+    list, ranked by one function. `top_holdings` decides which constituents are
+    drawn individually, which is the same call and the same ordering the table
+    already uses, so the ring and the rows below it agree row for row.
+
+    `other` is the remainder of the SNAPSHOT, not of the visible rows: it is
+    `audit_weights(rows).total` less the weights of the constituents drawn
+    individually, so a fund of twelve holdings leaves the two that did not make
+    the cut inside it, and a fund of ten leaves nothing and gets no `Other`
+    arc at all.
+    """
+    top = top_holdings(rows, limit)
+    audit = audit_weights(rows)
+
+    slices: list[AllocationSlice] = []
+    excluded: list[tuple[str, str]] = []
+    accounted = 0.0
+    unsized = negative = 0
+
+    for row in top:
+        label = row.name or row.ticker or row.key
+        if row.weight is None:
+            # Counted against nothing: an unsized holding is not part of
+            # `coverage` either, so it cannot fall into `Other` and must not
+            # be allowed to look as though it did.
+            unsized += 1
+            excluded.append((label, "no published weight"))
+            continue
+        accounted += row.weight
+        if row.weight <= 0.0:
+            negative += 1
+            excluded.append((label, f"weight of {row.weight:.4%}"))
+            continue
+        slices.append(AllocationSlice(key=row.key, label=label, weight=row.weight))
+
+    other = audit.total - accounted
+    if other > ALLOCATION_EPSILON:
+        slices.append(
+            AllocationSlice(
+                key="~other",
+                label="Other",
+                weight=other,
+                is_other=True,
+            )
+        )
+
+    drawn = sum(s.weight for s in slices)
+    return Allocation(
+        slices=tuple(slices),
+        denominator=max(1.0, drawn),
+        coverage=audit.total,
+        excluded=tuple(excluded),
+        unsized=unsized,
+        negative=negative,
+    )

@@ -427,3 +427,162 @@ def test_the_screen_refuses_a_fund_the_model_does_not_hold(client, world):
     r = client.get(f"/models/{world['no_fund']}/funds/{FUND}")
     assert r.status_code == 404
     assert "B 0 07/02/26" not in r.text
+
+
+# ============================================ RC15: the allocation ring
+
+# The ring is drawn from the SAME payload this module has been asserting
+# against all along. These tests exist to hold that identity -- the chart and
+# the table must not become two readings of one fund -- and to pin the
+# behaviour of this fixture's deliberately awkward composition: positive bills
+# against a negative cash line, one constituent nothing classified, and
+# published weights totalling 102%.
+
+
+def test_the_chart_and_the_table_are_built_from_one_snapshot(client, world):
+    """Not "both are correct" -- one list, ranked once.
+
+    `pipeline.funds.fund_detail` builds `top_holdings` and `allocation` from
+    the same `HoldingRow` list in the same call, so a chart describing a
+    different composition from the table under it is unreachable rather than
+    merely unlikely.
+    """
+    detail = client.get(
+        f"/api/portfolios/{world['holds_fund']}/funds/{FUND}"
+    ).json()
+    drawn = {
+        s["label"]: s["weight"]
+        for s in detail["allocation"]["slices"]
+        if not s["is_other"]
+    }
+    for holding in detail["top_holdings"]:
+        label = holding["name"] or holding["ticker"] or holding["key"]
+        if holding["weight"] is not None and holding["weight"] > 0:
+            assert label in drawn, label
+            assert drawn[label] == pytest.approx(holding["weight"])
+
+
+def test_the_ring_reaches_the_rendered_screen_above_the_table(client, world):
+    """Both, in that order. The table is not replaced by the picture."""
+    page = client.get(f"/models/{world['holds_fund']}/funds/{FUND}").text
+    assert 'class="ring"' in page
+    assert "Allocation" in page
+    assert "Top holdings" in page
+    assert page.index("Allocation") < page.index("Top holdings")
+    # Every row the table had before RC15 is still there.
+    for name in ("B 0 07/02/26", "B 0 07/09/26", "SOMETHING NEW"):
+        assert name in page, name
+
+
+def test_a_treasury_constituent_with_no_gics_still_gets_an_arc(client, world):
+    """CLIP's shape. The chart is allocation, never classification.
+
+    These bills carry no GICS and no BICS, and `SOMETHING NEW` carries no asset
+    class at all. Dropping an unclassified constituent from the ring would
+    leave a Treasury fund looking empty beside a table listing every bill.
+    """
+    detail = client.get(
+        f"/api/portfolios/{world['holds_fund']}/funds/{FUND}"
+    ).json()
+    labels = [s["label"] for s in detail["allocation"]["slices"]]
+    assert "B 0 07/02/26" in labels
+    assert "SOMETHING NEW" in labels
+
+
+def test_the_negative_cash_line_gets_no_arc_and_is_named_on_the_screen(
+    client, world
+):
+    """A negative is not a sector of a circle, and its absence is explained.
+
+    Silently dropping it would leave a reader unable to reconcile the ring with
+    the table beside it, which lists the cash line with its own negative weight.
+    """
+    detail = client.get(
+        f"/api/portfolios/{world['holds_fund']}/funds/{FUND}"
+    ).json()
+    allocation = detail["allocation"]
+    assert allocation["negative"] == 1
+    assert all(s["weight"] > 0 for s in allocation["slices"])
+    assert any("CASH" in label for label, _why in allocation["excluded"])
+
+    page = client.get(f"/models/{world['holds_fund']}/funds/{FUND}").text
+    assert "have no arc" in page
+
+
+def test_the_published_weights_are_not_scaled_to_close_the_ring(client, world):
+    """102% published stays 102% in the legend.
+
+    The ring's denominator grows so it can close; not one arc is shrunk below
+    the weight the fund published, and the screen says the total exceeds a
+    whole rather than hiding it.
+    """
+    detail = client.get(
+        f"/api/portfolios/{world['holds_fund']}/funds/{FUND}"
+    ).json()
+    allocation = detail["allocation"]
+    published = {h["key"]: h["weight"] for h in detail["top_holdings"]}
+    for piece in allocation["slices"]:
+        if not piece["is_other"] and piece["key"] in published:
+            assert piece["weight"] == pytest.approx(published[piece["key"]])
+    assert allocation["denominator"] > 1.0
+
+    page = client.get(f"/models/{world['holds_fund']}/funds/{FUND}").text
+    assert "more than a" in page
+
+
+def test_a_fund_with_four_constituents_has_no_other_slice(client, world):
+    """Ten or fewer: each holding is itself."""
+    detail = client.get(
+        f"/api/portfolios/{world['holds_fund']}/funds/{FUND}"
+    ).json()
+    assert not any(s["is_other"] for s in detail["allocation"]["slices"])
+
+
+def test_a_fund_with_no_composition_draws_no_ring_and_keeps_the_page(client, world):
+    """A professional empty state, and the screen still works.
+
+    `SHARE` is an ordinary equity with no stored composition. The page must
+    answer 200, say why there is nothing, and not draw a grey circle that reads
+    as "this fund is empty".
+    """
+    page = client.get(f"/models/{world['holds_fund']}/funds/{SHARE}")
+    assert page.status_code == 200
+    assert 'class="ring"' not in page.text
+    assert "No composition stored" in page.text
+
+
+def test_the_ring_did_not_widen_who_can_read_a_fund(client, world):
+    """Every refusal this module already asserted, re-asserted with the chart
+    in place. A new section on a screen must not become a new way in."""
+    for path in (
+        f"/api/portfolios/{world['no_fund']}/funds/{FUND}",
+        f"/api/portfolios/{world['elsewhere']}/funds/{FUND}",
+        f"/api/portfolios/{world['holds_fund']}/funds/{UNHELD}",
+    ):
+        assert client.get(path).status_code == 404, path
+
+
+def test_the_chart_added_no_route_and_no_permission():
+    """One screen, one route, unchanged. The ring is rendered into the page
+    that already existed rather than fetched by it."""
+    from ramos.platform.routes import ACCESS
+    from ramos.platform.types import Permission
+
+    assert ACCESS[
+        ("GET", "/models/{model_id}/funds/{ticker}")
+    ].permission is Permission.PORTFOLIO_READ
+
+    # EXACTLY the two fund routes that existed before RC15, and no third.
+    #
+    # The first version of this test swept every path for the substrings
+    # "ring", "donut" and "allocation" -- and "ring" is inside "monitoring",
+    # so it failed on seven pre-existing routes that have nothing to do with
+    # funds. A substring sweep over a route table is a bad assertion whatever
+    # it is looking for; naming the set is the real property.
+    fund_routes = {
+        (method, path) for method, path in ACCESS if "/funds" in path
+    }
+    assert fund_routes == {
+        ("GET", "/models/{model_id}/funds/{ticker}"),
+        ("GET", "/api/portfolios/{portfolio_id}/funds/{ticker}"),
+    }

@@ -253,68 +253,62 @@ def _actions(row: dict) -> str:
 
 
 def _score_line(score: Any) -> str:
-    """The Ramos Portfolio Risk Score on a model card, or why there is none.
+    """The model's PM-assigned Risk Score Range, or why there is none.
 
-    ONE score, from `pipeline.modelrisk`, which is the same call the model page
-    makes -- there is no second computation here and no arithmetic in this
-    module. The legacy 1-99 figure is deliberately never a fallback: an advisor
-    comparing rows must not be reading two different axes down one column, which
-    is precisely the confusion removing that card from the model page was for.
+    ONE source, from `pipeline.modelrisk`, which is the same call the model
+    page and the advisor's own list make -- there is no second lookup here and
+    no arithmetic in this module. The legacy 1-99 figure is deliberately never
+    a fallback: a reader comparing rows must not be reading two different axes
+    down one column, which is precisely what removing that card from the model
+    page was for.
 
-    An absence says which absence it is. `Insufficient history` and `No risk
-    model` are different facts about a book and both are different from a low
-    score, so the cell names the one that applies rather than going blank.
+    **The range renders as the range.** `8-10 / 32`, and a single-point range
+    as `10 / 32`, both decided once by `RiskRange.label` so this screen, the
+    cockpit and the advisor sheet cannot disagree about which form to use.
+
+    An absence says which absence it is, and since RC15 there is a new one
+    worth naming precisely: `Not classified` means no portfolio manager has
+    set a range yet, which is an ordinary state for a new model and a
+    different fact from a fault.
     """
     # The figure is otherwise unlabelled: every other cell on the row says what
-    # it is in its own text ("8 holdings", "Quarterly"), and a bare "21.6 / 32"
+    # it is in its own text ("8 holdings", "Quarterly"), and a bare "8-10 / 32"
     # does not. There is no column header on this screen to lean on, so the
     # label travels with the value. Colon and trailing space for the reason
     # `design.absent` gives for its own: without a separator it is announced as
     # one word.
-    label = '<span class="u-sr">Ramos Portfolio Risk Score: </span>'
-    if score is None or score.score is None:
+    label = '<span class="u-sr">Risk Score: </span>'
+    if score is None or not getattr(score, "available", False):
         note = (
             (score.note or "").strip()
             if score is not None
-            else "This model could not be scored."
+            else "This model could not be read."
         )
-        # The reason, in the row's own words, from the status the scorer set.
-        # "Insufficient history" and "no risk model" are different facts about a
-        # book and neither is a low score.
         word = "No risk score"
         if score is not None:
             if score.status is ScoreStatus.RISK_UNAVAILABLE:
-                word = "No risk model"
-            elif score.status is ScoreStatus.VOLATILITY_UNAVAILABLE:
-                word = "Insufficient history"
+                # The ordinary state of a model nobody has classified yet, and
+                # it must not read as a failure -- a PM seeing "Score failed"
+                # on a model they have simply not got to would go looking for
+                # a fault that is not there.
+                word = "Not classified"
             elif score.status is ScoreStatus.ERROR:
-                # A fault, not a property of the book. Named differently so a
+                # A fault, not a property of the model. Named differently so a
                 # regression does not read as ordinary missing data.
                 word = "Score failed"
-        # `word` rather than the default dash: a dash in a score column reads as
+        # `word` rather than the default dash: a dash in this column reads as
         # "nothing here", and the whole point is to say WHICH absence this is.
-        # The reason travels as the described node, so it reaches a keyboard and
-        # a screen reader rather than only a hovering mouse.
+        # The reason travels as the described node, so it reaches a keyboard
+        # and a screen reader rather than only a hovering mouse.
         return (
             '<span class="model-score is-absent">'
             f'{label}{d.absent(note or "Not available.", word=word)}</span>'
         )
-    band = score.band
-    band_text = ""
-    if band is not None:
-        band_text = (
-            f' <span class="model-score-band">{esc(band.label)}'
-            f" &mdash; {esc(band.profile)}</span>"
-        )
     return (
         '<span class="model-score">'
-        f'{label}'
-        # An INTEGER, because the displayed figure is a model's own band
-        # midpoint and always is one. `.1f` rendered "10.0 / 32", which invents
-        # a tenth of a point of precision this number does not carry.
-        f'<span class="u-num">{score.score:g}</span>'
-        f'<span class="rs-of"> / {int(modelscale.SCORE_MAX)}</span>'
-        f"{band_text}</span>"
+        f"{label}"
+        f'<span class="u-num">{esc(score.label)}</span>'
+        f'<span class="rs-of"> / {modelscale.RANGE_MAX}</span></span>'
     )
 
 

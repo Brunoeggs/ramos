@@ -252,42 +252,55 @@ def _requests_for(count: int, funds: int) -> int:
 # ---------------------------------------------------------- the comparison row
 
 
-def _model_risk(bundle: Any, key: str) -> float | None:
-    """One field of the authoritative 8-32 score, or `None`.
+def _model_risk_label(bundle: Any) -> str:
+    """The model's PM-assigned risk range as words, or `""`.
 
-    Reads `bundle.model_risk` -- the dict `alignment.modelrisk.ModelScore`
-    serialized, which is the SAME object the model page, the Models list and
-    `/api/portfolios/{id}/model-risk` all render. There is no arithmetic in this
-    module and no second scoring path into the workbook: a client's spreadsheet
-    and the advisor's screen cannot disagree about a portfolio's risk, because
-    only one thing ever computed it.
+    Reads `bundle.model_risk` -- the dict `alignment.modelrisk.ModelAssignment`
+    serialized, which is the SAME object the model page, the Models list, the
+    advisor's own sheet and `/api/portfolios/{id}/model-risk` all render. There
+    is no arithmetic in this module and no second path into the workbook: a
+    client's spreadsheet and the advisor's screen cannot disagree about a
+    model's risk classification, because only one thing ever produced it.
 
-    `None` when the book could not be scored, which the sheet writes as a real
-    `#N/A` rather than a zero -- for the reason every other figure here does.
-    """
-    payload = getattr(bundle, "model_risk", None)
-    if not isinstance(payload, dict):
-        return None
-    value = payload.get(key)
-    return float(value) if isinstance(value, (int, float)) else None
+    `""` when the model carries no classification, which the sheet writes as a
+    real `#N/A` rather than a blank -- for the reason every other figure here
+    does. A blank is zero to Excel; an unclassified model is not a zero-risk
+    one.
 
-
-def _model_risk_band(bundle: Any) -> str:
-    """The band in the score's own words, or `""` when there is no score.
-
-    Empty rather than "Unknown": an unscored book has no band, and inventing a
-    word for that is how a reader comes to believe one was determined.
+    **Never a number.** RC15's figure is a range, and the previous version of
+    this function returned `float | None` for a single score. Returning the
+    minimum, or a midpoint, would put a figure in a client's workbook that no
+    screen displays and no portfolio manager chose.
     """
     payload = getattr(bundle, "model_risk", None)
     if not isinstance(payload, dict):
         return ""
-    band = payload.get("band")
-    if not isinstance(band, dict):
+    label = payload.get("risk_score_label")
+    return str(label) if label else ""
+
+
+def _model_risk_basis(bundle: Any) -> str:
+    """Where the range came from, or `""` when there is none.
+
+    Empty rather than "Unknown": an unclassified model has no basis, and
+    inventing a word for that is how a reader comes to believe one was
+    determined. Empty here and empty in `_model_risk_label` travel together, so
+    columns F and O of the sheet always agree with each other about whether
+    this model has been classified.
+    """
+    payload = getattr(bundle, "model_risk", None)
+    if not isinstance(payload, dict):
         return ""
-    label, profile = band.get("label") or "", band.get("profile") or ""
-    if not label:
+    if not payload.get("risk_score_label"):
         return ""
-    return f"{label} - {profile}" if profile else label
+    # One word, unconditionally. An earlier version branched on
+    # `assignment_source` and fell back to a bare "Assigned" -- a branch
+    # review showed to be unreachable, because `assignment_for_range` sets the
+    # source and the label together or sets neither. An unreachable fallback
+    # in a client-facing workbook is worse than no fallback: if a second
+    # assignment source is ever added, it would print a basis word that names
+    # the wrong one rather than failing a test.
+    return "Assigned by portfolio manager"
 
 
 #: The one reading key this module must never reach through `_reading`.
@@ -325,7 +338,7 @@ def _reading(bundle: Any, key: str) -> float | None:
         raise AssertionError(
             "`_reading(bundle, 'risk_score')` returns the LEGACY 1-99 score. "
             "The comparison sheet is on the 8-32 questionnaire axis -- call "
-            "`_model_risk(bundle, 'risk_score')` instead."
+            "`_model_risk_label(bundle)` instead."
         )
     reading = (getattr(bundle, "readings", None) or {}).get(key)
     if reading is None:
@@ -427,8 +440,8 @@ def comparison_row(
     return authored.Row(
         name=workbook.model_name or "unnamed",
         since=_window_start(bundle),
-        score=_model_risk(bundle, "risk_score"),
-        band=_model_risk_band(bundle),
+        score=_model_risk_label(bundle),
+        band=_model_risk_basis(bundle),
         modeled_volatility=_payload_value(
             getattr(bundle, "risk", None), "decomposition", "volatility"
         ),

@@ -1302,3 +1302,21 @@ td.wrap {
 .batch-export {
   display: contents;
 }
+
+/* A label for a GROUP of fields rather than for one input -- the builder's Risk
+   Score Range is a Minimum and a Maximum that mean nothing apart. It spans the
+   whole grid row so it sits above its two inputs instead of becoming a third
+   column beside them, which is what `auto-fit` would otherwise do with it.
+
+   The group is a `role="group"` with `aria-labelledby` pointing here rather
+   than a `<fieldset><legend>`: every other control in this row is already a
+   `<fieldset>` wrapping one input, and nesting fieldsets to group fieldsets
+   reads as two levels of grouping to a screen reader where there is one. */
+.field-legend {
+  grid-column: 1 / -1;
+  margin: 0 0 calc(var(--s-2) * -1) 0;
+  font-size: var(--t-micro);
+  font-weight: 600;
+  letter-spacing: var(--tr-label, 0);
+  color: var(--ink-2);
+}

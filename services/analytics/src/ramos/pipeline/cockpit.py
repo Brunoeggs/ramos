@@ -1456,21 +1456,31 @@ def build(
     # -- The 8-32 model-alignment score. The SAME payloads, a different
     # calibration -- and its own try, because a failure here must not cost the
     # 1-99 score that has already been formed.
-    # THE DISPLAYED SCORE, and it is deliberately outside `if risk is not
+    # THE DISPLAYED FIGURE, and it is deliberately outside `if risk is not
     # None`. That guard is what made the cockpit's score section VANISH rather
     # than state an absence: a failed risk build left `model_score` at `None`,
     # `cockpit.model_risk` was never set, and `api/cockpit.py` returned "" for
-    # the whole block. The displayed figure is the strategic model's own band
-    # and consults no risk state, so nothing about the engine can withhold it.
+    # the whole block. The displayed figure is the range a portfolio manager
+    # assigned and consults no risk state, so nothing about the engine can
+    # withhold it.
+    #
+    # READ OFF `record`, WHICH IS ALREADY HERE. `get_portfolio` selected both
+    # bounds at the top of this function, so the classification costs no query
+    # -- and, more to the point, it comes from the same row and the same read
+    # as the model's name, so the cockpit cannot show one model's name beside
+    # another's range. RC14 passed `cockpit.name` to a resolver here; a name
+    # reaches nothing now.
     try:
-        model_score = alignment_modelrisk.score_for_model_name(cockpit.name)
+        model_score = alignment_modelrisk.assignment_for_range(
+            record.get("risk_score_min"), record.get("risk_score_max")
+        )
     except Exception:
         # NOT `None`. Leaving it unset is precisely the vanishing bug the
         # comment above says was fixed: `cockpit.model_risk` would never be
         # assigned and the whole section would render as "". An explicit
         # errored score keeps the section on the page with a reason in it.
-        log.exception("cockpit: model band lookup failed for %s", model_id)
-        model_score = alignment_modelrisk.ModelScore(
+        log.exception("cockpit: model range lookup failed for %s", model_id)
+        model_score = alignment_modelrisk.ModelAssignment(
             status=ScoreStatus.ERROR,
             note=(
                 "The Ramos Portfolio Risk Score could not be formed for this "

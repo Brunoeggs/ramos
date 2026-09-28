@@ -116,12 +116,14 @@ def test_the_card_score_equals_the_api_score_for_the_same_model(client):
         pytest.skip("no model in this workspace produced a score to compare")
 
 
-def test_a_model_with_no_score_says_which_absence_it_is(client):
+def test_a_model_with_no_range_says_which_absence_it_is(client):
     """An absence is named, never blank and never a zero.
 
-    `Insufficient history` and `No risk model` are different facts about a book.
-    A card that went blank would be indistinguishable from a card whose score
-    happened to be missing from the template.
+    RC15 renamed the one this asserts. `No risk model` described a book that
+    was not one of the five strategic models -- a fact about the NAME, which no
+    longer decides anything. The absence that exists now is `Not classified`:
+    nobody has assigned this model a range yet, which is the ordinary state of
+    a new model and must not read as a fault.
     """
     models = _models(client)
     if not models:
@@ -131,13 +133,16 @@ def test_a_model_with_no_score_says_which_absence_it_is(client):
     unscored = 0
     for model in models:
         resp = client.get(f"/api/portfolios/{model['id']}/model-risk")
-        if resp.status_code == 200 and resp.json().get("risk_score") is None:
+        if resp.status_code == 200 and resp.json().get("risk_score_min") is None:
             unscored += 1
     if unscored == 0:
-        pytest.skip("every model in this workspace scores")
+        pytest.skip("every model in this workspace carries a range")
 
     assert "model-score is-absent" in html
-    assert ("Insufficient history" in html) or ("No risk model" in html)
+    assert "Not classified" in html
+    # The one word it must never be: a PM who has simply not got to a model
+    # should not be sent looking for a fault.
+    assert "Score failed" not in html
 
 
 def test_the_list_scores_in_one_pass_rather_than_per_row(client):
@@ -159,18 +164,28 @@ def test_the_list_scores_in_one_pass_rather_than_per_row(client):
 
 
 def test_the_batch_helper_and_the_detail_helper_agree_by_construction(client):
-    """Both end at `alignment.modelrisk.score`, and neither adds arithmetic."""
+    """Both end at one function, and neither adds arithmetic.
+
+    The shared end point moved in RC15 -- from `score_for_model_name`, which
+    resolved a band from the portfolio's name, to `assignment_for_range`, which
+    reads the two stored integers. The property being guarded is unchanged and
+    is the reason this test exists: the Models list and the model page must
+    reach the displayed figure through the SAME call, or the two screens can
+    come to disagree about one model.
+    """
     import inspect
 
     from ramos.pipeline import modelrisk as pipeline
 
-    # The DISPLAYED helpers both end at the band lookup; the measured helper
+    # The DISPLAYED helpers both end at the stored range; the measured helper
     # still ends at the scorer. Neither may add arithmetic of its own.
     for fn in (pipeline.scores_for, pipeline.displayed_for_portfolio):
         source = inspect.getsource(fn)
-        assert "score_for_model_name(" in source, (
-            f"{fn.__name__} does not end at the band lookup"
+        assert "assignment_for_range(" in source, (
+            f"{fn.__name__} does not end at the stored range"
         )
+        # And neither reads a name to get there, which is the whole of RC15.
+        assert "names_for" not in source, f"{fn.__name__} reads a portfolio name"
     assert "modelrisk.score(" in inspect.getsource(pipeline.for_portfolio)
     for fn in (pipeline.scores_for, pipeline.displayed_for_portfolio,
                pipeline.for_portfolio):

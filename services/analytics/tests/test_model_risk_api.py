@@ -1,8 +1,20 @@
-"""The 8-32 score over the wire and on the screen, against the real workspace.
+"""The model Risk Score Range over the wire and on the screen, against the
+real workspace.
+
+**RC15 CHANGED WHAT THIS ROUTE RETURNS, AND SEVERAL TESTS HERE CHANGED WITH
+IT.** The payload used to carry a single `risk_score` float, because the figure
+was the midpoint of whichever questionnaire band the portfolio's NAME resolved
+to. It now carries `risk_score_min` / `risk_score_max`: two integers a
+portfolio manager entered and this application stores. Tests asserting the
+midpoint, the band and the `"name"` assignment source described a feature that
+was deliberately removed, so they are replaced rather than adjusted to keep
+passing. Everything about permissions, tenancy, 404s and non-persistence is
+unchanged and is asserted exactly as before -- those were never about the
+figure's provenance.
 
 Subject chosen by the property under test rather than by position, following
-`test_dashboard_api._a_model_that`: this module needs a model that can actually
-be measured, and `portfolios[0]` is whichever book anything touched most
+`test_dashboard_api._a_model_that`: this module needs a model that has actually
+been classified, and `portfolios[0]` is whichever book anything touched most
 recently.
 """
 
@@ -28,61 +40,96 @@ def client():
 
 @pytest.fixture(scope="module")
 def scored(client):
-    """A model whose 8-32 score is available, and its payload."""
+    """A model carrying a PM-assigned range, and its payload.
+
+    Searched for by the property under test. A workspace where nobody has
+    classified anything is a legitimate state and skips with a reason rather
+    than failing -- the absence path has its own test below and does not need
+    this fixture.
+    """
     for model in client.get("/api/portfolios").json():
         payload = client.get(f"/api/portfolios/{model['id']}/model-risk").json()
-        if payload.get("risk_score") is not None:
+        if payload.get("risk_score_min") is not None:
             return model, payload
-    pytest.skip("no model in this workspace can currently be scored")
+    pytest.skip("no model in this workspace carries a risk score range")
+
+
+@pytest.fixture(scope="module")
+def unclassified(client):
+    """A model nobody has classified. The ordinary state of a new model."""
+    for model in client.get("/api/portfolios").json():
+        payload = client.get(f"/api/portfolios/{model['id']}/model-risk").json()
+        if payload.get("risk_score_min") is None:
+            return model, payload
+    pytest.skip("every model in this workspace carries a range")
 
 
 # ================================================================ the payload
 
 
-def test_the_payload_is_on_the_eight_to_thirty_two_axis(scored):
+def test_the_payload_is_on_the_zero_to_thirty_two_axis(scored):
     _, payload = scored
-    assert payload["scale"] == "8-32"
-    assert payload["scale_min"] == 8.0
-    assert payload["scale_max"] == 32.0
-    assert 8.0 <= payload["risk_score"] <= 32.0
+    assert payload["scale"] == "0-32"
+    assert payload["scale_min"] == modelscale.RANGE_MIN == 0
+    assert payload["scale_max"] == modelscale.RANGE_MAX == 32
 
 
-def test_the_score_and_the_history_are_separate_fields(scored):
-    """§23-V. Four distinct keys; collapsing any pair is what this guards."""
+def test_the_payload_carries_both_bounds_and_a_rendered_label(scored):
     _, payload = scored
-    for key in (
-        "risk_score",
-        "history_state",
-        "observations_used",
-        "full_history_required",
-        "history_coverage",
-    ):
-        assert key in payload, key
-    assert payload["full_history_required"] == 756
+    low, high = payload["risk_score_min"], payload["risk_score_max"]
+    assert isinstance(low, int) and isinstance(high, int)
+    assert 0 <= low <= high <= 32
+    assert payload["risk_score_label"] == modelscale.RiskRange(low, high).label
 
 
-def test_the_payload_names_the_band_and_the_questionnaire_range(scored):
+def test_the_wire_no_longer_carries_a_single_score(scored):
+    """THE CONTRACT CHANGE, asserted rather than described.
+
+    A range of 8 to 10 has no scalar that is not an invention. A consumer still
+    reading `risk_score` must get a `KeyError` rather than a plausible wrong
+    number -- substituting the minimum would report every model as more
+    conservative than its own classification, and a midpoint would publish a
+    figure no screen shows and no portfolio manager chose.
+    """
     _, payload = scored
-    band = payload["band"]
-    assert band["model"] in (1, 2, 3, 4, 5)
-    assert band["profile"]
-    assert band["questionnaire_low"] < band["questionnaire_high"]
+    assert "risk_score" not in payload
+    assert "risk_score_raw" not in payload
+    # A PM range need not sit inside one questionnaire band -- 15 to 18 spans
+    # Model 2 and Model 3 -- so naming one would infer a strategic model from a
+    # range entered for its own sake.
+    assert "band" not in payload
 
 
-def test_the_payload_carries_its_calibration_version(scored):
-    """§22. A stored figure must be traceable to the curve that made it."""
+def test_the_payload_says_a_person_assigned_it(scored):
+    """`pm_range`, and never `name` again.
+
+    The old value said honestly that nothing had been recorded and the figure
+    came from what the model was called. This one claims a person decided, and
+    it is now a claim the database can be asked to substantiate.
+    """
     _, payload = scored
-    assert payload["calibration_version"].startswith("8-32/")
+    assert payload["assignment_source"] == modelrisk.ASSIGNMENT_SOURCE_PM
+    assert payload["assignment_source"] != "name"
 
 
-def test_the_raw_score_is_kept_when_the_axis_clamps(scored):
-    """A book beyond the scale must be visible as one rather than silently
-    reported at the ceiling."""
+def test_an_unclassified_model_answers_200_with_a_stated_absence(unclassified):
+    """NOT a 404. 404 is reserved for "no such portfolio".
+
+    Collapsing the two would make a mistyped id and a model nobody has got to
+    the same reply, and the second is an ordinary state a screen has to render.
+    """
+    _, payload = unclassified
+    assert payload["risk_score_min"] is None
+    assert payload["risk_score_max"] is None
+    assert payload["risk_score_label"] is None
+    assert payload["assignment_source"] is None
+    assert payload["note"]
+
+
+def test_the_payload_carries_its_version_stamp(scored):
+    """A stored figure must be traceable to the rules that produced it."""
     _, payload = scored
-    if payload["risk_score"] in (8.0, 32.0):
-        assert payload["risk_score_raw"] is not None
-        assert payload["risk_score_raw"] != payload["risk_score"]
-        assert any("ceiling" in n or "floor" in n for n in payload["notes"])
+    assert payload["model_risk_version"]
 
 
 def test_a_portfolio_that_does_not_exist_is_a_404(client):
@@ -92,85 +139,59 @@ def test_a_portfolio_that_does_not_exist_is_a_404(client):
     assert r.status_code == 404
 
 
-# ==================================================== the measurement itself
-
-
 def test_the_wire_agrees_with_the_engine(scored):
-    """The route must not recompute or reformat the score into disagreement."""
-    model, payload = scored
+    """The route must not reformat the range into disagreement."""
     from ramos.db.engine import session
     from ramos.pipeline.modelrisk import displayed_for_portfolio
 
+    model, payload = scored
     with session() as conn:
         direct = displayed_for_portfolio(conn, model["id"])
     assert direct is not None
-    assert direct.score == pytest.approx(payload["risk_score"])
-    assert direct.assignment_source == payload["assignment_source"]
+    assert direct.as_dict() == payload
 
 
-def test_the_score_no_longer_depends_on_the_risk_screens_volatility(scored, client):
-    """SUPERSEDED CONTRACT, inverted.
+def test_the_range_does_not_depend_on_the_risk_screens_volatility(scored, client):
+    """Nothing in the risk engine can withhold this figure.
 
-    This used to require the displayed score and the Risk screen to be two
-    readings of one modelled volatility. The displayed figure is now the
-    strategic model's own band, so it is deliberately NOT a function of that
-    volatility -- and the point of the change is that it survives when the
-    volatility does not.
-
-    The measured score still exists and is still a mapping of it;
-    `modelrisk.score()` is what reads it, and `test_model_band_score.py` pins
-    that separation.
+    Not beta, not modelled volatility, not a benchmark, not shared return
+    history, not the covariance matrix. That is the whole point: calibration
+    3.0.0 added a beta gate, portfolio beta is absent whenever no benchmark
+    resolves, and the Models page went blank for books whose data was fine. A
+    stored classification cannot be withheld by an estimator nothing consults.
     """
     model, payload = scored
     risk = client.get(f"/api/portfolios/{model['id']}/risk").json()
-    modelled = ((risk.get("decomposition") or {}).get("volatility") or {}).get("value")
-    assert payload["risk_score"] is not None
-    assert payload["assignment_source"] == "name"
-    # Whatever the risk screen says -- including nothing at all -- the
-    # displayed score is the band midpoint.
-    band = payload["band"]
-    assert band is not None
-    assert band["questionnaire_low"] <= payload["risk_score"] <= band["questionnaire_high"]
-    del modelled  # deliberately unused: it is no longer an input
+    # Whatever the risk screen can or cannot say about this book, the range is
+    # unchanged -- read it again and compare.
+    again = client.get(f"/api/portfolios/{model['id']}/model-risk").json()
+    assert again["risk_score_min"] == payload["risk_score_min"]
+    assert again["risk_score_max"] == payload["risk_score_max"]
+    assert isinstance(risk, dict)
 
 
-def test_the_score_is_the_midpoint_of_its_own_documented_band(scored):
-    """SUPERSEDED CONTRACT, replaced.
-
-    This used to recompute the score from the payload's own beta and
-    volatility, to catch an API reporting a figure its published inputs do not
-    reproduce. Those inputs no longer produce the displayed figure.
-
-    The equivalent guarantee for the new contract: the score on the wire is
-    the midpoint of the band on the wire, so a payload cannot state a band and
-    a number that disagree.
-    """
-    _, payload = scored
-    band = payload["band"]
-    assert band is not None
-    low, high = band["questionnaire_low"], band["questionnaire_high"]
-    assert payload["risk_score"] == float(int((low + high) / 2 + 0.5))
-    assert payload["scale"] == "8-32"
-
-def test_a_models_name_does_not_change_its_score(scored, client):
-    """§23-K over the wire. The route takes an id and a version; there is no
-    parameter through which a target band could arrive."""
+def test_the_range_is_stable_across_a_version_parameter(scored, client):
+    """The route takes an id and a version; there is no parameter through
+    which a target band could arrive, and the classification is a property of
+    the model rather than of one of its versions."""
     model, payload = scored
     again = client.get(
         f"/api/portfolios/{model['id']}/model-risk?version={model.get('version_no', 1)}"
     ).json()
-    assert again["risk_score"] == payload["risk_score"]
+    assert again["risk_score_min"] == payload["risk_score_min"]
+    assert again["risk_score_max"] == payload["risk_score_max"]
 
 
-# ================================================================ §23-W, Y
+# ================================================================ persistence
 
 
-def test_nothing_here_writes_a_recommended_model(scored, client):
-    """§23-W and §10 of the specification.
+def test_reading_a_range_writes_nothing(scored, client):
+    """Reading is a read. Asserted by counting the tables a request could touch.
 
-    The score is a *reading*, produced on request. It has no persistence path,
-    so it cannot overwrite an advisor's documented recommendation -- asserted
-    by counting the tables a scoring request could touch before and after.
+    `portfolio` is in the list deliberately: RC15 added two columns to it, and
+    a GET that wrote a default into them -- inferring a range for an
+    unclassified model and saving it -- is exactly the behaviour this release
+    exists to make impossible.
     """
     model, _ = scored
     from ramos.db.engine import session
@@ -188,10 +209,27 @@ def test_nothing_here_writes_a_recommended_model(scored, client):
     assert before == after
 
 
+def test_reading_an_unclassified_model_does_not_classify_it(unclassified, client):
+    """The absence must survive being looked at.
+
+    A read that filled in a default would mean every model acquired a
+    classification the first time anybody opened its page, attributed to a
+    portfolio manager who never saw it.
+    """
+    model, _ = unclassified
+    client.get(f"/api/portfolios/{model['id']}/model-risk")
+    client.get(f"/models/{model['id']}")
+    again = client.get(f"/api/portfolios/{model['id']}/model-risk").json()
+    assert again["risk_score_min"] is None
+    assert again["risk_score_max"] is None
+
+
+# ================================================================ permissions
+
+
 def test_the_route_needs_no_new_permission(scored):
-    """§23-Y and §20. It carries `ANALYTICS_READ`, the same permission
-    `/risk` carries -- a caller who may read the risk state may read this
-    reading of it. Nothing was widened."""
+    """It carries `ANALYTICS_READ`, the same permission `/risk` carries.
+    Nothing was widened for RC15."""
     from ramos.platform.routes import ACCESS
     from ramos.platform.types import Permission
 
@@ -204,8 +242,8 @@ def test_the_route_needs_no_new_permission(scored):
 
 
 def test_the_bloomberg_master_permissions_are_untouched():
-    """§20 and §27. Adding a risk axis must not have moved the owner-only
-    Bloomberg workflow."""
+    """Adding a risk range must not have moved the owner-only Bloomberg
+    workflow."""
     from ramos.platform.routes import ACCESS
     from ramos.platform.types import Permission
 
@@ -219,7 +257,7 @@ def test_the_bloomberg_master_permissions_are_untouched():
         assert ACCESS[key].permission is Permission.TENANT_MANAGE, key
 
 
-def test_an_anonymous_caller_cannot_read_a_score(scored):
+def test_an_anonymous_caller_cannot_read_a_range(scored):
     from fastapi.testclient import TestClient
 
     from ramos.api.app import app
@@ -235,47 +273,62 @@ def test_an_anonymous_caller_cannot_read_a_score(scored):
 # ==================================================================== the screen
 
 
-def test_the_model_screen_shows_the_score_with_its_denominator(scored, client):
-    """§21: no user-facing figure may be readable as the wrong scale. The 8-32
-    score always prints `/ 32`, and the legacy card always prints `of 99`."""
+def test_the_model_screen_shows_the_range_with_its_denominator(scored, client):
+    """No user-facing figure may be readable as the wrong scale. The
+    questionnaire-axis figure always prints `/ 32`, and the legacy 1-99 card
+    is not on this page at all."""
     model, payload = scored
     page = client.get(f"/models/{model['id']}").text
-    assert "Ramos Portfolio Risk Score" in page
+    assert "Risk Score" in page
     assert "/ 32" in page
-    assert f"{payload['risk_score']:.1f}" in page
+    assert payload["risk_score_label"] in page
 
 
-def test_the_screen_states_the_history_behind_the_score(scored, client):
-    """§19. An advisor must not read a short-history score as a mature one."""
-    model, payload = scored
+def test_the_screen_names_who_assigned_the_range(scored, client):
+    """A reader must be able to tell this is a decision and not a measurement.
+
+    This is the sentence that replaced the old section's history state and
+    observation count -- figures that described an estimator which no longer
+    contributes anything. Leaving them beside a typed-in range would have been
+    the screen asserting an evidential basis that does not exist.
+    """
+    model, _ = scored
     page = client.get(f"/models/{model['id']}").text
-    assert payload["history_label"] in page
-    if payload["observations_used"] is not None:
-        assert "756" in page
+    assert "portfolio manager" in page.lower()
 
 
 def test_the_model_page_carries_exactly_one_portfolio_risk_score(scored, client):
-    """The legacy 1-99 card is GONE from this page, and only the 8-32 remains.
+    """The legacy 1-99 card is GONE from this page, and only the 0-32 remains.
 
-    This replaces `test_the_two_scores_are_never_presented_as_one_number`, which
-    asserted that both appeared and were separately denominated. That was the
-    right contract while the 8-32 axis was provisional and the 1-99 figure was
-    still the primary one; it stopped being right when the questionnaire score
-    became the answer. Two scores for one portfolio on one screen, differing in
-    scale, band vocabulary and calibration, leave an advisor with an
-    unanswerable question about which to read to a client.
+    Two scores for one portfolio on one screen, differing in scale, band
+    vocabulary and calibration, leave an advisor with an unanswerable question
+    about which to read to a client.
 
     Asserted on the rendered page, not on the template: the old block is
-    recognisable by its denominator and by its disclosure heading, and both must
-    be absent.
+    recognisable by its denominator and by its disclosure heading, and both
+    must be absent.
     """
     model, _ = scored
     page = client.get(f"/models/{model['id']}").text
 
-    assert "/ 32" in page, "the questionnaire score must still be here"
-    assert "Ramos Portfolio Risk Score" in page
+    assert "/ 32" in page, "the questionnaire-axis figure must still be here"
+    assert "Risk Score" in page
 
     assert "of 99" not in page, "the legacy 1-99 score is still on the model page"
     assert "How the Ramos Risk Score is produced" not in page, (
         "the legacy score's disclosure block is still on the model page"
     )
+
+
+def test_the_screen_does_not_claim_a_history_behind_a_typed_in_range(scored, client):
+    """The observation count and history state are gone, deliberately.
+
+    They were true of the measured score and are true of nothing now. A
+    "756 sessions" figure beside a range somebody typed is the most expensive
+    kind of leftover, because it reads as rigour.
+    """
+    model, _ = scored
+    page = client.get(f"/models/{model['id']}").text
+    section = page[page.find("Risk Score") : page.find("Risk Score") + 4000]
+    assert "756" not in section
+    assert "history coverage" not in section.lower()

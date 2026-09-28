@@ -111,10 +111,19 @@ class Sheet:
     #: can populate its own inputs with what it actually used, rather than
     #: with what it was asked for.
     scenario: modelsheet.Scenario | None = None
-    #: The client-facing risk score. `pipeline.modelrisk.displayed_for_portfolio`
-    #: -- the model's own band midpoint, resolved from its name. NOT the
-    #: measured figure, and nothing on this page depends on risk analytics
-    #: being available.
+    #: The client-facing Risk Score Range, as a `modelrisk.ModelAssignment`
+    #: from `pipeline.modelrisk.displayed_for_portfolio` -- the two integers a
+    #: portfolio manager assigned to this model and stored on `portfolio`.
+    #:
+    #: READ ONLY HERE. An advisor sees it and has no way to set it: the write
+    #: lives on the builder, behind `PORTFOLIO_WRITE`, which `_VIEWER` does not
+    #: carry -- so the refusal is the middleware's and holds whether or not
+    #: this page draws a control.
+    #:
+    #: NOT the measured figure (`modelrisk.score`), and NOT the per-holding
+    #: Beta, Standard Deviation, R-Squared or Sharpe Ratio in the sheet's own
+    #: Risk band -- those are Bloomberg readings of securities. Nothing on this
+    #: page depends on risk analytics being available.
     score: Any = None
     version_no: int | None = None
     #: Refusals and disclosures the reading itself produced, shown verbatim.

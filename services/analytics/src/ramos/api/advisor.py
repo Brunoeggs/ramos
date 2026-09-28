@@ -145,23 +145,31 @@ def _card(model: dict[str, Any], score: Any) -> str:
 
 
 def _score(score: Any) -> str:
-    """The client-facing risk score on a card, or which absence this is.
+    """The model's Risk Score Range on a card, or which absence this is.
 
-    `pipeline.modelrisk`'s displayed figure -- the strategic model's own band
-    midpoint, resolved from its name. The legacy 1-99 score is never a
-    fallback here for the same reason it is never one on the PM list: an
-    advisor comparing rows must not be reading two axes down one column.
+    READ ONLY, AND ON EVERY ADVISOR SURFACE. An advisor sees the range a
+    portfolio manager assigned and has no way to change it: there is no input,
+    no form and no route that would accept one from this role, and the
+    refusal is the middleware's rather than this function's -- `_VIEWER` does
+    not carry `PORTFOLIO_WRITE`, so the write is refused before any handler
+    runs whether this screen offers a control or not.
+
+    `pipeline.modelrisk`'s displayed figure, which since RC15 is the stored
+    range rather than a midpoint resolved from the model's name. The legacy
+    1-99 score is never a fallback here for the same reason it is never one on
+    the PM list: an advisor comparing rows must not be reading two axes down
+    one column.
     """
     from ramos.alignment import modelscale
 
-    label = '<span class="u-sr">Ramos Portfolio Risk Score: </span>'
-    if score is None or getattr(score, "score", None) is None:
+    label = '<span class="u-sr">Risk Score: </span>'
+    if score is None or not getattr(score, "available", False):
         word = "No risk score"
         note = ""
         if score is not None:
             note = (getattr(score, "note", "") or "").strip()
             if score.status is ScoreStatus.RISK_UNAVAILABLE:
-                word = "No risk model"
+                word = "Not classified"
             elif score.status is ScoreStatus.ERROR:
                 word = "Score failed"
         return (
@@ -171,11 +179,10 @@ def _score(score: Any) -> str:
     return (
         '<span class="model-score">'
         f"{label}"
-        # An integer: the displayed figure is a band midpoint and always is
-        # one. `.1f` would invent a tenth of a point this number does not
-        # carry.
-        f'<span class="u-num">{score.score:g}</span>'
-        f'<span class="rs-of"> / {int(modelscale.SCORE_MAX)}</span></span>'
+        # `RiskRange.label` decides between `8-10` and `10`, once, for every
+        # screen -- see its docstring for why a point range drops the dash.
+        f'<span class="u-num">{esc(score.label)}</span>'
+        f'<span class="rs-of"> / {modelscale.RANGE_MAX}</span></span>'
     )
 
 

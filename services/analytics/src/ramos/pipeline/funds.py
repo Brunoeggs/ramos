@@ -145,6 +145,7 @@ def fund_detail(
         "holdings_imported_at": None,
         "holdings_count": 0,
         "top_holdings": [],
+        "allocation": etf.allocation_slices([], limit=limit),
         "exposures": [],
         "coverage": None,
         "residual_weight": None,
@@ -222,6 +223,14 @@ def fund_detail(
             }
             for r in etf.top_holdings(rows, limit)
         ],
+        # THE CHART'S OWN DATA, BUILT FROM THE ROWS ABOVE IT. Not a second
+        # read, not a second snapshot, not a second ranking -- the same
+        # `rows` list, ranked by the same `top_holdings` call the table's own
+        # entry uses, with the remainder taken from the same `audit_weights`
+        # total that `coverage` is. A chart and a table that disagree about a
+        # composition is the failure this placement makes unreachable: there
+        # is one list and it is here.
+        "allocation": etf.allocation_slices(rows, limit=limit),
         "exposures": [
             {"bucket": bucket.value, "weight": weight} for bucket, weight in exposures
         ],

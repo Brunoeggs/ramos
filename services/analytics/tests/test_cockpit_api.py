@@ -516,7 +516,7 @@ def test_the_cockpit_answers_and_carries_the_shell(client, correlated):
     # The honest answer for such a book is a stated absence, and
     # `test_a_book_with_no_benchmark_says_so_instead_of_scoring` below is what
     # holds that absence to being explained rather than blank.
-    assert "Ramos Portfolio Risk Score" in html
+    assert "Risk Score" in html
     assert "st-grid" in html
 
 
@@ -557,10 +557,16 @@ def test_a_book_with_no_benchmark_still_gets_its_displayed_score(client, correla
     beta is absent, and the Models page went blank for books whose own data
     was fine.
 
-    The displayed figure is now the strategic model's own band and consults no
-    factor model, so beta can never withhold it again. This fixture's book is
-    not one of the five models, so it still reports an absence -- but the
-    reason must be the MODEL ASSIGNMENT, never beta.
+    The displayed figure is now the range a portfolio manager assigned and
+    consults no factor model, so beta can never withhold it again. This
+    fixture's book is a synthetic one nobody has classified, so it still
+    reports an absence -- but the reason must be the MISSING CLASSIFICATION,
+    never beta.
+
+    RC15 changed the wording of that reason and this test with it. It used to
+    read "not one of the five strategic models", which was a fact about the
+    portfolio's NAME; it now says no range has been set, which is a fact about
+    what a person has or has not decided.
     """
     built = _build(correlated, include_stress=False)
     payload = built.model_risk
@@ -570,11 +576,12 @@ def test_a_book_with_no_benchmark_still_gets_its_displayed_score(client, correla
         "beta is no longer an input to the displayed score and must not be "
         "offered as the reason one is missing"
     )
-    assert "strategic model" in note
+    assert "no risk score range has been set" in note
+    assert "does not infer" in note
     assert payload["assignment_source"] is None
 
     text = _text(client.get(f"/models/{correlated}").text)
-    assert "Ramos Portfolio Risk Score" in text
+    assert "Risk Score" in text
     assert "0.0 / 32" not in text and "0 / 32" not in text
 
 
@@ -600,7 +607,7 @@ def test_a_hand_edited_selector_does_not_break_the_screen(client, correlated):
         assert resp.status_code == 200, query
         assert "<script>alert" not in resp.text
         # The page still rendered its own content rather than an error page.
-        assert "Ramos Portfolio Risk Score" in resp.text
+        assert "Risk Score" in resp.text
 
 
 def test_the_screen_never_shows_an_internal_key(client, correlated, mixed):

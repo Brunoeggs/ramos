@@ -529,3 +529,181 @@ def _reading(
             tall=True,
         ),
     )
+
+
+# ============================================================ the allocation ring
+
+
+#: The drawing's own coordinate space. Rendered into a `viewBox`, so these are
+#: not pixels and the figure scales with its container.
+RING_SIZE = 240.0
+RING_CENTRE = RING_SIZE / 2.0
+RING_RADIUS = 92.0
+RING_THICKNESS = 34.0
+
+#: A hairline of background between neighbouring arcs, so two adjacent shades
+#: of one hue still read as two slices. Degrees, taken off the end of each arc.
+RING_GAP_DEGREES = 1.0
+
+#: A slice thinner than this cannot carry a gap without inverting -- its end
+#: would precede its start -- so it is drawn gapless rather than backwards.
+RING_MIN_GAP_ARC = 2.5
+
+#: The sequential ramp, strongest first. A SINGLE HUE, mixed toward the
+#: surface in decreasing strength, rather than a categorical palette.
+#:
+#: The reason is that these slices are ALREADY ORDERED, largest to smallest,
+#: and a sequential ramp encodes that same ordering a second time: the ring
+#: darkens toward the holding that matters most. A categorical palette would
+#: encode nothing -- eleven unrelated hues asserting eleven unrelated
+#: categories, which is both the rainbow this was asked not to be and a claim
+#: about the data that is false, since the slices differ only in size.
+RING_STRONGEST = 88.0
+RING_FAINTEST = 26.0
+
+
+def _ring_point(radius: float, degrees: float) -> tuple[float, float]:
+    """Cartesian point on the ring, 0 degrees at the top, going clockwise.
+
+    The same convention as `cockpit/chord.py`, and for the same reason: every
+    other reading order on these screens is top-and-clockwise, and a ring whose
+    largest slice starts at three o'clock makes a reader hunt for where the
+    list begins.
+    """
+    theta = math.radians(degrees - 90.0)
+    return (
+        RING_CENTRE + radius * math.cos(theta),
+        RING_CENTRE + radius * math.sin(theta),
+    )
+
+
+def _ring_arc(start: float, end: float) -> str:
+    x0, y0 = _ring_point(RING_RADIUS, start)
+    x1, y1 = _ring_point(RING_RADIUS, end)
+    large = 1 if (end - start) > 180.0 else 0
+    return (
+        f"M {x0:.2f} {y0:.2f} A {RING_RADIUS:.2f} {RING_RADIUS:.2f} "
+        f"0 {large} 1 {x1:.2f} {y1:.2f}"
+    )
+
+
+def _ring_tone(index: int, total: int, is_other: bool) -> str:
+    """One slice's fill, as a `color-mix` against the surface.
+
+    Inline rather than a token, exactly as the advisor sheet's section tints
+    are: a custom property has to be declared in `:root` and in both dark
+    blocks, and `test_both_themes_define_every_token` rightly fails one that is
+    not. A ramp of eleven would be eleven such declarations, three times over.
+    """
+    if is_other:
+        # Never a step on the ramp. `Other` is not the smallest holding, it is
+        # a different kind of thing -- a bag of them -- and giving it the
+        # faintest shade of the same hue would file it as the eleventh
+        # constituent. A neutral says it is a remainder.
+        return "color-mix(in oklab, var(--ink-2) 34%, var(--surface))"
+    span = max(1, total - 1)
+    strength = RING_STRONGEST - (RING_STRONGEST - RING_FAINTEST) * (index / span)
+    return f"color-mix(in oklab, var(--accent) {strength:.1f}%, var(--surface))"
+
+
+def donut_chart(
+    allocation: Any,
+    *,
+    caption: str = "",
+    label: str = "Allocation",
+    formatter: Any = None,
+) -> str:
+    """One fund's allocation, as a ring of arcs sized by published weight.
+
+    `allocation` is an `enrichment.etf.Allocation` -- the SAME object built from
+    the SAME `HoldingRow` list the holdings table below is rendered from. This
+    function reads no snapshot, opens no connection and computes no weight: it
+    turns an ordered list of shares into arcs. That is what makes the chart and
+    the table incapable of describing two different compositions.
+
+    **THE CIRCLE IS THE FUND, NOT THE DISCLOSED PART OF IT.** An arc's sweep is
+    its published weight against `allocation.denominator`, which is `1.0` unless
+    the published weights exceed it. So a fund that discloses 43.87% of itself
+    -- IWM does; it publishes 250 of 1,941 holdings -- draws a ring that is
+    nine-twentieths full, and the rest is a visible, labelled track. Scaling
+    those arcs up to close the ring would assert that the undisclosed tail
+    resembles the disclosed head, which is the one claim `residual_weight`,
+    `WeightAudit` and `risk/lookthrough.py` were each separately built to avoid
+    making. It is also the single easiest false statement to make in a chart,
+    because a full ring looks finished and a partial one looks broken.
+
+    Every number the reader sees is the published one. Only the geometry is
+    bounded, and `allocation.overflow` says so on the rare fund whose weights
+    total more than a hundred per cent.
+
+    `aria-hidden`, with the legend beside it as the accessible reading -- the
+    pattern `api/stats.py`'s chord diagram established. The legend is real text
+    in the document, so the figure needs no script to be read, and the holdings
+    table below carries the same figures a third time.
+    """
+    fmt = formatter or (lambda w: d.pct(w, 2))
+    slices = list(allocation.slices)
+    if not slices:
+        return ""
+
+    denominator = allocation.denominator or 1.0
+    arcs: list[str] = []
+    angle = 0.0
+    for index, piece in enumerate(slices):
+        sweep = 360.0 * (piece.weight / denominator)
+        end = angle + sweep
+        # The gap is taken off the END of the arc, so the first slice still
+        # begins exactly at twelve o'clock and the ring's origin is not a
+        # fraction of a degree adrift from the one the eye expects.
+        drawn_end = end - RING_GAP_DEGREES if sweep > RING_MIN_GAP_ARC else end
+        arcs.append(
+            f'<path class="ring-arc" d="{_ring_arc(angle, drawn_end)}" '
+            f'style="--ring-tone:{_ring_tone(index, len(slices), piece.is_other)}" '
+            f'data-slice="{esc(piece.key)}"></path>'
+        )
+        angle = end
+
+    track = (
+        f'<circle class="ring-track" cx="{RING_CENTRE:.2f}" '
+        f'cy="{RING_CENTRE:.2f}" r="{RING_RADIUS:.2f}"></circle>'
+    )
+    svg = (
+        f'<svg class="ring" viewBox="0 0 {RING_SIZE:.0f} {RING_SIZE:.0f}" '
+        f'aria-hidden="true" focusable="false" '
+        f'style="--ring-thickness:{RING_THICKNESS:.0f}">'
+        f"{track}"
+        f'<g class="ring-arcs">{"".join(arcs)}</g>'
+        "</svg>"
+    )
+
+    rows = ""
+    for index, piece in enumerate(slices):
+        tone = _ring_tone(index, len(slices), piece.is_other)
+        rows += (
+            f'<li class="ring-key" data-slice="{esc(piece.key)}">'
+            f'<span class="ring-swatch" style="--ring-tone:{tone}"></span>'
+            f'<span class="ring-label">{esc(piece.label)}</span>'
+            f'<span class="ring-weight num">{fmt(piece.weight)}</span>'
+            "</li>"
+        )
+
+    # The undrawn remainder gets a row of its own, worded as an absence rather
+    # than as a holding. Below a tenth of a per cent it is rounding, and a
+    # legend entry reading "0.00%" teaches a reader to distrust the others.
+    if allocation.shortfall > 0.001:
+        rows += (
+            '<li class="ring-key ring-rest">'
+            '<span class="ring-swatch ring-swatch-rest"></span>'
+            '<span class="ring-label">Not accounted for</span>'
+            f'<span class="ring-weight num">{fmt(allocation.shortfall)}</span>'
+            "</li>"
+        )
+
+    legend = f'<ul class="ring-keys">{rows}</ul>'
+    figcaption = f"<figcaption>{esc(caption)}</figcaption>" if caption else ""
+    return (
+        f'<figure class="ring-fig" data-ring aria-label="{esc(label)}">'
+        f'<div class="ring-body">{svg}{legend}</div>'
+        f"{figcaption}"
+        "</figure>"
+    )

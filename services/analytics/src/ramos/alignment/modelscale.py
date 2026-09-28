@@ -51,8 +51,11 @@ from dataclasses import dataclass
 __all__ = [
     "CALIBRATION_VERSION",
     "MODELS",
-    "MODEL_ASSIGNMENT_SOURCE",
+    "RANGE_MAX",
+    "RANGE_MIN",
     "Model",
+    "RiskRange",
+    "RiskRangeError",
     "QUESTIONNAIRE_MAX",
     "QUESTIONNAIRE_MIN",
     "QUESTIONNAIRE_VERSION",
@@ -62,11 +65,11 @@ __all__ = [
     "SCORE_MAX",
     "SCORE_MIN",
     "downside_for_score",
-    "model_for_name",
     "model_for_questionnaire",
     "model_for_score",
-    "normalise_model_name",
+    "parse_risk_range",
     "questionnaire_score",
+    "risk_range_or_none",
     "score_for_downside",
     "volatility_for_score",
 ]
@@ -191,33 +194,18 @@ class Model:
     def contains_score(self, score: float) -> bool:
         return self.start <= score < self.stop
 
-    @property
-    def canonical_score(self) -> int:
-        """The one score this model displays. **Derived, never tabulated.**
-
-        The midpoint of the model's own authoritative integer range, rounded
-        half UP so a `.5` midpoint resolves upward and deterministically:
-
-            Model 1  (8, 12) -> 10.0 -> 10
-            Model 2 (13, 16) -> 14.5 -> 15
-            Model 3 (17, 20) -> 18.5 -> 19
-            Model 4 (21, 25) -> 23.0 -> 23
-            Model 5 (26, 32) -> 29.0 -> 29
-
-        Derived from `low`/`high` rather than written out as a second table,
-        because two enumerations of one vocabulary are how they come to
-        disagree -- the same reasoning `HOLDING_ATTRIBUTES` and `esv_field` are
-        built on. Change a band and the displayed score follows it.
-
-        Python's `round()` is banker's rounding and would give 14 for 14.5, so
-        it is not used. `math.floor(x + 0.5)` is half-up on every value these
-        ranges can produce.
-
-        This is a POSITION ON THE MODEL'S SCALE, not a measurement of the
-        portfolio. It cannot move with the book's holdings, and nothing about
-        it should be read as risk analysis -- see `MODEL_ASSIGNMENT_SOURCE`.
-        """
-        return math.floor((self.low + self.high) / 2 + 0.5)
+    # `canonical_score` WAS HERE AND IS GONE (RC15). It returned the midpoint
+    # of this model's band -- 10, 15, 19, 23, 29 -- and was the whole of the
+    # displayed risk score: a portfolio named "Model 2" was shown 15 / 32
+    # because it was called that. The figure a reader now sees is the range a
+    # portfolio manager entered and this application stores, so there is
+    # nothing left for a midpoint to stand in for. `RiskRange` below is the
+    # replacement, and `portfolio.risk_score_min`/`_max` is where it lives.
+    #
+    # `low`/`high` remain, because they are the questionnaire's own
+    # authoritative bands and `model_for_questionnaire`/`model_for_score` still
+    # classify against them. What went is the step that turned a BAND into a
+    # SCORE for a portfolio, on no evidence but its name.
 
 
 #: The five base models. AUTHORITATIVE -- these integer ranges are the PM's and
@@ -238,50 +226,27 @@ MODELS: tuple[Model, ...] = (
 )
 
 
-#: Where a portfolio's model assignment comes from IN THIS RELEASE.
-#:
-#: `"name"` and not `"explicit"`, because there is no persisted assignment to
-#: read: `portfolio` carries no model column, and this release deliberately
-#: adds none. The five strategic models are identified by the canonical names
-#: the firm already gives them, and every payload says so rather than letting a
-#: reader assume an advisor recorded it.
-MODEL_ASSIGNMENT_SOURCE = "name"
-
-#: Exactly the five canonical names, normalised. Matching is on the WHOLE
-#: normalised name and never on a substring: a name that merely CONTAINS one of
-#: these is not that model, and a portfolio called "2024 Rebuild" must not
-#: become Model 4 because it contains a digit.
-#:
-#: `docs/ramos-8-32-risk-score.md` records that the two overlay strategies are
-#: deliberately given no band on this axis. Substring matching would hand them
-#: one silently, which is the failure this whole-name rule exists to prevent.
-_CANONICAL_NAMES: dict[str, int] = {f"model {m.number}": m.number for m in MODELS}
-
-
-def normalise_model_name(name: Any) -> str:
-    """Case-folded, internal whitespace collapsed. Nothing else.
-
-    `"  MODEL   1 "` and `"model 1"` are the same model; `"Model-1"` and
-    `"Model1"` are not, because inventing separators is how a resolver starts
-    claiming names nobody meant it to.
-    """
-    if name is None:
-        return ""
-    return " ".join(str(name).split()).casefold()
-
-
-def model_for_name(name: Any) -> Model | None:
-    """The strategic model a portfolio's NAME identifies, or `None`.
-
-    `None` is a real answer and must reach the reader as an explicit
-    unassigned state. A portfolio that is not one of the five has no band on
-    this axis, and giving it one would be fabricating the only thing this
-    figure is.
-    """
-    number = _CANONICAL_NAMES.get(normalise_model_name(name))
-    if number is None:
-        return None
-    return MODELS[number - 1]
+# ---------------------------------------------------------------------------
+# NO PORTFOLIO'S NAME IS READ ANYWHERE IN THIS MODULE, AND THAT IS THE POINT.
+#
+# `MODEL_ASSIGNMENT_SOURCE = "name"`, `_CANONICAL_NAMES`, `normalise_model_name`
+# and `model_for_name` stood here until RC15. Together they resolved a
+# portfolio called "Model 3" to the third band and displayed its midpoint, 19,
+# as that portfolio's risk score. It was always declared a stand-in -- the
+# comment that shipped with it said in as many words that there was no
+# persisted assignment to read -- and RC15 is the release that persists one.
+#
+# The replacement is `portfolio.risk_score_min` / `risk_score_max`: two
+# integers a portfolio manager enters and this application never infers. A
+# model newly created and called "Model 1" gets NOTHING until somebody
+# classifies it, which is the correct answer and was the defect: a name is not
+# a risk assessment, and a name that merely looks like one is worse than no
+# figure at all.
+#
+# `test_risk_range.py` asserts the absence over the executable source rather
+# than trusting this comment -- no module under `alignment/`, `pipeline/` or
+# `api/` may read a portfolio's name to reach a score again.
+# ---------------------------------------------------------------------------
 
 
 def model_for_questionnaire(score: int) -> Model:
@@ -674,3 +639,160 @@ def score_for_beta_and_volatility(
 ) -> float:
     """The calibration 3.0.0 score. One call, so no caller blends its own."""
     return score_for_raw_index(raw_risk_index(beta, annual_volatility), clamp=clamp)
+
+
+# ============================================================ the PM-set range
+
+
+#: The bounds a PM may enter, and they are deliberately WIDER than the
+#: questionnaire's own.
+#:
+#: `QUESTIONNAIRE_MIN` is 8 because the instrument has eight questions scoring
+#: one apiece, so a client cannot score below it and `SCORE_MIN` is 8.0 for
+#: that reason. A PM classifying a MODEL is doing a different thing: a cash
+#: sleeve or a short-duration bill fund sits below anything the questionnaire
+#: can express about a person, and refusing `0-5` would force a PM to file it
+#: as Conservative, which is a claim about the model that the model does not
+#: make.
+#:
+#: So the floor here is 0 and the ceiling is the questionnaire's own, derived
+#: from it rather than retyped -- the two share a ceiling because they share an
+#: axis, and a range whose top could exceed the scale it prints "/ 32" against
+#: would be meaningless.
+RANGE_MIN = 0
+RANGE_MAX = int(QUESTIONNAIRE_MAX)
+
+
+class RiskRangeError(ValueError):
+    """A risk range that was refused, with a sentence a PM can act on."""
+
+
+@dataclass(frozen=True, slots=True)
+class RiskRange:
+    """A PM's own classification of one model on the 0-32 axis.
+
+    **THIS IS METADATA, NOT A MEASUREMENT.** Nothing in this application
+    computes it, infers it, or may change it: it is a business classification
+    a portfolio manager typed, and the only thing this type does is refuse one
+    that could not have been meant. It must never be confused with the
+    per-holding Beta, Standard Deviation, R-Squared or Sharpe Ratio on the
+    advisor sheet, which are Bloomberg readings of securities, nor with
+    `modelrisk.score`, which is a measurement of a book.
+
+    Integers, because every value the firm's own questionnaire can produce is
+    an integer -- eight questions scoring one to four -- and a range of
+    `13.5-16.2` would describe a position on an axis whose own instrument
+    cannot land there.
+    """
+
+    low: int
+    high: int
+
+    @property
+    def is_point(self) -> bool:
+        return self.low == self.high
+
+    @property
+    def label(self) -> str:
+        """`8-10`, or just `10` when the ends coincide.
+
+        ONE PRESENTATION, CHOSEN AND FIXED. A single-point range renders as the
+        point alone: `10 / 32` rather than `10-10 / 32`, because "ten to ten"
+        is a sentence no reader has to parse twice and because the en dash
+        would otherwise imply a width the PM did not enter. Every surface in
+        this application goes through this property, so none of them can
+        disagree about which of the two it uses.
+        """
+        if self.is_point:
+            return str(self.low)
+        return f"{self.low}–{self.high}"
+
+
+def parse_risk_range(low: Any, high: Any) -> RiskRange:
+    """The one validator. Two values in, a `RiskRange` or `RiskRangeError` out.
+
+    **Every refusal names the field and the reason.** A PM who types `33` is
+    told the ceiling; a PM who inverts the ends is told which way round they go.
+    A form that answers "invalid input" to either teaches the reader to guess.
+
+    `bool` is rejected explicitly before `int`, because `True` is an `int` in
+    Python and `isinstance(True, int)` is the oldest silent accept in the
+    language -- it would store a risk range of 1 to 1 for a checkbox.
+
+    A float that is exactly integral (`8.0`, which is what an HTML number input
+    round-trips through JSON as) is accepted and narrowed; `8.5` is refused
+    rather than truncated, because truncating is answering a different question
+    from the one that was asked.
+    """
+    lo = _bound("Minimum", low)
+    hi = _bound("Maximum", high)
+    if lo > hi:
+        raise RiskRangeError(
+            f"the minimum ({lo}) is above the maximum ({hi}); "
+            "a range runs from the lower value to the higher one"
+        )
+    return RiskRange(low=lo, high=hi)
+
+
+def _bound(field: str, value: Any) -> int:
+    if value is None:
+        raise RiskRangeError(f"{field} is required")
+    if isinstance(value, bool):
+        raise RiskRangeError(f"{field} must be a whole number")
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            raise RiskRangeError(f"{field} is required")
+        try:
+            number = float(text)
+        except ValueError:
+            raise RiskRangeError(
+                f"{field} must be a whole number between "
+                f"{RANGE_MIN} and {RANGE_MAX}"
+            ) from None
+    elif isinstance(value, (int, float)):
+        number = float(value)
+    else:
+        raise RiskRangeError(f"{field} must be a whole number")
+
+    # FINITE BEFORE INTEGRAL, and the order is the whole of this guard.
+    # `float("inf")`, `float("nan")` and `float("1e999")` all parse happily,
+    # and `int()` on any of them raises `OverflowError` or `ValueError` rather
+    # than returning something comparable -- so a builder form carrying
+    # `nan` in the Minimum box answered 500 instead of refusing the value.
+    # `math.isfinite` is false for all three, and they are reported as what
+    # they are: not numbers this axis contains.
+    if not math.isfinite(number):
+        raise RiskRangeError(
+            f"{field} must be a whole number between "
+            f"{RANGE_MIN} and {RANGE_MAX}"
+        )
+    if number != int(number):
+        raise RiskRangeError(
+            f"{field} must be a whole number; the axis has no fractional "
+            "positions"
+        )
+    whole = int(number)
+    if not RANGE_MIN <= whole <= RANGE_MAX:
+        raise RiskRangeError(
+            f"{field} must be between {RANGE_MIN} and {RANGE_MAX}; "
+            f"{whole} is outside the scale"
+        )
+    return whole
+
+
+def risk_range_or_none(low: Any, high: Any) -> RiskRange | None:
+    """A stored pair as a range, or `None` when the model has no classification.
+
+    For the READ path, where a `NULL` pair is the ordinary state of a model
+    nobody has classified yet and is not an error. A half-set pair -- one bound
+    stored and the other `NULL` -- cannot exist, because migration 018's
+    `pf_risk_range` CHECK refuses it in the database; if one ever arrives
+    anyway this reports the absence rather than inventing the missing end.
+    """
+    if low is None or high is None:
+        return None
+    try:
+        return parse_risk_range(low, high)
+    except RiskRangeError:
+        return None

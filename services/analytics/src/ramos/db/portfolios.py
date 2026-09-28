@@ -267,7 +267,8 @@ def get_portfolio(conn: Any, portfolio_id: UUID | str, *, version_no: int | None
         """
         SELECT p.id, p.name, p.description, p.construction_mode, p.rebalance_policy,
                p.rebalance_threshold_bps, p.base_currency, p.basis, p.tags,
-               p.is_archived, p.created_at, p.updated_at, p.user_id, p.status
+               p.is_archived, p.created_at, p.updated_at, p.user_id, p.status,
+               p.risk_score_min, p.risk_score_max
         FROM portfolio p WHERE p.id = %s
         """,
         (portfolio_id,),
@@ -324,6 +325,12 @@ def get_portfolio(conn: Any, portfolio_id: UUID | str, *, version_no: int | None
         "tags": list(row[8] or []),
         "is_archived": row[9],
         "status": row[13],
+        # The PM's own risk classification. Read here so the builder can show
+        # a model's current range in the form that edits it -- a two-field
+        # input that opens blank on a classified model invites somebody to
+        # save it away by not retyping it.
+        "risk_score_min": None if row[14] is None else int(row[14]),
+        "risk_score_max": None if row[15] is None else int(row[15]),
         "created_at": row[10].isoformat() if row[10] else None,
         "updated_at": row[11].isoformat() if row[11] else None,
         "version_id": str(version[0]),
@@ -435,6 +442,8 @@ def create_portfolio(
     draft: PortfolioDraft,
     *,
     status: str = PortfolioStatus.ACTIVE.value,
+    risk_score_min: int | None = None,
+    risk_score_max: int | None = None,
 ) -> UUID:
     """Create a portfolio and its first version.
 
@@ -449,6 +458,16 @@ def create_portfolio(
     explicitly: a model somebody is still typing into is not yet in use. The JSON
     API keeps the default, because `POST /api/portfolios` is a published contract
     whose callers never asked for a lifecycle and must not acquire one silently.
+
+    `risk_score_min`/`risk_score_max` are the PM's own risk classification and
+    default to `None` for the same reason `status` defaults to `'active'`: the
+    browser builder asks for them and passes them, and `POST /api/portfolios`
+    -- a published contract whose callers have never heard of this axis --
+    keeps the default and creates an unclassified model. Unclassified is a
+    real, renderable state, so that costs the JSON caller nothing and invents
+    nothing on their behalf. Validated by
+    `alignment.modelscale.parse_risk_range` before it reaches here; the
+    `pf_risk_range` CHECK is the backstop.
     """
     _check_status(status)
     _resolve_security_ids(conn, draft.tickers)
@@ -456,9 +475,10 @@ def create_portfolio(
         """
         INSERT INTO portfolio (
             user_id, name, description, construction_mode,
-            rebalance_policy, rebalance_threshold_bps, base_currency, tags, status
+            rebalance_policy, rebalance_threshold_bps, base_currency, tags, status,
+            risk_score_min, risk_score_max
         )
-        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
+        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
         RETURNING id
         """,
         (
@@ -471,6 +491,8 @@ def create_portfolio(
             draft.base_currency,
             list(draft.tags),
             status,
+            risk_score_min,
+            risk_score_max,
         ),
     ).fetchone()
     portfolio_id = row[0]
@@ -756,6 +778,79 @@ def names_for(conn: Any, portfolio_ids: Sequence[str]) -> dict[str, str]:
         "SELECT id, name FROM portfolio WHERE id = ANY(%s::uuid[])", (wanted,)
     ).fetchall()
     return {str(r[0]): str(r[1]) for r in rows}
+
+
+def risk_ranges_for(
+    conn: Any, portfolio_ids: Sequence[str]
+) -> dict[str, tuple[int | None, int | None]]:
+    """`{portfolio_id: (min, max)}` for several models, in one query.
+
+    The PM-entered risk classification, batched for the Models list exactly as
+    `names_for` batches names -- one query for the page rather than the N+1 a
+    per-row read would be.
+
+    **Integers out, not a `RiskRange`.** This module speaks SQL and
+    `alignment.modelscale` decides what a pair of integers means; importing the
+    domain type here would put the axis's own vocabulary behind a database
+    call and give `db/` an opinion about a scale. `pipeline.modelrisk` does
+    that conversion, once.
+
+    An id absent from the result is a portfolio this connection cannot see --
+    row-level security on `portfolio` again -- which is the same thing "no such
+    portfolio" means everywhere else in this module. A row present with
+    `(None, None)` is a real, different answer: the model exists and nobody has
+    classified it.
+    """
+    wanted = [str(p) for p in portfolio_ids if p]
+    if not wanted:
+        return {}
+    rows = conn.execute(
+        """
+        SELECT id, risk_score_min, risk_score_max
+        FROM portfolio WHERE id = ANY(%s::uuid[])
+        """,
+        (wanted,),
+    ).fetchall()
+    return {
+        str(r[0]): (
+            None if r[1] is None else int(r[1]),
+            None if r[2] is None else int(r[2]),
+        )
+        for r in rows
+    }
+
+
+def set_risk_range(
+    conn: Any,
+    portfolio_id: UUID | str,
+    low: int | None,
+    high: int | None,
+) -> None:
+    """Write a model's PM-entered risk classification, or clear it.
+
+    Portfolio-level and version-free, for the reasons migration 018 sets out:
+    no version is created, `is_current` does not move, and no stored
+    analytical result is invalidated, because the range is not an input to any
+    of them. It is the same shape of write `set_status` is.
+
+    `None, None` clears the classification back to "nobody has decided". Both
+    or neither -- a half-set pair is refused by `pf_risk_range` in the
+    database, so a caller that passes one bound gets an integrity error rather
+    than a row nothing can render.
+
+    **Validation is NOT here.** `alignment.modelscale.parse_risk_range` owns it
+    and the handler calls it before this, so a refusal reaches the PM as a
+    sentence on the form rather than as a constraint violation. The CHECK is
+    the backstop for a path that forgets, not the first line of defence.
+    """
+    conn.execute(
+        """
+        UPDATE portfolio SET risk_score_min = %s, risk_score_max = %s,
+               updated_at = now()
+        WHERE id = %s
+        """,
+        (low, high, portfolio_id),
+    )
 
 
 def current_position_tickers(conn: Any, portfolio_id: Any) -> set[str]:

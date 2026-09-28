@@ -1169,7 +1169,15 @@ def test_the_comparison_sheet_carries_the_questionnaire_score_not_the_legacy_one
     assert "Ramos Risk Score" not in headings, (
         "the legacy 1-99 heading is still on the client comparison sheet"
     )
-    assert "Risk Band" in headings, headings
+    # `Risk Band` until RC15. It carried the questionnaire band the single
+    # figure fell in, and a PM-assigned range need not fall in one band at all
+    # -- 15 to 18 spans Model 2 and Model 3 -- so naming one would be the
+    # workbook inferring a strategic model from a range entered for its own
+    # sake. The column's stated purpose survives it: it exists so a reader
+    # does not have a figure on an axis the workbook never explains, and what
+    # explains it now is who put it there.
+    assert "Risk Score Basis" in headings, headings
+    assert "Risk Band" not in headings, headings
 
 
 def test_every_score_on_the_comparison_sheet_is_on_the_eight_to_thirty_two_axis(
@@ -1184,20 +1192,28 @@ def test_every_score_on_the_comparison_sheet_is_on_the_eight_to_thirty_two_axis(
     seen = 0
     for row in range(13, 13 + 8):
         value = ws[f"F{row}"].value
-        if value is None or isinstance(value, str):
+        # TEXT SINCE RC15: the cell holds a RANGE -- `8-10`, or `10` for a
+        # point range -- because there is no number that represents one.
+        # Writing the minimum would report every model as more conservative
+        # than its own classification; a midpoint would publish a figure no
+        # screen shows and no portfolio manager chose.
+        # An `#N/A` cell reads back through openpyxl as the STRING "#N/A", so
+        # a bare `isinstance(value, str)` catches the absences too -- which is
+        # how the first version of this test tried to parse "#N/A" as an
+        # integer. An Excel error begins with `#`; a range does not.
+        if value is None or not isinstance(value, str) or value.startswith("#"):
             continue
-        assert modelscale.SCORE_MIN <= float(value) <= modelscale.SCORE_MAX, (
-            f"F{row} holds {value}, outside the 8-32 axis"
-        )
+        for part in str(value).split("–"):
+            assert modelscale.RANGE_MIN <= int(part) <= modelscale.RANGE_MAX, (
+                f"F{row} holds {value}, outside the 0-32 axis"
+            )
         seen += 1
     if not seen:
-        # This module seeds no benchmark registry on purpose -- see the
-        # `securities` fixture -- so there is no factor model, no beta, and
-        # calibration 3.0.0 withholds the score. Every F cell is then a real
-        # `#N/A`, which is what
+        # This module's books are synthetic and nobody has classified them,
+        # so every F cell is a real `#N/A` -- which is what
         # `test_an_unscored_model_is_an_error_not_a_zero_in_the_workbook`
         # asserts unconditionally. Skipping here rather than passing vacuously.
-        pytest.skip("no model in this fixture can be scored (no benchmark seeded)")
+        pytest.skip("no model in this fixture carries a risk score range")
 
 
 def test_the_workbook_score_is_the_authoritative_backend_result(
@@ -1212,12 +1228,12 @@ def test_the_workbook_score_is_the_authoritative_backend_result(
     response = client.post("/models/export-all.xlsx")
     ws = _wb(response.content)[COMPARISON]
 
-    on_sheet: dict[str, float] = {}
+    on_sheet: dict[str, str] = {}
     for row in range(13, 13 + 8):
         name = ws[f"C{row}"].value
         value = ws[f"F{row}"].value
-        if name and value is not None and not isinstance(value, str):
-            on_sheet[str(name)] = float(value)
+        if name and isinstance(value, str) and not value.startswith("#"):
+            on_sheet[str(name)] = value
 
     checked = 0
     for model_id in books.values():
@@ -1225,29 +1241,36 @@ def test_the_workbook_score_is_the_authoritative_backend_result(
         if detail.status_code != 200:
             continue
         payload = detail.json()
-        if payload.get("risk_score") is None:
+        if payload.get("risk_score_label") is None:
             continue
         name = client.get(f"/api/portfolios/{model_id}").json()["name"]
         assert name in on_sheet, f"{name} is missing from the comparison sheet"
-        assert on_sheet[name] == pytest.approx(payload["risk_score"], abs=5e-3), (
+        assert on_sheet[name] == payload["risk_score_label"], (
             f"{name}: the workbook says {on_sheet[name]}, the API says "
-            f"{payload['risk_score']}"
+            f"{payload['risk_score_label']}"
         )
         checked += 1
     if not checked:
-        pytest.skip("no model in this fixture can be scored (no benchmark seeded)")
+        pytest.skip("no model in this fixture carries a risk score range")
 
 
 def test_an_unscored_model_is_an_error_not_a_zero_in_the_workbook(
     client, books, fake
 ) -> None:
-    """A book with no score must not print 0.0 beside books that scored."""
+    """An unclassified model must not print a 0 beside classified ones.
+
+    RC15 makes this cheaper to get wrong, not harder: a range of `0-0` is a
+    LEGITIMATE classification -- the least risky model a firm runs -- so a
+    blank cell rendered as `0` would be indistinguishable from a real one. The
+    cell is an `#N/A`, which Excel cannot mistake for a measurement and which
+    propagates rather than quietly understating.
+    """
     response = client.post("/models/export-all.xlsx")
     ws = _wb(response.content)[COMPARISON]
     for row in range(13, 13 + 8):
         if ws[f"C{row}"].value is None:
             continue
         value = ws[f"F{row}"].value
-        if value is None or isinstance(value, str):
-            continue
-        assert float(value) != 0.0, f"F{row} printed a zero score"
+        assert value != 0 and value != 0.0, f"F{row} printed a zero score"
+        if isinstance(value, str):
+            assert value.strip() != "", f"F{row} printed a blank rather than #N/A"
