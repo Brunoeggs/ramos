@@ -606,6 +606,25 @@ def _ring_tone(index: int, total: int, is_other: bool) -> str:
     return f"color-mix(in oklab, var(--accent) {strength:.1f}%, var(--surface))"
 
 
+def _tone_of(piece: Any, index: int, total: int) -> str:
+    """A slice's colour: its own if it carries one, else the position ramp.
+
+    The fund ring's slices are ordered largest to smallest and carry no identity
+    worth preserving between renders, so a sequential ramp by position is right
+    for them and is what they still get. A portfolio allocation is the opposite
+    case -- the same security appears in two rings whose orderings differ, and a
+    ramp by position would repaint it between them -- so those slices bring
+    their own tone and this honours it.
+
+    Duck-typed rather than branched on a class, because `donut_chart` has never
+    known what kind of allocation it was drawing and should not start.
+    """
+    own = getattr(piece, "tone", "")
+    if own:
+        return str(own)
+    return _ring_tone(index, total, bool(getattr(piece, "is_other", False)))
+
+
 def donut_chart(
     allocation: Any,
     *,
@@ -658,7 +677,7 @@ def donut_chart(
         drawn_end = end - RING_GAP_DEGREES if sweep > RING_MIN_GAP_ARC else end
         arcs.append(
             f'<path class="ring-arc" d="{_ring_arc(angle, drawn_end)}" '
-            f'style="--ring-tone:{_ring_tone(index, len(slices), piece.is_other)}" '
+            f'style="--ring-tone:{_tone_of(piece, index, len(slices))}" '
             f'data-slice="{esc(piece.key)}"></path>'
         )
         angle = end
@@ -678,7 +697,7 @@ def donut_chart(
 
     rows = ""
     for index, piece in enumerate(slices):
-        tone = _ring_tone(index, len(slices), piece.is_other)
+        tone = _tone_of(piece, index, len(slices))
         rows += (
             f'<li class="ring-key" data-slice="{esc(piece.key)}">'
             f'<span class="ring-swatch" style="--ring-tone:{tone}"></span>'

@@ -470,7 +470,7 @@ class ExpectedReturnInputs:
     """
 
     supplied: ExpectedReturns | None = None
-    #: `annual`. What a supplied value means.
+    #: `annual`. What a supplied or estimated value means.
     frequency: str = EXPECTED_RETURN_FREQUENCY
     #: True, and load-bearing: `optimize.engine` compares these against an
     #: annualized covariance, so multiplying by 252 or 12 downstream would be a
@@ -479,6 +479,17 @@ class ExpectedReturnInputs:
     estimator: str = EXPECTED_RETURN_ESTIMATOR
     window_start: date | None = None
     window_end: date | None = None
+    #: RC16 Part 2. The factor a periodic mean was multiplied by, the sample it
+    #: was taken over, and the order it is indexed in. Recorded so a reader can
+    #: reconstruct the vector rather than take it on trust, and so a second
+    #: annualization downstream is a visible contradiction rather than a
+    #: plausible number.
+    periods_per_year: int = 0
+    observations: int = 0
+    tickers: tuple[str, ...] = ()
+    #: Why there is no vector, when there is none. An objective that needs mu
+    #: quotes this rather than saying "unavailable".
+    refusals: tuple[Diagnostic, ...] = ()
 
     @property
     def available(self) -> bool:
@@ -488,6 +499,17 @@ class ExpectedReturnInputs:
     def source(self) -> ReturnSource | None:
         return self.supplied.source if self.supplied is not None else None
 
+    @property
+    def derived(self) -> bool:
+        """Whether this system estimated it rather than somebody supplying it."""
+        return self.source is ReturnSource.HISTORICAL_ARITHMETIC_MEAN
+
+    def vector(self) -> list[float] | None:
+        """The annual means in `tickers` order, or `None` if there is no vector."""
+        if self.supplied is None:
+            return None
+        return self.supplied.vector(self.tickers)
+
     def as_dict(self) -> dict[str, Any]:
         return {
             "available": self.available,
@@ -495,6 +517,10 @@ class ExpectedReturnInputs:
             "frequency": self.frequency,
             "annualized": self.annualized,
             "estimator": self.estimator,
+            "derived": self.derived,
+            "periods_per_year": self.periods_per_year,
+            "observations": self.observations,
+            "refusals": [r.as_dict() for r in self.refusals],
             "window_start": self.window_start.isoformat() if self.window_start else None,
             "window_end": self.window_end.isoformat() if self.window_end else None,
             "values": dict(self.supplied.values) if self.supplied is not None else {},

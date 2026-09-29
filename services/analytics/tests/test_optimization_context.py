@@ -34,7 +34,10 @@ from ramos.optimize.context import (
 )
 from ramos.optimize.request import (
     CONSTRAINT_NAMES,
+    LIMIT_WORD,
+    PARAMETER_BAND,
     PARAMETER_SUPPORT,
+    REQUIRED_PARAMETERS,
     OptimizationRequest,
     Support,
     refusals,
@@ -428,10 +431,28 @@ def test_every_constraint_field_has_a_declared_support_level():
             assert supports(objective, name) is not Support.UNSUPPORTED
 
 
-def test_the_shipped_objectives_declare_no_tuning_parameters():
-    """True today, and the honest state rather than a stub."""
+def test_only_the_objectives_defined_by_a_parameter_declare_one():
+    """Part 1 shipped none. Part 2 added exactly two, and no more.
+
+    Rewritten rather than deleted: the Part 1 version asserted every objective
+    declared no parameter, which was the honest state then and became false the
+    moment a constrained objective arrived. What it was really protecting is
+    that a parameter exists only where an objective reads one, and that is what
+    this asserts now.
+    """
     for objective in Objective:
-        assert PARAMETER_SUPPORT[objective] == frozenset()
+        declared = PARAMETER_SUPPORT[objective]
+        required = REQUIRED_PARAMETERS.get(objective, ())
+        assert declared == frozenset(required), objective
+
+
+def test_every_declared_parameter_has_a_word_and_a_band():
+    """A parameter a refusal cannot name is a parameter nobody can correct."""
+    for objective, names in PARAMETER_SUPPORT.items():
+        for name in names:
+            assert name in LIMIT_WORD, (objective, name)
+            low, high = PARAMETER_BAND[name]
+            assert low < high
 
 
 def test_a_parameter_no_objective_declares_is_refused_by_name():

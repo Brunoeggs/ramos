@@ -15,28 +15,30 @@ creates a version to look at rather than an instruction to trade.
 from __future__ import annotations
 
 import logging
-from urllib.parse import quote
-
 from typing import Any
+from urllib.parse import quote
 
 from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 
 from ramos.api import design as d
-from ramos.api import workspace
+from ramos.api import strategies_ui, workspace
 from ramos.api.design import esc, icon
 from ramos.api.security import request_id_of, require_principal
-from ramos.deliverables.format import NotANumber, require_number
 from ramos.db import portfolios as portfolio_store
 from ramos.db.engine import DatabaseNotConfigured, session
+from ramos.deliverables.format import NotANumber, require_number
+from ramos.deliverables.types import ActivityKind
+from ramos.optimize.request import REQUIRED_PARAMETERS, OptimizationRequest
 from ramos.optimize.types import (
+    PARAM_MAX_VOLATILITY,
+    PARAM_MIN_RETURN,
     Constraints,
     Objective,
     OptimizationProposal,
     OptimizationStatus,
 )
 from ramos.pipeline import optimize as pipeline
-from ramos.deliverables.types import ActivityKind
 from ramos.pipeline.deliverables import log as log_activity
 
 log = logging.getLogger(__name__)
@@ -69,10 +71,35 @@ def strategies_screen(
     long_only: str = "1",
     locked: str = "",
     rf: str = "",
+    min_return: str = "",
+    max_volatility: str = "",
     error: str = "",
     done: str = "",
 ) -> Response:
     require_principal(request)
+
+    # Parsed BEFORE the session, and a bad field is answered inline rather than
+    # by a redirect. The redirect this replaces carried only the error back, so
+    # every other choice on the form -- the objective included -- reverted to
+    # its default: the reader was shown "that is not a rate" above a complete
+    # minimum-variance result they had not asked for. A refusal must not arrive
+    # beside an answer, and what somebody typed must survive being told it was
+    # wrong.
+    wanted = pipeline.parse_objective(objective)
+    unreadable = ""
+    parameters: dict[str, float] = {}
+    rate: float | None = None
+    rules: Constraints | None = None
+    if wanted is not None:
+        try:
+            rules = _constraints(
+                max_weight, min_weight, cash_floor, long_only, locked
+            )
+            parameters = _parameters(wanted, min_return, max_volatility)
+            rate = _number(rf)
+        except _Unreadable as exc:
+            unreadable = str(exc)
+
     try:
         with session() as conn:
             portfolios = portfolio_store.list_portfolios(conn)
@@ -83,42 +110,30 @@ def strategies_screen(
             if record is None:
                 return HTMLResponse(_empty(unknown=True), status_code=404)
 
-            wanted = pipeline.parse_objective(objective)
             if wanted is None:
+                outcome = None
                 proposal = pipeline.unsupported(objective)
-                tickers: tuple[str, ...] = ()
+            elif unreadable:
+                outcome = None
+                proposal = None
             else:
-                rules = _constraints(
-                    max_weight, min_weight, cash_floor, long_only, locked
-                )
-                expected = None
-                missing: list[str] = []
-                tickers = tuple(
-                    h["ticker"] for h in (record.get("holdings") or [])
-                )
-                if wanted.needs_expected_returns:
-                    values = dict(request.query_params)
-                    expected, missing = pipeline.expected_from_form(values, tickers)
-
-                if wanted.needs_expected_returns and expected is None and missing:
-                    proposal = None  # the form asks first; nothing is guessed
-                else:
-                    proposal = pipeline.propose(
-                        conn,
-                        chosen,
-                        wanted,
+                # RC16 Part 2: the visible path runs inside a frozen analysis
+                # context. Everything the screen goes on to draw -- the two
+                # rings, every row of the performance table -- is measured
+                # against the same one, which is what stops half the page
+                # describing a different window from the other half.
+                outcome = pipeline.run(
+                    conn,
+                    chosen,
+                    OptimizationRequest(
+                        objective=wanted,
+                        portfolio_id=chosen,
                         constraints=rules,
-                        expected=expected,
-                        risk_free_rate=_number(rf),
-                    )
-    except _Unreadable as exc:
-        return RedirectResponse(
-            workspace.after_post(
-                quote(portfolio), "/strategies", "/strategies",
-                f"error={quote(str(exc))}",
-            ),
-            status_code=303,
-        )
+                        risk_free_rate=rate,
+                        parameters=parameters,
+                    ),
+                )
+                proposal = outcome.proposal
     except pipeline.PortfolioNotFound:
         return HTMLResponse(_empty(unknown=True), status_code=404)
     except Exception as exc:  # noqa: BLE001
@@ -156,6 +171,8 @@ def strategies_screen(
             "portfolio until you say so, and nothing here places a trade."
         ),
     )
+    if unreadable:
+        body += d.callout(esc(unreadable), tone="crit", icon_name="alert", alert=True)
     if error:
         body += d.callout(esc(error), tone="crit", icon_name="alert", alert=True)
     if done:
@@ -163,20 +180,17 @@ def strategies_screen(
 
     body += d.section(
         _form(portfolios, chosen, objective, max_weight, min_weight, cash_floor,
-              long_only, locked, rf, tickers, dict(request.query_params)),
-        heading="What to optimise",
+              long_only, locked, min_return, max_volatility),
+        heading="Portfolio Optimization",
     )
 
+    # A refusal shows the refusal and NOTHING else. Leaving the previous run's
+    # rings and table on screen under an error would be an answer to a question
+    # the reader has just been told has none.
     if proposal is None:
-        body += d.callout(
-            "<b>Not optimised.</b> Maximum Sharpe needs an expected return for "
-            "every holding, and this system has none to offer you — a return this "
-            "portfolio delivered in the past is what happened, not what will. "
-            "Fill the assumptions above and they will be stamped on the result.",
-            tone="warn",
-            icon_name="alert",
-            alert=True,
-        )
+        # A field could not be read, so nothing was optimised. The form above
+        # still carries what was typed; there is deliberately no result here.
+        pass
     elif not proposal.is_ok:
         body += d.callout(
             f"<b>{esc(proposal.status.label)}.</b> {esc(proposal.message)}",
@@ -184,14 +198,17 @@ def strategies_screen(
             icon_name="alert",
             alert=True,
         )
-    else:
-        body += _result(request, proposal, chosen)
+    elif outcome is not None:
+        body += _answer(request, outcome, chosen)
 
     return HTMLResponse(
         d.page(
             body,
             title="Strategies · Ramos",
             section=SECTION,
+            # `js/strategies.js` only, never `js/app.js`: `page()` already emits
+            # that one, and naming it here is what loaded it twice -- see below.
+            scripts=("js/strategies.js",),
             # Both of these were wrong and both were copied from the options
             # screen. `crumb="Strategies"` was a bare string where every other
             # caller passes `d.crumbs(...)`, so it put a word in the topbar with no
@@ -228,21 +245,75 @@ def _number(raw: str) -> float | None:
         ) from None
 
 
+def _parameters(
+    objective: Objective, min_return: str, max_volatility: str
+) -> dict[str, float]:
+    """The one parameter the chosen objective is defined by, as a fraction.
+
+    **Only the selected objective's own field is read.** Switching the chooser
+    leaves the other field in the query string, and sending both would have the
+    domain refuse a parameter the reader never meant to supply.
+
+    Blank is left OUT rather than defaulted. A minimum expected return of zero
+    is a real constraint somebody might want; it is not the same statement as
+    not having said, and the refusal for the second one names what is missing.
+
+    `_number` is reused rather than reimplemented, so these two fields read a
+    percentage exactly as every other rate on this screen does -- and an
+    unreadable one raises `_Unreadable` here instead of arriving at the solver
+    as a NaN.
+    """
+    fields = {PARAM_MIN_RETURN: min_return, PARAM_MAX_VOLATILITY: max_volatility}
+    out: dict[str, float] = {}
+    for required in REQUIRED_PARAMETERS.get(objective, ()):
+        value = _number(fields.get(required, ""))
+        if value is not None:
+            out[required] = value
+    return out
+
+
 def _constraints(
     max_weight: str, min_weight: str, cash_floor: str, long_only: str, locked: str
 ) -> Constraints:
-    def pct(raw: str, default: float) -> float:
-        try:
-            return max(0.0, min(1.0, float(raw) / 100.0))
-        except (ValueError, TypeError):
+    """The portfolio limits, or a refusal naming the field that could not be read.
+
+    **This used to swallow a bad value and substitute a default**, and it was the
+    same defect the parameter fields were fixed for one function away. A manager
+    typing `10%` into "Maximum per holding" -- the percent sign is in the label,
+    so typing it again is an ordinary thing to do -- hit `float("10%")`, got a
+    `ValueError`, and `max_weight` became 1.0: NO CAP AT ALL. What rendered was a
+    complete, confident optimisation with a fresh ring, a fresh weights table and
+    a fresh performance summary, built against a concentration limit the reader
+    believed they had set. Nothing on the page said otherwise, because from the
+    optimiser's point of view nothing had gone wrong.
+
+    A percentage outside 0 to 100 is refused for the same reason rather than
+    clamped: silently reading 150 as "no limit" answers a question nobody asked.
+    """
+
+    def pct(raw: str, field: str, default: float) -> float:
+        text = (raw or "").strip()
+        if not text:
             return default
+        try:
+            value = require_number(text, field=field)
+        except NotANumber:
+            raise _Unreadable(
+                f"'{text}' is not a percentage for {field}. Enter a number "
+                "between 0 and 100, like 35."
+            ) from None
+        if not 0.0 <= value <= 100.0:
+            raise _Unreadable(
+                f"{field} must be between 0 and 100 percent; {text} is outside it."
+            )
+        return value / 100.0
 
     return Constraints(
         long_only=long_only == "1",
-        min_weight=pct(min_weight, 0.0),
-        max_weight=pct(max_weight, 1.0) or 1.0,
-        cash_floor=pct(cash_floor, 0.0),
-        locked=tuple(t for t in locked.split(",") if t.strip()),
+        min_weight=pct(min_weight, "the minimum per holding", 0.0),
+        max_weight=pct(max_weight, "the maximum per holding", 1.0) or 1.0,
+        cash_floor=pct(cash_floor, "the cash floor", 0.0),
+        locked=tuple(t.strip().upper() for t in locked.split(",") if t.strip()),
     )
 
 
@@ -266,9 +337,8 @@ def _form(
     cash_floor: str,
     long_only: str,
     locked: str,
-    rf: str,
-    tickers: tuple[str, ...],
-    values: dict,
+    min_return: str,
+    max_volatility: str,
 ) -> str:
     options = "".join(
         f'<option value="{esc(str(p["id"]))}"'
@@ -279,43 +349,56 @@ def _form(
         f"""
       <label class="radio-card">
         <input type="radio" name="objective" value="{o.value}"
+               data-objective="{o.value}"
                {"checked" if o.value == objective else ""}>
-        <span><b>{esc(o.label)}</b><br>
+        <span><b>{esc(o.menu)}</b><br>
         <span class="hint">{esc(o.describes)}</span></span>
       </label>"""
         for o in Objective
     )
 
-    assumptions = ""
-    if objective == Objective.MAX_SHARPE.value and tickers:
-        fields = "".join(
-            f"""
-        <div class="field">
-          <label for="er-{esc(t)}">{esc(t)}</label>
-          <input type="number" step="any" id="er-{esc(t)}" name="er_{esc(t)}"
-                 value="{esc(str(values.get(f"er_{t}", "")))}"
-                 placeholder="e.g. 7" aria-describedby="er-h">
-        </div>"""
-            for t in tickers
+    # One panel per objective that HAS a method-specific constraint, and none
+    # for the three that do not. A disabled control shown for symmetry is a
+    # control a reader tries to use.
+    #
+    # With scripting off the server renders the panel for the objective
+    # currently chosen and hides the others, so choosing a different objective
+    # and submitting reveals its field. `strategies.js` does the same switch
+    # without the round trip; neither is authoritative, because the domain
+    # refuses a missing parameter either way.
+    def panel(owner: Objective, body: str) -> str:
+        shown = "" if objective == owner.value else " hidden"
+        return (
+            f'<div class="method-panel" data-when="{owner.value}"{shown}>{body}</div>'
         )
-        assumptions = f"""
-  <fieldset class="field">
-    <legend>Expected annual return, per holding (%)</legend>
-    <div class="field-row wrap">{fields}</div>
-    <span class="hint" id="er-h">
-      Your assumptions, not measurements. Nothing here fills one in for you — a
-      blank is refused rather than read as zero, because a zero expected return is
-      a strong opinion about a holding.
-    </span>
-  </fieldset>
-  <div class="field">
-    <label for="opt-rf">Risk-free rate (%)</label>
-    <input type="number" step="any" id="opt-rf" name="rf" value="{esc(rf)}"
-           aria-describedby="opt-rf-h">
-    <span class="hint" id="opt-rf-h">
-      Blank uses the stored Treasury curve over the same window as the risk model.
-    </span>
-  </div>"""
+
+    assumptions = panel(
+        Objective.MIN_VOLATILITY,
+        f"""
+      <div class="field">
+        <label for="opt-target">Minimum Expected Return (%)</label>
+        <input type="number" step="any" id="opt-target" name="min_return"
+               value="{esc(min_return)}" placeholder="8.00"
+               aria-describedby="opt-target-h">
+        <span class="hint" id="opt-target-h">
+          The least this portfolio may be expected to return. No allocation that
+          reaches it means a refusal, not a lowered target.
+        </span>
+      </div>""",
+    ) + panel(
+        Objective.MAX_RETURN,
+        f"""
+      <div class="field">
+        <label for="opt-cap">Maximum Volatility (%)</label>
+        <input type="number" step="any" min="0" id="opt-cap" name="max_volatility"
+               value="{esc(max_volatility)}" placeholder="12.00"
+               aria-describedby="opt-cap-h">
+        <span class="hint" id="opt-cap-h">
+          The most volatility this portfolio may carry. No allocation within it
+          means a refusal, not a raised ceiling.
+        </span>
+      </div>""",
+    )
 
     # Phase 9: the model is fixed inside a workspace, and the form posts back to
     # the model's own route so submitting it does not walk out of the workspace.
@@ -328,7 +411,8 @@ def _form(
     )
 
     return f"""
-<form method="get" action="{action}" class="stack">
+<form method="get" action="{action}" class="stack" data-strategies
+      data-pending-message="Optimising. This reads the whole analysis window.">
   <div class="field-row">
     {portfolio_field}
   </div>
@@ -370,109 +454,57 @@ def _form(
     </div>
   </fieldset>
   {assumptions}
-  <button class="btn primary" type="submit">{icon("target")} Optimise</button>
+  <button class="btn primary" type="submit" data-pending-label="Optimising…">
+    {icon("target")}<span class="btn-label">Optimise</span>
+  </button>
+  <p class="hint" data-pending-status role="status"></p>
 </form>
 """
 
 
-def _result(request: Request, p: OptimizationProposal, portfolio_id: str) -> str:
-    """The proposal, always beside what it would replace."""
-    head = (
-        '<tr><th>Holding</th><th class="num">Now</th><th class="num">Proposed</th>'
-        '<th class="num">Change</th><th class="num">Risk share</th></tr>'
-    )
-    rows = "".join(
-        "<tr>"
-        f'<td>{esc(a.ticker)}'
-        + (' <span class="chip bare">locked</span>' if a.locked else "")
-        + "</td>"
-        f'<td class="num">{d.pct(a.current_weight)}</td>'
-        f'<td class="num"><b>{d.pct(a.proposed_weight)}</b></td>'
-        f'<td class="num {"u-pos" if a.change > 0 else "u-neg" if a.change < 0 else ""}">'
-        f"{d.signed_pct(a.change)}</td>"
-        f'<td class="num">{d.pct(a.risk_share) if a.risk_share is not None else d.DASH}</td>'
-        "</tr>"
-        for a in p.allocations
-    )
-    table = d.table(
-        head,
-        rows,
-        caption=f"{p.objective.label} proposal against the current allocation",
-        sortable=True,
-    )
+def _answer(request: Request, run: Any, portfolio_id: str) -> str:
+    """One successful optimisation, in the order a reader needs it.
 
-    before_after = _comparison(p)
-    stamp = _stamp(p)
-    findings = "".join(
-        d.callout(esc(f["text"]), icon_name="info") for f in p.findings
-    )
-    warnings = "".join(
-        d.callout(esc(w), tone="warn", icon_name="alert") for w in p.warnings
-    )
+    Allocation first, because the question is what would change; the table of
+    weights beneath it, because a ring is not a reading; then the performance
+    summary with its own caveat; then what was assumed, then the one control
+    that can act on any of it.
+    """
+    p = run.proposal
+    comparison = run.comparison
+    window = ""
+    if comparison.analysis_start and comparison.analysis_end:
+        window = (
+            f"{d.day(comparison.analysis_start)} to "
+            f"{d.day(comparison.analysis_end)}, "
+            f"{d.count(comparison.observations)} sessions"
+        )
 
-    body = d.section(before_after, heading="Before and after")
+    body = d.section(
+        strategies_ui.allocations(run.provided_ring, run.optimized_ring),
+        heading="Allocation",
+        meta="The portfolio as it stands, and as this objective would have it",
+    )
     body += d.section(
-        table,
-        heading="Proposed allocation",
-        actions=_adopt_form(p, portfolio_id),
-        note=(
-            "Adopting this creates a new version of the portfolio, exactly as the "
-            "builder would. The version you are looking at now is not changed, "
-            "replaced or archived, and no trade is placed anywhere."
+        strategies_ui.weights_table(
+            run.holdings,
+            label=p.objective.label,
+            provided_cash=run.provided_cash,
+            optimized_cash=run.optimized_cash,
         ),
+        heading="Holdings",
+        meta="Every weight in both portfolios, and what would move",
     )
-    if findings or warnings:
-        body += d.section(warnings + findings, heading="What to notice")
-    body += d.section(stamp, heading="Assumptions this rests on")
+    body += d.section(
+        strategies_ui.performance_summary(comparison)
+        + f'<p class="hint">{esc(comparison.note)}</p>',
+        heading="Performance Summary",
+        meta=window,
+    )
+    body += strategies_ui.caveats(comparison, p.warnings)
+    body += _stamp(p)
+    body += _adopt_form(p, portfolio_id)
     return body
-
-
-def _comparison(p: OptimizationProposal) -> str:
-    def row(label: str, before, after, fmt, *, better_low: bool = True) -> str:
-        if before is None or after is None:
-            return (
-                f'<tr><th>{esc(label)}</th><td class="num">{d.DASH}</td>'
-                f'<td class="num">{d.DASH}</td><td class="num">{d.DASH}</td></tr>'
-            )
-        delta = after - before
-        improved = (delta < 0) if better_low else (delta > 0)
-        tone = "u-pos" if improved else "u-neg" if delta else ""
-        return (
-            f'<tr><th>{esc(label)}</th>'
-            f'<td class="num">{fmt(before)}</td>'
-            f'<td class="num"><b>{fmt(after)}</b></td>'
-            f'<td class="num {tone}">{fmt(delta) if delta else d.DASH}</td></tr>'
-        )
-
-    rows = row("Modeled volatility", p.current_volatility, p.proposed_volatility, d.pct)
-    if p.current_expected_return is not None:
-        rows += row(
-            "Expected return (your assumption)",
-            p.current_expected_return,
-            p.proposed_expected_return,
-            d.pct,
-            better_low=False,
-        )
-        rows += row(
-            "Sharpe ratio",
-            p.current_sharpe,
-            p.proposed_sharpe,
-            lambda v: d.ratio(v),
-            better_low=False,
-        )
-
-    table = d.table(
-        '<tr><th>Measure</th><th class="num">Now</th><th class="num">Proposed</th>'
-        '<th class="num">Change</th></tr>',
-        rows,
-        caption="Current portfolio against the proposal",
-    )
-    return table + d.callout(
-        "<b>Modeled, not realized.</b> These are the volatilities the covariance "
-        "implies at these fixed weights — not what either portfolio did or will do. "
-        "The proposal has no track record, because it has never been held.",
-        icon_name="info",
-    )
 
 
 def _stamp(p: OptimizationProposal) -> str:
@@ -557,7 +589,8 @@ def adopt(
     if not parsed or wanted is None:
         return _back(portfolio, "That proposal could not be read.", ok=False)
 
-    from ramos.optimize.types import Allocation, OptimizationProposal as Proposal
+    from ramos.optimize.types import Allocation
+    from ramos.optimize.types import OptimizationProposal as Proposal
 
     proposal = Proposal(
         objective=wanted,
@@ -636,6 +669,8 @@ def optimize_json(
     min_weight: float = 0.0,
     cash_floor: float = 0.0,
     long_only: bool = True,
+    min_return: float | None = None,
+    max_volatility: float | None = None,
 ) -> Any:
     """The same proposal the screen renders, as JSON.
 
@@ -643,6 +678,18 @@ def optimize_json(
     and it changes when that screen does. `/api/v1` has no optimizer route,
     deliberately — a proposal is a thing to look at and decide about, not a thing
     to fetch in a loop.
+
+    **It runs the same context-backed path the screen does**, and RC16 Part 2
+    moved it. Left on the direct call it would have drifted the moment that pass
+    widened the objective set: `propose` takes no `parameters`, so minimum
+    volatility and maximum return could never have succeeded here for any input,
+    and maximum Sharpe would have refused for want of an expected-return vector
+    the screen estimates. Two surfaces, one portfolio, one objective, different
+    answers — with the JSON one always being "no".
+
+    Fractions here, not percents. This is a machine interface and every other
+    rate it carries is decimal; the percent-to-fraction conversion belongs to the
+    form, which is where somebody types a percent sign.
     """
     require_principal(request)
     wanted = pipeline.parse_objective(objective)
@@ -654,10 +701,23 @@ def optimize_json(
         max_weight=max_weight or 1.0,
         cash_floor=max(0.0, cash_floor),
     )
+    supplied = {PARAM_MIN_RETURN: min_return, PARAM_MAX_VOLATILITY: max_volatility}
+    parameters = {
+        name: float(supplied[name])
+        for name in REQUIRED_PARAMETERS.get(wanted, ())
+        if supplied.get(name) is not None
+    }
     try:
         with session() as conn:
-            return pipeline.propose(
-                conn, portfolio_id, wanted, constraints=rules
-            ).as_dict()
+            return pipeline.run(
+                conn,
+                portfolio_id,
+                OptimizationRequest(
+                    objective=wanted,
+                    portfolio_id=portfolio_id,
+                    constraints=rules,
+                    parameters=parameters,
+                ),
+            ).proposal.as_dict()
     except pipeline.PortfolioNotFound as exc:
         raise HTTPException(404, "no such portfolio") from exc

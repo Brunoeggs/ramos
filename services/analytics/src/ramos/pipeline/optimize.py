@@ -27,14 +27,19 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import math
 import time
+from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import date
 from typing import Any
 
 from ramos.analytics.engine import Diagnostic
 from ramos.db import analytics as analytics_store
 from ramos.db import portfolios as portfolio_store
-from ramos.optimize import engine
+from ramos.optimize import allocation, engine
+from ramos.optimize import comparison as comparison_engine
+from ramos.optimize import expected as expected_returns
 from ramos.optimize.context import (
     READING_ONLY_DIAGNOSTICS,
     SEVERITY_FATAL,
@@ -55,10 +60,10 @@ from ramos.optimize.types import (
     Objective,
     OptimizationProposal,
     OptimizationStatus,
-    ReturnSource,
     refusal,
 )
 from ramos.pipeline import risk as risk_pipeline
+from ramos.portfolio.types import RebalancePolicy
 from ramos.risk.types import FamilyStatus, MatrixStatus
 
 log = logging.getLogger(__name__)
@@ -107,7 +112,12 @@ def propose(
 
     rate = risk_free_rate
     caveat = ""
-    if rate is None and objective.needs_expected_returns:
+    # `needs_risk_free`, not `needs_expected_returns`. RC16 Part 2 split the two
+    # because they had quietly stopped being the same question: maximum return
+    # reads mu and never a rate, so this gate would have fetched a curve it does
+    # not consult and, when that curve was absent, attached "the Sharpe figures
+    # below assume a rate of zero" to a proposal carrying no Sharpe figure.
+    if rate is None and objective.needs_risk_free:
         rate, caveat = _risk_free(conn, bundle)
 
     proposal = engine.optimize(
@@ -308,35 +318,6 @@ def unsupported(objective_raw: str) -> OptimizationProposal:
         + ", ".join(o.value for o in Objective)
         + ".",
     )
-
-
-def expected_from_form(
-    values: dict[str, str], tickers: tuple[str, ...]
-) -> tuple[ExpectedReturns | None, list[str]]:
-    """Read per-holding expected returns from form fields, refusing blanks.
-
-    A blank field is not a zero. Returned as a list of the holdings still needed,
-    so the screen can mark those fields rather than showing one banner that names
-    none of them.
-    """
-    parsed: dict[str, float] = {}
-    missing: list[str] = []
-    for ticker in tickers:
-        raw = (values.get(f"er_{ticker}") or "").strip()
-        if not raw:
-            missing.append(ticker)
-            continue
-        try:
-            # Typed as a percentage, because that is how a person says "eight
-            # percent". Stored as a fraction, because that is what the maths uses.
-            parsed[ticker] = float(raw) / 100.0
-        except ValueError:
-            missing.append(ticker)
-    if missing:
-        return None, missing
-    return ExpectedReturns(parsed, ReturnSource.USER_SUPPLIED), []
-
-
 # ==================================================== the analysis context
 
 
@@ -725,13 +706,51 @@ def build_context(
         benchmark=benchmark,
         risk_free=risk_free,
         inflation=inflation,
-        expected_returns=ExpectedReturnInputs(
-            supplied=expected,
-            window_start=days[0] if days else None,
-            window_end=days[-1] if days else None,
-        ),
+        expected_returns=_expected_inputs(state, expected),
         diagnostics=tuple(diagnostics),
         compute_ms=int((time.perf_counter() - started) * 1000),
+    )
+
+
+def _expected_inputs(
+    state: Any, supplied: ExpectedReturns | None
+) -> ExpectedReturnInputs:
+    """What the optimiser will read for mu, and where it came from.
+
+    A caller's own vector wins outright -- an explicit assumption beats a
+    derived one, and the source stamped on the result says which it was. With
+    none supplied the historical estimator runs over this state's own sample, so
+    mu and the covariance are read off the same observations.
+
+    Assembled here because `OptimizationAnalysisContext` is a frozen record and
+    does not build itself -- `build_context` does, and `build_context` is in this
+    layer because it is the thing holding a connection. (There is also an import
+    cycle if `context` reaches for the estimator, since the estimator imports the
+    context's severity names; but that is a consequence of where the constants
+    happen to live rather than the reason, and moving them would not move this.)
+    """
+    estimate = expected_returns.estimate(state)
+    if supplied is not None:
+        return ExpectedReturnInputs(
+            supplied=supplied,
+            estimator="supplied_by_caller",
+            window_start=estimate.window_start,
+            window_end=estimate.window_end,
+            periods_per_year=estimate.periods_per_year,
+            observations=estimate.observations,
+            tickers=estimate.tickers,
+        )
+    return ExpectedReturnInputs(
+        supplied=estimate.expected,
+        estimator=expected_returns.ESTIMATOR,
+        frequency=expected_returns.FREQUENCY,
+        annualized=True,
+        window_start=estimate.window_start,
+        window_end=estimate.window_end,
+        periods_per_year=estimate.periods_per_year,
+        observations=estimate.observations,
+        tickers=estimate.tickers,
+        refusals=estimate.refusals,
     )
 
 
@@ -780,7 +799,11 @@ def propose_in_context(
             warnings=carried,
         )
 
-    issues = validate(request)
+    # Resolved before validation, because whether mu is missing is exactly what
+    # validation needs to know and the context is where it now comes from.
+    assumptions = request.expected or context.expected_returns.supplied
+
+    issues = validate(request, expected_available=assumptions is not None)
     for finding in refusals(issues):
         status = (
             OptimizationStatus.MISSING_EXPECTED_RETURNS
@@ -797,9 +820,15 @@ def propose_in_context(
             else "This portfolio has no usable history.",
         )
 
-    rate = request.risk_free_rate
-    if rate is None:
-        rate = context.risk_free.mean_annual_rate
+    if request.objective.needs_expected_returns and assumptions is None:
+        detail = (
+            context.expected_returns.refusals[0].message
+            if context.expected_returns.refusals
+            else "No expected-return estimate could be formed for this window."
+        )
+        return _refuse(OptimizationStatus.MISSING_EXPECTED_RETURNS, detail)
+
+    rate = resolved_rate(context, request)
 
     # **A missing rate refuses here rather than becoming zero**, and the
     # distinction is not cosmetic: `engine.optimize` hands the rate to
@@ -812,7 +841,7 @@ def propose_in_context(
     # Only for an objective that consumes it. Minimum variance and risk parity
     # are functions of the covariance alone; refusing those for want of a rate
     # they never read would be a refusal with no subject.
-    if request.objective.needs_expected_returns and rate is None:
+    if request.objective.needs_risk_free and rate is None:
         return _refuse(
             OptimizationStatus.RISK_UNAVAILABLE,
             "No risk-free curve is available for this analysis, and "
@@ -827,8 +856,9 @@ def propose_in_context(
         context.state,
         request.objective,
         constraints=request.constraints,
-        expected=request.expected,
+        expected=assumptions,
         risk_free_rate=rate if rate is not None else 0.0,
+        parameters=request.parameters,
         portfolio_id=context.identity.portfolio_id,
         portfolio_version_no=context.identity.version_no,
     )
@@ -838,11 +868,7 @@ def propose_in_context(
     # rate: warning a minimum-variance answer about a curve it never consulted
     # is how a reader learns to skip warnings.
     extra: tuple[str, ...] = ()
-    if (
-        proposal.is_ok
-        and request.objective.needs_expected_returns
-        and context.risk_free.note
-    ):
+    if proposal.is_ok and request.objective.needs_risk_free and context.risk_free.note:
         extra = extra + (context.risk_free.note,)
     seen: set[str] = set()
     merged: list[str] = []
@@ -854,4 +880,197 @@ def propose_in_context(
         proposal,
         context_hash=context.context_hash(),
         warnings=tuple(merged),
+    )
+
+
+# ==================================================== one run, one context
+
+
+@dataclass(frozen=True, slots=True)
+class StrategyRun:
+    """Everything one press of Optimise produces, from one frozen analysis.
+
+    The screen renders this and nothing else. That is the guarantee worth having:
+    the proposal, the two rings and every row of the performance table were all
+    read off one `OptimizationAnalysisContext`, so no part of the page can be
+    describing a different window, a different benchmark or a different rate
+    from the part beside it.
+    """
+
+    context: OptimizationAnalysisContext
+    proposal: OptimizationProposal
+    comparison: comparison_engine.OptimizationComparison | None = None
+    provided_ring: allocation.PortfolioAllocation | None = None
+    optimized_ring: allocation.PortfolioAllocation | None = None
+    #: Every holding, unfolded, as `(ticker, provided, optimized)`. The rings cap
+    #: at eight named slices because a categorical palette stops being
+    #: distinguishable past that -- but a *table* has no such limit, and one that
+    #: inherited the cap would have folded four to sixteen holdings of a real
+    #: book into a single "Other" row under a heading promising every weight.
+    #: Shorts are here too; they cannot be arcs and they are certainly rows.
+    holdings: tuple[tuple[str, float, float | None], ...] = ()
+    provided_cash: float = 0.0
+    optimized_cash: float | None = None
+
+    @property
+    def ok(self) -> bool:
+        return self.proposal.is_ok
+
+    @property
+    def objective_label(self) -> str:
+        return self.proposal.objective.label
+
+
+class ContextMismatch(RuntimeError):
+    """A result and its comparison were computed in different analyses.
+
+    Raised rather than reconciled. The whole contract of a context is that
+    everything on the screen came out of one, and a mismatch means something
+    rebuilt an analysis part way through -- which is precisely the failure the
+    context exists to make impossible, so it is worth a crash rather than a
+    quietly inconsistent page.
+    """
+
+
+def _rebalance(policy: str) -> RebalancePolicy:
+    """The portfolio's own convention, or the engine's default when unreadable."""
+    try:
+        return RebalancePolicy(policy)
+    except ValueError:
+        return RebalancePolicy.QUARTERLY
+
+
+def _rows(
+    context: OptimizationAnalysisContext, weights: Sequence[float]
+) -> list[tuple[str, str, float]]:
+    """`(identity, display label, weight)` per holding, in the state's order.
+
+    The identity is the security id where there is one, so a ticker that is
+    reused or respelled does not change which colour a holding wears. The label
+    is the ticker, because that is what a portfolio manager reads.
+    """
+    by_ticker = {a.ticker: a for a in context.assets}
+    out: list[tuple[str, str, float]] = []
+    for ticker, weight in zip(context.tickers, weights):
+        asset = by_ticker.get(ticker)
+        key = (asset.security_id if asset and asset.security_id else ticker) or ticker
+        out.append((key, ticker, float(weight)))
+    return out
+
+
+def resolved_rate(
+    context: OptimizationAnalysisContext, request: OptimizationRequest
+) -> float | None:
+    """The risk-free rate this run uses: the caller's if given, else the curve's.
+
+    One definition, read by the solve and by the table beside it. They were two
+    before: `propose_in_context` honoured `request.risk_free_rate` while `run`
+    handed the comparison `context.risk_free.mean_annual_rate` regardless -- so a
+    caller supplying a rate got a tangency portfolio solved at theirs and a
+    Sharpe row computed at the stored one, on the same page, with nothing saying
+    the two disagreed.
+    """
+    if request.risk_free_rate is not None:
+        return request.risk_free_rate
+    return context.risk_free.mean_annual_rate
+
+
+def run(
+    conn: Any,
+    portfolio_id: str,
+    request: OptimizationRequest,
+    *,
+    version_no: int | None = None,
+) -> StrategyRun:
+    """Build the analysis once, optimise in it, and measure both sides against it.
+
+    The order matters and is the whole of the function: **one** `build_context`,
+    then a proposal inside it, then a comparison inside the same one. Nothing
+    here reloads a portfolio, rebuilds a risk state, re-resolves a benchmark or
+    re-reads the risk-free curve for a second opinion, because every one of
+    those would be a chance for two halves of the same screen to disagree.
+    """
+    context = build_context(
+        conn,
+        portfolio_id,
+        version_no=version_no if version_no is not None else request.version_no,
+        lookback=request.lookback,
+        as_of=request.as_of,
+        expected=request.expected,
+    )
+    scoped = dataclasses.replace(
+        request,
+        portfolio_id=context.identity.portfolio_id,
+        version_no=context.identity.version_no,
+    )
+    proposal = propose_in_context(context, scoped)
+
+    stamp = context.context_hash()
+    # Unconditional. The `and proposal.context_hash` that used to guard this made
+    # an empty stamp pass silently, and an empty stamp is exactly what a proposal
+    # built somewhere other than `propose_in_context` would carry -- which is the
+    # case this check exists for. No path produces one today; the check is here
+    # for the day one does.
+    if proposal.context_hash != stamp:
+        raise ContextMismatch(
+            "the proposal was computed in a different analysis from the one "
+            "about to be rendered beside it"
+        )
+
+    provided = list(context.provided_weights)
+    optimized: list[float] | None = None
+    if proposal.is_ok:
+        held = {a.ticker: a.proposed_weight for a in proposal.allocations}
+        optimized = [float(held.get(t, 0.0)) for t in context.tickers]
+
+    # A refusal carries NO comparison and NO rings. A screen that kept the last
+    # successful ones beside a refusal would be showing an answer to a question
+    # nobody asked, under an error message explaining that there is no answer.
+    if not proposal.is_ok:
+        return StrategyRun(context=context, proposal=proposal)
+
+    label = proposal.objective.label
+    summary = comparison_engine.compare(
+        state=context.state,
+        provided_weights=provided,
+        optimized_weights=optimized,
+        objective_label=label,
+        expected_vector=context.expected_returns.vector(),
+        daily_risk_free=list(context.risk_free.daily) or None,
+        mean_annual_risk_free=resolved_rate(context, scoped),
+        policy=_rebalance(context.identity.rebalance_policy),
+        context_hash=stamp,
+        warnings=context.warnings,
+    )
+    left, right = allocation.pair(
+        _rows(context, provided),
+        _rows(context, optimized) if optimized is not None else None,
+        provided_label="Provided Portfolio",
+        optimized_label=label,
+        provided_cash=context.cash_weight,
+        optimized_cash=1.0 - math.fsum(optimized) if optimized is not None else 0.0,
+    )
+    optimized_by_ticker = (
+        dict(zip(context.tickers, optimized)) if optimized is not None else None
+    )
+    holdings = tuple(
+        (
+            ticker,
+            float(weight),
+            None if optimized_by_ticker is None else float(optimized_by_ticker[ticker]),
+        )
+        for ticker, weight in zip(context.tickers, provided)
+    )
+
+    return StrategyRun(
+        context=context,
+        proposal=proposal,
+        comparison=summary,
+        provided_ring=left,
+        optimized_ring=right,
+        holdings=holdings,
+        provided_cash=context.cash_weight,
+        optimized_cash=(
+            1.0 - math.fsum(optimized) if optimized is not None else None
+        ),
     )

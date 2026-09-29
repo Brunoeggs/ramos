@@ -1125,6 +1125,8 @@ def ws_strategies(
     long_only: str = "1",
     locked: str = "",
     rf: str = "",
+    min_return: str = "",
+    max_volatility: str = "",
     error: str = "",
     done: str = "",
 ) -> Response:
@@ -1143,6 +1145,8 @@ def ws_strategies(
             long_only=long_only,
             locked=locked,
             rf=rf,
+            min_return=min_return,
+            max_volatility=max_volatility,
             error=error,
             done=done,
         ),

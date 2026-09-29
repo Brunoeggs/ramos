@@ -4533,6 +4533,253 @@ and should be retired then rather than left as a permanent second entry point.
 Testing: `... pytest services/analytics/tests/test_optimization_context.py -q`
 (~2 s, no DB), `... test_optimization_context_api.py -q` (~60 s, needs DB).
 
+## Five objectives, and the first thing this system forecasts (RC16 Part 2)
+
+Not a phase. It adds no route, no permission and no table — migration head stays
+at 018 — and it changes one thing that had been true since Phase 8: **Ramos now
+estimates an expected return.**
+
+| Concern | File |
+|---|---|
+| **The one expected-return estimator** | `ramos/optimize/expected.py` |
+| Two more objectives, on one new primitive | `ramos/optimize/solver.py` — `frontier_point`, `minimum_volatility_at_return`, `maximum_return_at_volatility` |
+| Which objective is defined by which parameter | `ramos/optimize/request.py` — `REQUIRED_PARAMETER`, `PARAMETER_BAND` |
+| **Provided against optimised, one window** | `ramos/optimize/comparison.py` |
+| Two rings, and the colour a security keeps | `ramos/optimize/allocation.py` |
+| One run, one context | `ramos/pipeline/optimize.py` — `run`, `StrategyRun` |
+| The screen | `ramos/api/optimizer.py` · `ramos/api/strategies_ui.py` |
+| The constraint panel, progressive only | `api/static/js/strategies.js` |
+
+### mu is estimated once, from the covariance's own sample
+
+Maximum Sharpe used to require a vector somebody typed, and the absence of one
+was a refusal. That was right while nothing needed mu and untenable the moment
+three of five objectives are functions of it. So there is an estimator, there is
+exactly one, and it is `expected.estimate(state)`.
+
+**It reads `RiskState.columns` and nothing else.** Not a window it chose, not a
+loader it called — the aligned per-asset returns Phase 2 built and Phase 4
+computed the covariance from. A mean estimated over one window against a
+covariance estimated over another describes a portfolio that never existed, and
+every figure on that frontier looks exactly as settled as a right one.
+
+**Arithmetic, not geometric.** `E[w'r] = w'E[r]` holds for the arithmetic mean
+and fails for the compounded one. CAGR is the right summary of what a book *did*
+and the wrong input to a quadratic program; it is a row in the performance table
+and never a term in mu.
+
+**Annualized once, by the factor the covariance used.**
+`state.conventions.trading_days_per_year`, read off the state rather than
+written down, so a deployment overriding `RAMOS_TRADING_DAYS_PER_YEAR` moves both
+or neither.
+
+**A missing estimate is a refusal, and it refuses the whole vector.** No asset
+receives a zero because its column could not be read, and no asset is dropped
+from mu while remaining in Sigma — a short vector zipped against a covariance
+matrix is a portfolio nobody asked for, reported as one somebody did. Below
+sixty observations the sample is refused outright, matching the floor this
+codebase already applies to any ratio built on a mean.
+
+**`ReturnSource.HISTORICAL_ARITHMETIC_MEAN` is its own member**, not
+`HISTORICAL_DISCLOSED` and emphatically not `USER_SUPPLIED`. The first means a
+caller deliberately chose a trailing figure and was shown what that means; this
+is what the optimiser uses by default, and labelling it "supplied by you" would
+attribute an assumption of this system's to the person reading it.
+
+### Two more objectives, and no second solver
+
+Minimize Volatility subject to a return target and Maximize Return subject to a
+volatility ceiling are **points on the frontier minimum variance already sits at
+one end of**:
+
+```
+minimise  ½wᵀΣw − λ·wᵀμ        over the same feasible set
+```
+
+λ = 0 is minimum variance, λ → ∞ is maximum return, and both `wᵀμ(λ)` and `σ(λ)`
+rise with λ — so reaching a target is a bisection on one scalar rather than a
+quadratic program with an active-set method behind it. Each inner solve is the
+existing projected-gradient descent with one linear term added to the gradient,
+reusing `project()` and the existing `Box` untouched.
+
+**Both refusals name the number they missed.** The greatest expected return a box
+allows is a fractional knapsack — exact, no iteration — and the calmest is the
+existing minimum-variance solve. So an unreachable target is refused with *the
+ceiling it could not clear*, and an impossible cap with *the floor it sits under*,
+rather than with a shrug.
+
+**A slack return target returns the identical minimum-variance object.** Not a
+near-identical answer: `argmin √(wᵀΣw)` and `argmin wᵀΣw` are the same argument,
+so a label saying volatility and a label saying variance must not produce two
+allocations. When the constraint does not bind there is no difference at all, and
+the code returns the same call's result rather than a re-solve that agrees to
+nine decimal places.
+
+**The constraint is verified on the weights actually returned**, after the dust
+below `MINIMUM_WEIGHT` is zeroed — because that zeroing moves both the expected
+return and the volatility. Checking the solver's own output would certify a
+portfolio nobody receives, and the failure would be invisible, since the number
+the screen prints comes from the cleaned vector.
+
+### `needs_risk_free` is not `needs_expected_returns`
+
+They were one question until Part 2 and are plainly not. Maximum return reads mu
+and never reads a rate; gating it on the stored curve would refuse it for want of
+something it does not consult. Only maximum Sharpe needs a rate, and Part 1's
+critical fix — **a missing rate refuses rather than becoming zero** — is
+unchanged and now correctly scoped to the one objective that reads one.
+
+### The historical comparison needs no return engine
+
+`analytics.series.build_portfolio_series` already evaluates an arbitrary weight
+vector against an aligned return matrix, so the optimised portfolio's history is
+that function over `RiskState.days` and `RiskState.columns`. The *provided*
+portfolio goes through the identical call rather than being quoted off the
+context, so any difference between the two columns of the table is a difference
+in the weights and nothing else. Measured against both real models, the
+reconstruction reproduces Phase 2's own series exactly — max absolute difference
+`0.0` over 388 sessions — so the guarantee costs no fidelity.
+
+**Ex-ante and ex-post are different rows on purpose.** `Expected Return` and
+`Sharpe Ratio (ex-ante)` are functions of mu and Sigma: the optimiser's own
+inputs, and the only figures on the table it actually maximised. Everything else
+is what the weights would have done. Collapsing them would put a target and an
+outcome under one heading.
+
+**And the optimised weights were chosen by reading this window**, so its
+historical performance is not evidence the method works. `IN_SAMPLE_NOTE` says so
+in those words, under the table and on the comparison object, and a test asserts
+the screen never says *out-of-sample*, *forecast* or *would have outperformed*.
+
+### Colour follows the entity, never its rank
+
+Optimisation reorders weights, so a palette assigned by slice position repaints
+every holding the moment the answer differs from the question — and a reader
+comparing the two rings would be comparing colours that mean different things on
+each side. The named set is decided **once, from both portfolios at once**, ranked
+by the larger of a holding's two weights, so a security that matters in either is
+named in both and neither ring folds what the other draws.
+
+Eight slots, then `Other`. The palette is eight hues validated against this
+application's own surfaces in both themes — adjacent-pair CVD separation and the
+normal-vision floor both clear, every dark step clears 3:1 — and a ninth series
+is not a generated hue. **Three light steps sit below 3:1**, which is permitted
+only because every slice is also a labelled legend row carrying its own
+percentage and the holdings table repeats all of it with no colour at all.
+Remove either and the palette stops being compliant.
+
+Nothing here reads a ticker: the slot is an index into a sorted set, and a
+portfolio of securities nobody has heard of is coloured exactly as well as a
+familiar one.
+
+**Cash is its own slice and a negative weight is not one.** A book holding 12%
+cash and a fully invested book are different portfolios, and a ring that
+renormalises securities to a whole shows them as the same one. A short cannot be
+a sector of a circle, so `drawable` is False and the screen lists the allocation
+instead — taking the magnitude would draw a hedge as a second long position.
+
+### One press, one context
+
+`pipeline.run` builds the analysis once, optimises inside it, and measures both
+sides against the same one. The proposal, the comparison and the context carry
+one `context_hash`, and a mismatch raises `ContextMismatch` rather than
+rendering. The screen calls that function exactly once per request, asserted on
+the parsed source.
+
+**A refusal carries no comparison and no rings.** Keeping the last successful
+ones beside an error would be an answer to a question the reader has just been
+told has none.
+
+### The defect this pass found in its own new code
+
+An unreadable field rendered **a refusal and a complete result underneath it**.
+The old `_Unreadable` path redirected carrying only the error, so every other
+choice — the objective included — reverted to its default: a reader who typed a
+bad volatility ceiling was shown *"that is not a rate"* above a full minimum
+variance allocation they had not asked for, for a method they had not chosen.
+
+Parsing now happens **before the session opens**, a bad field is answered inline,
+what was typed stays in the form for correction, and no solve runs at all. Pinned
+by a test that asserts the page carries the refusal and neither a performance
+summary nor a ring.
+
+### What is unchanged, and what is still missing
+
+The screen is still `OPTIMIZER_RUN`, still member-tier, and an advisor still
+cannot reach it; `platform/` has zero diff. Adoption is the same explicit
+`PORTFOLIO_WRITE` POST it was. Nothing is persisted — optimising writes no row in
+`portfolio`, `portfolio_version`, `position` or `activity_event`, asserted by
+counting. `$10,000` is a presentation figure and never a NAV.
+
+**Inflation Adjusted is still unavailable**, because there is still no inflation
+series and the Phase 7 goal-projection field is somebody's own assumption rather
+than a measurement. **The adjustment basis is still not pinned to a cutoff** —
+Part 1's `basis_not_pinned_to_cutoff` warning stands, and the shared loader that
+would fix it is a Phase 0 change every phase reads.
+
+`/api/portfolios/{id}/optimize` deliberately keeps the legacy `propose` call. It
+supplies no expected returns, so a maximum-Sharpe request there is refused for
+want of mu long before a rate is consulted — the zero-rate path is unreachable
+through it, which is why a published contract was left alone rather than migrated
+as a precaution.
+
+### What review found, after all of it passed its own tests
+
+**The same defect, one function away, left open.** `_constraints` caught the
+`ValueError` from a bad percentage and substituted the *default* — so a manager
+typing `10%` into a field labelled "(%)" got `max_weight = 1.0`, **no cap at
+all**, and a complete confident optimisation rendered against a concentration
+limit they believed they had set. The parameter fields were fixed for exactly
+this and the three constraint fields beside them were not. They are parsed
+before the session now, with the rest, and a percentage outside 0–100 is refused
+rather than clamped: reading 150 as "no limit" answers a question nobody asked.
+
+**A tolerance justified against the wrong number.** `LIMIT_TOLERANCE` was 1e-7
+because the frontier bisection converges to 1e-10 — but the bisection's
+precision is a precision on λ, and what the tolerance has to absorb is the
+dust-zeroing *after* the solve. One holding at just under `MINIMUM_WEIGHT`
+carrying a 15% expected return moves `wᵀμ` by about 7e-6, seventy times the
+constant; a book with a few of them was refused as infeasible for missing its
+target by a thousandth of a percent, in a sentence saying the constraint could
+not be met. `_limit_tolerance` now states the bound it actually needs:
+`order × MINIMUM_WEIGHT × max|coefficient|`.
+
+**A rate stamped on objectives that never read one.** The proposal published
+`risk_free_rate` whenever it had an expected-return vector, which is three of
+the five — so with no curve stored, minimum volatility and maximum return
+rendered "Risk-free rate: 0.00%" in the table headed *what this proposal
+assumes*. It assumed no such thing. Stamped on `needs_risk_free` now, so the row
+disappears rather than publishing a substituted zero as a measurement.
+
+**Two surfaces, one objective, different answers.** `/api/portfolios/{id}/optimize`
+kept the legacy `propose` call, which takes no `parameters` and estimates no mu
+— so minimum volatility and maximum return could never have succeeded there for
+any input, and maximum Sharpe refused while the screen answered. It runs the
+same context-backed path now. It reads fractions rather than percents, because
+it is a machine interface and the percent sign belongs to the form.
+
+**And the Holdings table inherited a cap that is not its own.** It read the
+ring's slices, which fold past eight because a categorical palette stops being
+distinguishable there — so on a fifteen-holding book seven holdings collapsed
+into one "Other" row under a heading reading *every weight in both portfolios*,
+and a short position appeared nowhere at all. It reads the unfolded holdings
+now. That matters more than it sounds: the whole claim that a reader who cannot
+see the ring loses nothing but the ring rests on this table being complete.
+
+Smaller: the missing-μ refusal named Maximum Sharpe whatever had been chosen; a
+locked ticker the book does not hold locked nothing while `Constraints.active`
+reported otherwise, and now says so; the `ContextMismatch` guard skipped an
+empty hash, which is precisely the case it exists for; `REQUIRED_PARAMETERS`
+became a tuple before Parts 3–4 rather than after them; the Optimise button
+lacked the `.btn-label` span every other pending control in this application
+uses, so `app.js` wrote `textContent` over the whole button and destroyed its
+icon on first click; and `.radio-card` — the objective chooser's own class — had
+no CSS anywhere in the tree, so five options rendered as bare stacked labels
+whose only target was the width of their own words.
+
+Testing: `... pytest services/analytics/tests/test_strategies.py -q` (~3 s, no
+DB), `... test_strategies_api.py -q` (~40 s, needs DB).
+
 ---
 
 The roadmap is complete through Phase 9, and the cockpit, Stats and the client

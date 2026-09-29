@@ -18,6 +18,7 @@ untouched.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date
@@ -26,7 +27,13 @@ from typing import Any
 
 from ramos.analytics.engine import Diagnostic
 from ramos.optimize.context import SEVERITY_FATAL, SEVERITY_INFO
-from ramos.optimize.types import Constraints, ExpectedReturns, Objective
+from ramos.optimize.types import (
+    PARAM_MAX_VOLATILITY,
+    PARAM_MIN_RETURN,
+    Constraints,
+    ExpectedReturns,
+    Objective,
+)
 
 
 class Support(str, Enum):
@@ -79,6 +86,42 @@ CONSTRAINT_SUPPORT: Mapping[Objective, Mapping[str, Support]] = {
     Objective.MIN_VARIANCE: dict(_SHIPPED),
     Objective.RISK_PARITY: dict(_SHIPPED),
     Objective.MAX_SHARPE: dict(_SHIPPED),
+    # The two constrained mean-variance objectives fold the shared constraints
+    # into the same `Box` the others do -- they differ from minimum variance in
+    # their own parameter, not in what portfolio limits they can honour.
+    Objective.MIN_VOLATILITY: dict(_SHIPPED),
+    Objective.MAX_RETURN: dict(_SHIPPED),
+}
+
+#: The parameters that DEFINE an objective. Empty or absent means the objective
+#: takes none, and `validate` refuses any supplied anyway.
+#:
+#: A TUPLE rather than a single name, decided before Parts 3 and 4 rather than
+#: after them. Both objectives shipping today are defined by exactly one, and a
+#: scalar would have been correct for them -- but CVaR arrives with a confidence
+#: level that plausibly sits beside a return floor, and widening this after two
+#: more objectives were wired against a scalar means touching the engine's
+#: post-solve check, the validator and the form reader at once, under whatever
+#: deadline Part 3 carries. It costs a loop now.
+REQUIRED_PARAMETERS: Mapping[Objective, tuple[str, ...]] = {
+    Objective.MIN_VOLATILITY: (PARAM_MIN_RETURN,),
+    Objective.MAX_RETURN: (PARAM_MAX_VOLATILITY,),
+}
+
+#: What to call each one in a sentence somebody reads.
+LIMIT_WORD: Mapping[str, str] = {
+    PARAM_MIN_RETURN: "minimum expected return",
+    PARAM_MAX_VOLATILITY: "maximum volatility",
+}
+
+#: The band a rate-shaped parameter may occupy, as a FRACTION. The screen shows
+#: percent and converts; the domain is decimal throughout, which is the
+#: convention every other rate in this system already follows. A ceiling of
+#: `8.0` would be eight hundred percent, and is refused rather than read as the
+#: eight percent somebody meant.
+PARAMETER_BAND: Mapping[str, tuple[float, float]] = {
+    PARAM_MIN_RETURN: (-1.0, 10.0),
+    PARAM_MAX_VOLATILITY: (0.0, 10.0),
 }
 
 #: Method-specific parameters, per objective. **Empty for all three shipped
@@ -90,6 +133,8 @@ PARAMETER_SUPPORT: Mapping[Objective, frozenset[str]] = {
     Objective.MIN_VARIANCE: frozenset(),
     Objective.RISK_PARITY: frozenset(),
     Objective.MAX_SHARPE: frozenset(),
+    Objective.MIN_VOLATILITY: frozenset({PARAM_MIN_RETURN}),
+    Objective.MAX_RETURN: frozenset({PARAM_MAX_VOLATILITY}),
 }
 
 
@@ -146,8 +191,17 @@ class OptimizationRequest:
         }
 
 
-def validate(request: OptimizationRequest) -> tuple[Diagnostic, ...]:
+def validate(
+    request: OptimizationRequest, *, expected_available: bool = False
+) -> tuple[Diagnostic, ...]:
     """Every reason this ask cannot be honoured as written.
+
+    `expected_available` says whether mu can be had from somewhere other than
+    the request -- which, since RC16 Part 2, it usually can: the analysis
+    context estimates one from its own sample. It defaults to False so that
+    validating a request on its own still reports the absence, and so a caller
+    who has not checked cannot accidentally pass an objective that needs a
+    vector nobody has.
 
     Returns diagnostics rather than raising, because a screen wants to show all
     of them at once rather than the first one. A caller treats any `critical` as
@@ -200,7 +254,65 @@ def validate(request: OptimizationRequest) -> tuple[Diagnostic, ...]:
                 )
             )
 
-    if request.objective.needs_expected_returns and request.expected is None:
+    for required in REQUIRED_PARAMETERS.get(request.objective, ()):
+        word = LIMIT_WORD[required]
+        raw = request.parameters.get(required)
+        if raw is None:
+            out.append(
+                Diagnostic(
+                    code="parameter_required",
+                    severity=SEVERITY_FATAL,
+                    message=(
+                        f"{request.objective.label} is defined by its {word}, and "
+                        "none was given. There is no default here that would not "
+                        "be this system choosing the constraint on somebody's "
+                        "behalf."
+                    ),
+                )
+            )
+        else:
+            try:
+                value = float(raw)
+            except (TypeError, ValueError):
+                value = float("nan")
+            low, high = PARAMETER_BAND[required]
+            if not math.isfinite(value):
+                out.append(
+                    Diagnostic(
+                        code="parameter_not_a_number",
+                        severity=SEVERITY_FATAL,
+                        message=f"The {word} must be a finite number.",
+                    )
+                )
+            elif not low <= value <= high:
+                out.append(
+                    Diagnostic(
+                        code="parameter_out_of_band",
+                        severity=SEVERITY_FATAL,
+                        message=(
+                            f"The {word} is given as a decimal fraction, so "
+                            f"{value:g} is outside the range this reads as a "
+                            f"rate. Eight percent is 0.08."
+                        ),
+                    )
+                )
+            elif required == PARAM_MAX_VOLATILITY and value <= 0.0:
+                out.append(
+                    Diagnostic(
+                        code="parameter_out_of_band",
+                        severity=SEVERITY_FATAL,
+                        message=(
+                            "A volatility ceiling must be above zero; no "
+                            "portfolio of risky holdings has none."
+                        ),
+                    )
+                )
+
+    if (
+        request.objective.needs_expected_returns
+        and request.expected is None
+        and not expected_available
+    ):
         out.append(
             Diagnostic(
                 code="expected_returns_required",

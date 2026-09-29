@@ -452,9 +452,26 @@ def test_inflation_is_unavailable_against_a_real_database(context):
     assert any(d.code == "inflation_unavailable" for d in context.diagnostics)
 
 
-def test_expected_returns_are_absent_until_somebody_supplies_them(context):
-    assert context.expected_returns.available is False
-    assert context.expected_returns.annualized is True
+def test_the_context_now_estimates_expected_returns_and_says_it_did(context):
+    """Part 1 asserted this was absent. Part 2 deliberately made it present.
+
+    Rewritten rather than deleted: what the Part 1 version protected is that
+    nothing pretends a caller supplied a figure this system derived, and that is
+    what this asserts now. The estimate is available, it is annualized once, and
+    its source names itself.
+    """
+    from ramos.optimize.types import ReturnSource
+
+    inputs = context.expected_returns
+    assert inputs.available is True
+    assert inputs.derived is True
+    assert inputs.annualized is True
+    assert inputs.frequency == 'annual'
+    assert inputs.source is ReturnSource.HISTORICAL_ARITHMETIC_MEAN
+    assert inputs.periods_per_year == context.state.conventions.trading_days_per_year
+    assert inputs.observations == len(context.days)
+    assert inputs.tickers == context.tickers
+    assert 'not a forecast' in inputs.source.label
 
 
 # ============================================================ existing optimizer

@@ -22,6 +22,13 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
+#: Method-specific parameter names. Written once here rather than as string
+#: literals at three call sites, because a parameter the engine reads under one
+#: spelling and the validator checks under another is a constraint the user
+#: believes was applied.
+PARAM_MIN_RETURN = "min_expected_return"
+PARAM_MAX_VOLATILITY = "max_volatility"
+
 
 class Objective(str, Enum):
     """What the optimizer is being asked to do."""
@@ -29,22 +36,71 @@ class Objective(str, Enum):
     MIN_VARIANCE = "min_variance"
     RISK_PARITY = "risk_parity"
     MAX_SHARPE = "max_sharpe"
+    #: RC16 Part 2. Both are points on the same mean-variance frontier as
+    #: `MIN_VARIANCE`, reached by trading the one against the other -- which is
+    #: why they share its solver rather than bringing two of their own.
+    MIN_VOLATILITY = "min_volatility"
+    MAX_RETURN = "max_return"
 
     @property
     def label(self) -> str:
+        """The short name, for prose and for a column heading.
+
+        Distinct from `menu` deliberately. A refusal reading "Mean Variance -
+        Maximize Sharpe Ratio maximises a ratio of excess return to volatility"
+        is a sentence nobody would write, and a comparison column headed with
+        the whole phrase is a column nobody can read.
+        """
         return {
             Objective.MIN_VARIANCE: "Minimum variance",
             Objective.RISK_PARITY: "Risk parity",
             Objective.MAX_SHARPE: "Maximum Sharpe",
+            Objective.MIN_VOLATILITY: "Minimum volatility",
+            Objective.MAX_RETURN: "Maximum return",
+        }[self]
+
+    @property
+    def menu(self) -> str:
+        """The name in the chooser, in the firm's own words.
+
+        Two of the five say "subject to ..." because that is what distinguishes
+        them: the objective is the same family, and the constraint is the whole
+        of the difference.
+        """
+        return {
+            Objective.MAX_SHARPE: "Mean Variance - Maximize Sharpe Ratio",
+            Objective.MIN_VOLATILITY: (
+                "Mean Variance - Minimize Volatility subject to ..."
+            ),
+            Objective.MAX_RETURN: "Mean Variance - Maximize Return subject to ...",
+            Objective.MIN_VARIANCE: "Mean Variance - Minimize Variance",
+            Objective.RISK_PARITY: "Risk Parity",
         }[self]
 
     @property
     def needs_expected_returns(self) -> bool:
-        """Only one of the three does, and that is the whole of §46.
+        """Three of the five do.
 
         Minimum variance and risk parity are functions of the covariance alone.
-        Maximum Sharpe is not, and there is no expected-return model in this
-        system, so it requires the caller to supply one explicitly.
+        Maximum Sharpe maximises a ratio whose numerator is `w'mu`; maximum
+        return maximises `w'mu` itself; and minimum volatility reads `w'mu` in
+        the constraint that distinguishes it from plain minimum variance. An
+        objective that never consults mu is never gated on it.
+        """
+        return self in (
+            Objective.MAX_SHARPE,
+            Objective.MIN_VOLATILITY,
+            Objective.MAX_RETURN,
+        )
+
+    @property
+    def needs_risk_free(self) -> bool:
+        """Only maximum Sharpe. The rate is an input to its answer.
+
+        Separate from `needs_expected_returns` because the two were one question
+        until Part 2 and are now plainly not: maximum return reads mu and never
+        reads a rate, so gating it on a curve would refuse it for want of
+        something it does not consult.
         """
         return self is Objective.MAX_SHARPE
 
@@ -62,9 +118,19 @@ class Objective(str, Enum):
                 "of the money precisely so it contributes the same risk."
             ),
             Objective.MAX_SHARPE: (
-                "The best ratio of excess return to volatility — for the expected "
-                "returns you supply. Those are assumptions, not measurements, and "
-                "the result is only as good as they are."
+                "The best ratio of excess return to volatility, for the expected "
+                "returns estimated from this window. Those are what these "
+                "holdings did, not what they will do."
+            ),
+            Objective.MIN_VOLATILITY: (
+                "The lowest volatility that still reaches a return you name. "
+                "Minimum variance with a floor under the return — and a refusal "
+                "when no allowed portfolio can reach it."
+            ),
+            Objective.MAX_RETURN: (
+                "The highest expected return within a volatility ceiling you "
+                "name. A refusal when even the calmest allowed portfolio is "
+                "above the ceiling."
             ),
         }[self]
 
@@ -117,16 +183,34 @@ class ReturnSource(str, Enum):
 
     USER_SUPPLIED = "user_supplied"
     HISTORICAL_DISCLOSED = "historical_disclosed"
+    #: RC16 Part 2: the annualized arithmetic mean of the very sample the
+    #: covariance was estimated from. Its own member rather than
+    #: `HISTORICAL_DISCLOSED` because that one means "a caller deliberately
+    #: chose a trailing figure and was shown what that means", and this one is
+    #: what the optimiser uses by default -- calling it "supplied by you" would
+    #: attribute an assumption of this system's to the person reading it.
+    HISTORICAL_ARITHMETIC_MEAN = "historical_arithmetic_mean"
 
     @property
     def label(self) -> str:
         return {
             ReturnSource.USER_SUPPLIED: "Supplied by you",
             ReturnSource.HISTORICAL_DISCLOSED: "Trailing realized return (not a forecast)",
+            ReturnSource.HISTORICAL_ARITHMETIC_MEAN: (
+                "Annualized arithmetic mean of this window (not a forecast)"
+            ),
         }[self]
 
     @property
     def caveat(self) -> str:
+        if self is ReturnSource.HISTORICAL_ARITHMETIC_MEAN:
+            return (
+                "This is the arithmetic average of what these holdings returned "
+                "over the analysis window, annualized. The optimiser treats it "
+                "as what they will return. Nothing in this system claims that, "
+                "and a mean estimated from a few hundred sessions moves a great "
+                "deal with the window it was read over."
+            )
         if self is ReturnSource.HISTORICAL_DISCLOSED:
             return (
                 "These are the returns these holdings actually delivered over the "

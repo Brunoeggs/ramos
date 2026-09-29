@@ -82,6 +82,33 @@
   --info:      #3A5480;
   --info-soft: #E1E6F0;
 
+  /* The categorical series palette. EIGHT slots, assigned to a security by its
+     identity rather than by its position in a chart, so the same holding is the
+     same colour in the provided ring and the optimised one beside it.
+
+     Not derived from --accent and not a ramp: these encode IDENTITY, which is a
+     different job from magnitude, and a sequential ramp says the fourth holding
+     is somehow more than the fifth. Deliberately not --pos/--neg/--warn either,
+     which are reserved for state -- a security drawn in the red reserved for a
+     breach reads as a judgement its weight does not carry.
+
+     Validated as a set against this file's own surfaces, in both themes:
+     adjacent-pair CVD separation and the normal-vision floor both clear, and
+     every dark step clears 3:1 against the dark surface. THREE LIGHT STEPS SIT
+     BELOW 3:1 (aqua, yellow, magenta), which is permitted only because every
+     slice is also a labelled legend row carrying its own percentage, and the
+     allocation table repeats all of it. Remove either and the palette stops
+     being compliant. A ninth series folds into one recessive "Other" slice --
+     a ninth hue would have to be invented rather than chosen. */
+  --series-1: #2a78d6;
+  --series-2: #eb6834;
+  --series-3: #1baf7a;
+  --series-4: #eda100;
+  --series-5: #e87ba4;
+  --series-6: #008300;
+  --series-7: #4a3aa7;
+  --series-8: #e34948;
+
   /* The correlation ramp. Diverging, and deliberately not --pos/--neg: a
      negative correlation is not "bad", and this codebase already reverted an
      attempt to say otherwise. Blue is the negative end, orange the positive,
@@ -256,6 +283,17 @@
     --info:      #8FA9D8;
     --info-soft: #161C29;
 
+    /* The same eight hues, stepped for the dark surface -- a selected set, not
+       an automatic flip of the light one. */
+    --series-1: #3987e5;
+    --series-2: #d95926;
+    --series-3: #199e70;
+    --series-4: #c98500;
+    --series-5: #d55181;
+    --series-6: #008300;
+    --series-7: #9085e9;
+    --series-8: #e66767;
+
   --corr-neg: #6FB3DE;
   --corr-pos: #E39B54;
   --corr-mid: #7C8288;
@@ -295,6 +333,17 @@
   --warn-soft: #2A2011;
   --info:      #8FA9D8;
   --info-soft: #161C29;
+
+  /* The same eight hues, stepped for the dark surface -- a selected set, not
+     an automatic flip of the light one. */
+  --series-1: #3987e5;
+  --series-2: #d95926;
+  --series-3: #199e70;
+  --series-4: #c98500;
+  --series-5: #d55181;
+  --series-6: #008300;
+  --series-7: #9085e9;
+  --series-8: #e66767;
 
   --corr-neg: #6FB3DE;
   --corr-pos: #E39B54;

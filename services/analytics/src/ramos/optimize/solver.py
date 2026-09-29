@@ -489,3 +489,236 @@ def sharpe_of(
         return None
     excess = math.fsum(w * m for w, m in zip(weights, expected)) - risk_free
     return excess / math.sqrt(var)
+
+
+# --------------------------------------------------------- the frontier, Part 2
+#
+# Two of RC16's five objectives are constrained mean-variance problems, and
+# neither needs a solver of its own. Both are points on the SAME frontier the
+# existing `minimum_variance` sits at one end of:
+#
+#     minimise  ½wᵀΣw − λ·wᵀμ        over the same feasible set
+#
+# λ = 0 is minimum variance. λ → ∞ is maximum return. Every λ between them is a
+# frontier portfolio, and both `wᵀμ(λ)` and `σ(λ)` are non-decreasing in λ — so
+# hitting a return target or a volatility ceiling is a bisection on one scalar
+# rather than a quadratic program with an active-set method behind it.
+#
+# That is the whole design, and it is why these share `_descend` and `project`
+# rather than bringing a second numerical stack into a codebase that has one.
+
+#: The largest λ worth trying. Past this the penalised objective is numerically
+#: the linear one, and `_max_return` answers that exactly and much faster.
+FRONTIER_LAMBDA_MAX = 1e9
+
+#: Bisection steps. Each one is a warm-started descent, so this is the number of
+#: descents a constrained solve costs.
+FRONTIER_STEPS = 64
+
+#: How close the achieved return or volatility must come to what was asked for.
+#: A frontier is continuous, so a bisection reaches any interior target; this is
+#: the point at which chasing it further changes no weight a reader can see.
+FRONTIER_TOLERANCE = 1e-10
+
+
+def expected_of(weights: Sequence[float], expected: Sequence[float]) -> float:
+    """`wᵀμ`. One definition, used by the solver and by everything checking it."""
+    return math.fsum(w * m for w, m in zip(weights, expected))
+
+
+def frontier_point(
+    covariance: RiskMatrix,
+    box: Box,
+    expected: Sequence[float],
+    lam: float,
+    *,
+    start: Sequence[float] | None = None,
+) -> Solution:
+    """One point on the mean-variance frontier, at risk-aversion `λ`.
+
+    Minimises `½wᵀΣw − λ·wᵀμ`. The gradient is `Σw − λμ`, which is the minimum
+    variance gradient with one linear term added — so the convexity, the
+    projection and the backtracking are all the ones already in use.
+
+    `start` warm-starts the descent from a neighbouring λ, which is what makes a
+    bisection over sixty-odd λ affordable.
+    """
+    cells = _cells(covariance)
+
+    def value(w: Sequence[float]) -> float:
+        return 0.5 * variance(w, cells) - lam * expected_of(w, expected)
+
+    def gradient(w: Sequence[float]) -> list[float]:
+        return [m - lam * mu for m, mu in zip(marginal(w, cells), expected)]
+
+    return _descend(box, list(start) if start is not None else box.start(), value, gradient)
+
+
+def _max_return(box: Box, expected: Sequence[float]) -> list[float]:
+    """The feasible portfolio with the greatest `wᵀμ`, exactly.
+
+    A linear objective over a box plus one equality is a fractional knapsack:
+    start every holding at its lower bound, then spend what is left of the total
+    on the highest expected return still below its cap. No descent, no
+    tolerance, no iteration count — and it is the exact ceiling a return target
+    has to clear, which is what lets an infeasible target be refused with the
+    number it missed rather than with a shrug.
+    """
+    order = len(box.lower)
+    weights = list(box.lower)
+    remaining = box.total - math.fsum(weights)
+    if remaining <= 0.0:
+        return weights
+    for i in sorted(range(order), key=lambda j: expected[j], reverse=True):
+        room = box.upper[i] - box.lower[i]
+        if room <= 0.0:
+            continue
+        take = min(room, remaining)
+        weights[i] += take
+        remaining -= take
+        if remaining <= TOLERANCE:
+            break
+    return weights
+
+
+def reachable_return(box: Box, expected: Sequence[float]) -> float:
+    """The greatest expected return any feasible portfolio can carry."""
+    return expected_of(_max_return(box, expected), expected)
+
+
+def _bisect(
+    covariance: RiskMatrix,
+    box: Box,
+    expected: Sequence[float],
+    measure,
+    target: float,
+) -> Solution:
+    """Find the frontier point whose `measure` reaches `target`.
+
+    `measure` is non-decreasing in λ — return and volatility both are — so this
+    brackets upward from λ = 1 and then halves. Every descent is warm-started
+    from the last accepted one.
+    """
+    low, high = 0.0, 1.0
+    warm: list[float] | None = None
+    best = frontier_point(covariance, box, expected, 0.0)
+    if measure(best.weights) >= target - FRONTIER_TOLERANCE:
+        return best
+
+    reached = False
+    while high <= FRONTIER_LAMBDA_MAX:
+        trial = frontier_point(covariance, box, expected, high, start=warm)
+        warm = list(trial.weights)
+        if measure(trial.weights) >= target - FRONTIER_TOLERANCE:
+            best, reached = trial, True
+            break
+        low = high
+        high *= 4.0
+    if not reached:
+        # The whole frontier sits below the target. The caller has already
+        # checked feasibility against `reachable_return`, so arriving here means
+        # the target is reachable only in a corner the descent cannot hold; say
+        # so rather than returning the nearest thing and calling it a solve.
+        raise Infeasible(
+            "no portfolio on this frontier reaches the requested level within "
+            "the permitted weights"
+        )
+
+    for _ in range(FRONTIER_STEPS):
+        mid = 0.5 * (low + high)
+        trial = frontier_point(covariance, box, expected, mid, start=warm)
+        warm = list(trial.weights)
+        if measure(trial.weights) >= target - FRONTIER_TOLERANCE:
+            best, high = trial, mid
+        else:
+            low = mid
+        if high - low <= FRONTIER_TOLERANCE * max(1.0, high):
+            break
+    return best
+
+
+def minimum_volatility_at_return(
+    covariance: RiskMatrix,
+    box: Box,
+    expected: Sequence[float],
+    target: float,
+) -> Solution:
+    """The least volatile feasible portfolio returning at least `target`.
+
+    **When the target does not bind, this IS minimum variance** — the same
+    function, not a near-identical answer. `argmin √(wᵀΣw)` and `argmin wᵀΣw` are
+    the same argument because the square root is monotone, so a label that says
+    volatility and a label that says variance must not produce two allocations.
+    The constraint is the entire difference between them, and when it is slack
+    there is no difference at all.
+    """
+    plain = minimum_variance(covariance, box)
+    if expected_of(plain.weights, expected) >= target - FRONTIER_TOLERANCE:
+        return plain
+
+    ceiling = reachable_return(box, expected)
+    if ceiling < target - FRONTIER_TOLERANCE:
+        raise Infeasible(
+            f"the highest expected return these constraints allow is "
+            f"{ceiling:.4%}, below the {target:.4%} asked for"
+        )
+
+    return _bisect(
+        covariance, box, expected, lambda w: expected_of(w, expected), target
+    )
+
+
+def maximum_return_at_volatility(
+    covariance: RiskMatrix,
+    box: Box,
+    expected: Sequence[float],
+    cap: float,
+) -> Solution:
+    """The feasible portfolio with the greatest `wᵀμ` whose volatility is within `cap`.
+
+    The unconstrained answer is the knapsack corner. If that corner is already
+    calm enough the ceiling does not bind and it is returned exactly; otherwise
+    the optimum sits on the boundary `√(wᵀΣw) = cap`, which is a bisection on the
+    same λ.
+    """
+    cells = _cells(covariance)
+
+    def volatility(w: Sequence[float]) -> float:
+        v = variance(w, cells)
+        return math.sqrt(v) if v > 0.0 else 0.0
+
+    corner = _max_return(box, expected)
+    if volatility(corner) <= cap + FRONTIER_TOLERANCE:
+        return Solution(tuple(corner), 0, True, -expected_of(corner, expected))
+
+    floor = minimum_variance(covariance, box)
+    calmest = volatility(floor.weights)
+    if calmest > cap + FRONTIER_TOLERANCE:
+        raise Infeasible(
+            f"the calmest portfolio these constraints allow carries "
+            f"{calmest:.4%} volatility, above the {cap:.4%} ceiling asked for"
+        )
+
+    # Volatility rises with λ, so bisect for the largest λ still within the cap:
+    # search on the complement so `_bisect`'s non-decreasing contract holds.
+    low, high = 0.0, 1.0
+    warm: list[float] | None = None
+    best = floor
+    while high <= FRONTIER_LAMBDA_MAX:
+        trial = frontier_point(covariance, box, expected, high, start=warm)
+        warm = list(trial.weights)
+        if volatility(trial.weights) > cap:
+            break
+        best, low = trial, high
+        high *= 4.0
+    for _ in range(FRONTIER_STEPS):
+        mid = 0.5 * (low + high)
+        trial = frontier_point(covariance, box, expected, mid, start=warm)
+        warm = list(trial.weights)
+        if volatility(trial.weights) <= cap + FRONTIER_TOLERANCE:
+            best, low = trial, mid
+        else:
+            high = mid
+        if high - low <= FRONTIER_TOLERANCE * max(1.0, high):
+            break
+    return best

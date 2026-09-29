@@ -31,10 +31,13 @@ import hashlib
 import json
 import math
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 
 from ramos.optimize import solver
+from ramos.optimize.request import LIMIT_WORD, REQUIRED_PARAMETERS
 from ramos.optimize.types import (
+    PARAM_MAX_VOLATILITY,
+    PARAM_MIN_RETURN,
     Allocation,
     Constraints,
     ExpectedReturns,
@@ -46,11 +49,42 @@ from ramos.optimize.types import (
 )
 from ramos.risk.decomposition import volatility_of
 from ramos.risk.matrix import validity
-from ramos.risk.types import MatrixStatus
-from ramos.risk.types import RiskState
+from ramos.risk.types import MatrixStatus, RiskState
 
 #: Bumped when a change here alters a proposal. Stamped into `config_hash`.
 OPTIMIZER_VERSION = "1.0.0"
+
+#: Floor for the post-solve tolerance: pure floating-point noise in the
+#: quadratic form, nothing more. The tolerance that actually applies is computed
+#: per call by `_limit_tolerance`, because the quantity it has to absorb is not
+#: a numerical precision.
+LIMIT_FLOOR = 1e-9
+
+
+def _limit_tolerance(order: int, magnitudes: Sequence[float]) -> float:
+    """How far the dust-zeroing can legitimately move a constrained quantity.
+
+    **The first version of this was a constant justified against the wrong
+    number.** It read 1e-7 and its comment said that was "two orders looser"
+    than the frontier bisection's own 1e-10 convergence -- but the bisection's
+    precision is a precision on lambda, and what this tolerance has to absorb is
+    the displacement caused by zeroing weights below `MINIMUM_WEIGHT` AFTER the
+    solve. Those are unrelated quantities and the second is far larger: one
+    holding at 4.9e-5 carrying a 15% expected return moves `w'mu` by about
+    7e-6, already seventy times the old constant. A book with several such
+    holdings would have been refused as INFEASIBLE for missing its target by a
+    thousandth of a percent -- a false refusal, reported in a sentence that says
+    the constraint cannot be met.
+
+    So the bound is stated rather than guessed: zeroing at most `order` weights,
+    each under `MINIMUM_WEIGHT`, moves a linear functional by at most
+    `order * MINIMUM_WEIGHT * max|coefficient|`. For the return check the
+    coefficients are the expected returns; for the volatility check they are the
+    per-asset standard deviations, which bound the change in `sqrt(w'Sigma w)`
+    by the triangle inequality on that seminorm.
+    """
+    peak = max((abs(m) for m in magnitudes), default=0.0)
+    return max(LIMIT_FLOOR, order * MINIMUM_WEIGHT * peak)
 
 #: Below this a weight is not a position. A 0.0004% holding is a rounding artefact
 #: of the projection, and showing it as a trade instruction is noise.
@@ -64,12 +98,14 @@ def optimize(
     constraints: Constraints | None = None,
     expected: ExpectedReturns | None = None,
     risk_free_rate: float = 0.0,
+    parameters: Mapping[str, float] | None = None,
     portfolio_id: str = "",
     portfolio_version_no: int | None = None,
 ) -> OptimizationProposal:
     """Optimise one book. One `RiskState` in, one proposal out."""
     started = time.perf_counter()
     rules = constraints or Constraints()
+    params: Mapping[str, float] = parameters or {}
     stamp = {
         "portfolio_id": portfolio_id,
         "portfolio_version_no": portfolio_version_no,
@@ -202,7 +238,7 @@ def optimize(
         if expected is None:
             return no(
                 OptimizationStatus.MISSING_EXPECTED_RETURNS,
-                "Maximum Sharpe needs an expected return for every holding. This "
+                f"{objective.label} needs an expected return for every holding. This "
                 "system has no expected-return model and will not stand a trailing "
                 "return in for one — a realized return is what happened, not a "
                 "forecast. Supply the assumptions and they will be stamped on the "
@@ -220,6 +256,47 @@ def optimize(
                 "would assert that holding returns nothing.",
             )
 
+    # A method-specific parameter is required, finite and in range, or there is
+    # no problem to solve. Checked here as well as in `request.validate` because
+    # the engine is reachable without a request -- and a target read as zero
+    # because it was absent is a different optimisation wearing this one's name.
+    for required in REQUIRED_PARAMETERS.get(objective, ()):
+        raw = params.get(required)
+        if raw is None:
+            return no(
+                OptimizationStatus.INFEASIBLE,
+                f"{objective.label} is defined by its {LIMIT_WORD[required]}, "
+                "and none was given. There is no default that would not be this "
+                "system choosing the constraint on the reader's behalf.",
+            )
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            return no(
+                OptimizationStatus.INFEASIBLE,
+                f"The {LIMIT_WORD[required]} is not a number.",
+            )
+        if not math.isfinite(value):
+            return no(
+                OptimizationStatus.INFEASIBLE,
+                f"The {LIMIT_WORD[required]} must be a finite number.",
+            )
+        if required is PARAM_MAX_VOLATILITY and value <= 0.0:
+            return no(
+                OptimizationStatus.INFEASIBLE,
+                "A volatility ceiling must be above zero; no portfolio of risky "
+                "holdings has none.",
+            )
+        params = {**params, required: value}
+
+    # A locked holding this book does not hold locks nothing at all. `_box`
+    # only special-cases a ticker it finds in `state.tickers`, so a typo leaves
+    # the optimiser free to move that position to zero while `Constraints.active`
+    # reports "1 holding(s) locked" -- a constraint the reader believes was
+    # applied. Named rather than refused: the rest of the request is honourable
+    # and the reader can see what was ignored.
+    unheld = tuple(t for t in rules.locked if t not in state.tickers)
+
     # ------------------------------------------------------------------ solve
     try:
         if objective is Objective.MIN_VARIANCE:
@@ -227,6 +304,16 @@ def optimize(
         elif objective is Objective.RISK_PARITY:
             budget = [1.0 / order] * order
             solution = solver.risk_parity(covariance, box, budget)
+        elif objective is Objective.MIN_VOLATILITY:
+            assert expected_vector is not None
+            solution = solver.minimum_volatility_at_return(
+                covariance, box, expected_vector, float(params[PARAM_MIN_RETURN])
+            )
+        elif objective is Objective.MAX_RETURN:
+            assert expected_vector is not None
+            solution = solver.maximum_return_at_volatility(
+                covariance, box, expected_vector, float(params[PARAM_MAX_VOLATILITY])
+            )
         else:
             assert expected_vector is not None
             solution = solver.maximum_sharpe(
@@ -291,6 +378,35 @@ def optimize(
             "trade list to fit — a partial move to an optimum is not an optimum.",
         )
 
+    # **The method-specific constraint is verified on the weights actually
+    # returned.** `proposed` has had its dust zeroed since the solver ran, and
+    # that zeroing moves both the expected return and the volatility a little.
+    # Checking the solver's own output rather than this one would certify a
+    # portfolio nobody receives -- and the failure would be invisible, because
+    # the number the screen prints comes from `proposed`.
+    if objective is Objective.MIN_VOLATILITY and expected_vector is not None:
+        target = float(params[PARAM_MIN_RETURN])
+        reached = math.fsum(w * m for w, m in zip(proposed, expected_vector))
+        slack = _limit_tolerance(order, expected_vector)
+        if reached < target - slack:
+            return no(
+                OptimizationStatus.INFEASIBLE,
+                f"The best allocation found returns {reached:.4%}, below the "
+                f"{target:.4%} asked for. Nothing here lowers the target to fit: "
+                "a portfolio that misses the constraint it was built around is "
+                "not that portfolio.",
+            )
+    if objective is Objective.MAX_RETURN and after_vol is not None:
+        cap = float(params[PARAM_MAX_VOLATILITY])
+        deviations = [math.sqrt(max(0.0, covariance.cells[i][i])) for i in range(order)]
+        if after_vol > cap + _limit_tolerance(order, deviations):
+            return no(
+                OptimizationStatus.INFEASIBLE,
+                f"The best allocation found carries {after_vol:.4%} volatility, "
+                f"above the {cap:.4%} ceiling. Nothing here raises the ceiling "
+                "to fit.",
+            )
+
     before_return = after_return = before_sharpe = after_sharpe = None
     if expected_vector is not None:
         before_return = math.fsum(w * m for w, m in zip(current, expected_vector))
@@ -315,6 +431,15 @@ def optimize(
         for i, ticker in enumerate(state.tickers)
     )
 
+    if unheld:
+        warnings.append(
+            "Locked but not held: "
+            + ", ".join(unheld[:6])
+            + ("…" if len(unheld) > 6 else "")
+            + ". Nothing was locked for these -- a holding this portfolio does "
+            "not carry has no weight to keep, so the lock had no effect."
+        )
+
     findings = _findings(
         objective, allocations, before_vol, after_vol, contributions, rules, turnover
     )
@@ -334,13 +459,26 @@ def optimize(
         gross_exposure=gross,
         constraints=rules,
         return_source=expected.source if expected else None,
-        risk_free_rate=risk_free_rate if expected_vector is not None else None,
+        # **Stamped only when the objective actually consulted it.** Three
+        # objectives read mu and only one reads a rate, so keying this on the
+        # expected-return vector published a literal 0.0 as "Risk-free rate:
+        # 0.00%" for minimum volatility and maximum return whenever no curve was
+        # stored -- a measured zero and an absent curve wearing one number, in
+        # the very table headed "what this proposal assumes". It assumed no such
+        # thing.
+        risk_free_rate=(
+            risk_free_rate
+            if (expected_vector is not None and objective.needs_risk_free)
+            else None
+        ),
         iterations=solution.iterations,
         converged=solution.converged,
         message="",
         findings=findings,
         warnings=tuple(warnings),
-        config_hash=config_hash(objective, rules, expected, risk_free_rate, stamp),
+        config_hash=config_hash(
+            objective, rules, expected, risk_free_rate, stamp, params
+        ),
         compute_ms=int((time.perf_counter() - started) * 1000),
         **stamp,
     )
@@ -479,6 +617,7 @@ def config_hash(
     expected: ExpectedReturns | None,
     risk_free_rate: float,
     stamp: Mapping[str, object],
+    parameters: Mapping[str, float] | None = None,
 ) -> str:
     """Everything that changes the answer, in one identifier.
 
@@ -491,6 +630,9 @@ def config_hash(
         "objective": objective.value,
         "constraints": rules.as_dict(),
         "risk_free_rate": round(risk_free_rate, 10),
+        "parameters": {
+            k: round(float(v), 10) for k, v in sorted((parameters or {}).items())
+        },
         "expected_source": expected.source.value if expected else None,
         "expected": (
             {k: round(v, 10) for k, v in sorted(expected.values.items())}
