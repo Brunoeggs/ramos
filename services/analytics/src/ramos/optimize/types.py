@@ -286,6 +286,12 @@ class OptimizationProposal:
     observations: int = 0
     portfolio_id: str = ""
     portfolio_version_no: int | None = None
+    #: The `OptimizationAnalysisContext` this was computed in, when one was used.
+    #: Empty on the direct `propose` path, which predates contexts and is
+    #: unchanged. When present it ties a proposal to the exact benchmark,
+    #: risk-free convention and cutoff a comparison beside it was drawn from --
+    #: things the risk stamp alone does not cover.
+    context_hash: str = ""
 
     iterations: int = 0
     converged: bool = True
@@ -338,6 +344,7 @@ class OptimizationProposal:
                 "portfolio_id": self.portfolio_id,
                 "portfolio_version_no": self.portfolio_version_no,
                 "config_hash": self.config_hash,
+                "context_hash": self.context_hash,
             },
             "solver": {
                 "iterations": self.iterations,

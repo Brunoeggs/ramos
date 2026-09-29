@@ -81,8 +81,26 @@ class RiskBundle:
     version_no: int | None
     benchmark: BenchmarkDefinition | None
     benchmark_returns: tuple[float, ...] = ()
+    #: Why the benchmark series is empty, when it is empty because something
+    #: raised. A fault in the reference's own data and an ordinary calendar
+    #: that does not cover the window both produce `()`, and this codebase
+    #: treats a failure and an absence as different statuses everywhere else.
+    #: The exception is still caught and still not propagated -- a missing
+    #: reference is not a risk failure -- it is simply no longer anonymous.
+    benchmark_error: str = ""
     #: The Phase 2 `Metric`, status included — not a bare float.
     realized_volatility: Any = None
+    #: The Phase 2 analysis this state was built from — the very call, not a
+    #: second one. Exposed because `build_state` was already running it and
+    #: discarding it, so a caller wanting the canonical return series had no
+    #: choice but to run Phase 2 again over the same window.
+    #:
+    #: It is *this* analysis rather than `pipeline.analytics.analyze_version`'s:
+    #: the two differ for a share-quantity book, because that one sets
+    #: `wants_prices` from the construction mode and this one does not. A caller
+    #: reading the series against this bundle's covariance wants the analysis the
+    #: covariance was built from.
+    analysis: Any = None
     compute_ms: int = 0
 
 
@@ -134,6 +152,7 @@ def build_state(
     lookback: int | None = None,
     version_no: int | None = None,
     omit: Collection[str] = (),
+    as_of: date | None = None,
 ) -> RiskBundle:
     """Build the canonical risk state for one portfolio version.
 
@@ -149,6 +168,19 @@ def build_state(
     portfolio-level in the returned bundle means anything under a non-empty
     `omit`** -- not the modeled volatility, not the portfolio beta, not the
     concentration. Empty by default, so every existing caller is unchanged.
+
+    `as_of` is a hard cutoff, enforced at the read rather than by trimming
+    afterwards: bars dated after it are never fetched, so nothing downstream --
+    the window, the alignment, the covariance, the benchmark -- can have seen
+    them. `None` keeps the existing behaviour of reading everything stored, and
+    is deliberately not the same statement as a cutoff of today: one is
+    reproducible next week and the other is not.
+
+    It is **not** stamped into `RiskConventions`. That type's `fingerprint` is
+    the input to every stored Phase 4 `config_hash`, and adding a field to it
+    would move every one of them for a run whose numbers had not changed. The
+    window it produced is already recorded there as `window_end`; the request
+    that produced the window belongs to the caller.
     """
     started = time.perf_counter()
 
@@ -174,7 +206,7 @@ def build_state(
     # no extra round trip.
     universe = sorted(set(tickers) | set(benchmark_tickers))
     conventions_in = settings.conventions
-    bars = analytics_store.load_price_bars(conn, universe)
+    bars = analytics_store.load_price_bars(conn, universe, end=as_of)
     dividends = analytics_store.load_dividends(conn, universe)
     bases = analytics_store.load_adjustment_bases(conn, universe)
     facts = portfolio_store.security_facts(conn, universe)
@@ -217,6 +249,7 @@ def build_state(
             portfolio_name=record.get("name") or "Portfolio",
             version_no=record.get("version_no"),
             benchmark=benchmark,
+            analysis=analysis,
             compute_ms=int((time.perf_counter() - started) * 1000),
         )
 
@@ -358,13 +391,15 @@ def build_state(
     )
 
     benchmark_returns: tuple[float, ...] = ()
+    benchmark_error = ""
     if benchmark is not None:
         try:
             benchmark_returns = _benchmark_series(
                 conn, benchmark, days, bars=bars, dividends=dividends, bases=bases
             )
-        except Exception:  # noqa: BLE001 - a missing reference is not a risk failure
+        except Exception as exc:  # noqa: BLE001 - a missing reference is not a risk failure
             log.exception("benchmark series failed for %s", benchmark.key)
+            benchmark_error = f"{type(exc).__name__}: {exc}"
 
     # Carried as the whole `Metric`, not as a bare float. Passing only the value
     # discarded the Phase 2 status that says *why* it is absent, leaving a consumer
@@ -380,7 +415,9 @@ def build_state(
         version_no=record.get("version_no"),
         benchmark=benchmark,
         benchmark_returns=benchmark_returns,
+        benchmark_error=benchmark_error,
         realized_volatility=realized,
+        analysis=analysis,
         compute_ms=int((time.perf_counter() - started) * 1000),
     )
 

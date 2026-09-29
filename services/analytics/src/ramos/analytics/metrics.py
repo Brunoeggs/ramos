@@ -140,13 +140,32 @@ def calendar_years(series: PortfolioSeries) -> list[PeriodReturn]:
     return out
 
 
-def calendar_months(series: PortfolioSeries) -> list[PeriodReturn]:
+def calendar_months_of(
+    days: Sequence[date], returns: Sequence[float]
+) -> list[PeriodReturn]:
+    """The calendar-month convention, over any aligned day/return pair.
+
+    Extracted from `calendar_months` so that a *column* -- one security's own
+    returns, a benchmark's, a proposed portfolio's -- is bucketed by exactly the
+    rule the portfolio's own monthly figures already use. A second grouping
+    written somewhere else is how a monthly table and a monthly chart come to
+    disagree about which return belongs to March.
+
+    A month's return is the compounded product of the daily returns falling in
+    that calendar month: a calendar-month total return read off the canonical
+    daily series, not a month-end-to-month-end price change, which would be a
+    different number for any holding that did not trade on both ends.
+    """
     return _group(
-        series.days,
-        series.returns,
+        days,
+        returns,
         lambda d: (d.year, d.month),
         lambda k: f"{k[0]}-{k[1]:02d}",
     )
+
+
+def calendar_months(series: PortfolioSeries) -> list[PeriodReturn]:
+    return calendar_months_of(series.days, series.returns)
 
 
 # ============================================================ return family

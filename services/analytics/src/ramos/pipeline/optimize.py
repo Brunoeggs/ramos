@@ -6,16 +6,49 @@ what it produces is an ordinary Phase 1 version — same `save_version`, same
 validation, same history — rather than a special optimizer-flavoured one (§50).
 
 Nothing here schedules, re-runs, or applies anything on its own.
+
+RC16 Part 1 added a second way in, and it has a stated end date. `propose`
+takes keyword arguments and resolves its own window; `propose_in_context` takes
+a frozen `OptimizationAnalysisContext` and an `OptimizationRequest`, so the
+window, the benchmark and the risk-free convention are settled before the
+objective is chosen. The kwargs signature cannot carry what Parts 2 to 4 need --
+a CVaR confidence level, a tracking-error ceiling, an Omega threshold -- so the
+request object is where those go.
+
+**`propose` is superseded, not parallel.** The Strategies screen still calls it
+and Part 1 deliberately left both its behaviour and its signature alone; Part 2
+moves the screen onto `propose_in_context` and retires it. Until then the two
+differ in exactly one respect, recorded on `_risk_free` below: what an absent
+risk-free curve costs. They read the curve through one function, so they cannot
+disagree about whether it is there.
 """
 
 from __future__ import annotations
 
 import dataclasses
 import logging
+import time
+from datetime import date
 from typing import Any
 
+from ramos.analytics.engine import Diagnostic
+from ramos.db import analytics as analytics_store
 from ramos.db import portfolios as portfolio_store
 from ramos.optimize import engine
+from ramos.optimize.context import (
+    READING_ONLY_DIAGNOSTICS,
+    SEVERITY_FATAL,
+    SEVERITY_INFO,
+    SEVERITY_WARNING,
+    BenchmarkContext,
+    ExpectedReturnInputs,
+    InflationContext,
+    OptimizationAnalysisContext,
+    OptimizationAsset,
+    RiskFreeContext,
+    SourceIdentity,
+)
+from ramos.optimize.request import OptimizationRequest, refusals, validate
 from ramos.optimize.types import (
     Constraints,
     ExpectedReturns,
@@ -26,6 +59,7 @@ from ramos.optimize.types import (
     refusal,
 )
 from ramos.pipeline import risk as risk_pipeline
+from ramos.risk.types import FamilyStatus, MatrixStatus
 
 log = logging.getLogger(__name__)
 
@@ -101,6 +135,15 @@ def _risk_free(conn: Any, bundle: Any) -> tuple[float, str]:
     Sharpe, through the same loader, so an optimizer Sharpe and an analytics
     Sharpe rest on the same rate.
 
+    **Delegates to `_risk_free_context`, so the curve has one reader.** Two
+    functions in this module loading the same curve and describing its absence
+    in their own words is the shape of drift the context exists to prevent, and
+    it would have been a poor place to start. What differs between the two
+    callers is the *consequence* of an absent curve, not the fact of it: this
+    path substitutes zero and says so, which is behaviour the Strategies screen
+    has shipped with; `propose_in_context` refuses instead. Each states its own
+    consequence and both quote the same fact.
+
     **Returns the caveat rather than swallowing it.** The first version caught
     every exception and returned 0.0, with a comment claiming the fallback was
     disclosed — it was not. A rate of zero from a database outage arrived on the
@@ -112,28 +155,20 @@ def _risk_free(conn: Any, bundle: Any) -> tuple[float, str]:
     an honest outage for it — and a curve that is legitimately absent returns zero
     *with a sentence saying so*, which the proposal carries as a warning.
     """
-    from ramos.config import settings
-    from ramos.db import analytics as analytics_store
-
     days = bundle.state.days
     if not days:
         return 0.0, ""
 
-    # Deliberately not wrapped: `DatabaseNotConfigured` and a driver error are
-    # outages, and the caller has a path for them. Only the curve's own absence
-    # is handled here.
-    curve = analytics_store.load_risk_free_curve(
-        conn, settings.conventions.risk_free_tenor
+    # Not wrapped, in either function: `DatabaseNotConfigured` and a driver
+    # error are outages, and the caller has a path for them. Only the curve's
+    # own absence is handled.
+    context = _risk_free_context(conn, days)
+    if context.mean_annual_rate is not None:
+        return float(context.mean_annual_rate), ""
+    return 0.0, (
+        f"{context.note} The Sharpe figures below assume a risk-free rate of "
+        "zero, which overstates them by roughly the true rate."
     )
-    mean = curve.mean_annual_rate(days) if curve is not None else None
-    if mean is None:
-        return 0.0, (
-            "No risk-free curve is stored for the "
-            f"{settings.conventions.risk_free_tenor} tenor over this window, so "
-            "the Sharpe figures below assume a risk-free rate of zero. That "
-            "overstates them by roughly the true rate."
-        )
-    return float(mean), ""
 
 
 def adopt(
@@ -300,3 +335,523 @@ def expected_from_form(
     if missing:
         return None, missing
     return ExpectedReturns(parsed, ReturnSource.USER_SUPPLIED), []
+
+
+# ==================================================== the analysis context
+
+
+def _assets(bundle: Any, facts: Any) -> tuple[OptimizationAsset, ...]:
+    """One asset per holding, in the state's own order.
+
+    The universe is `RiskState.tickers` and nothing widens it. A fund is one
+    asset: expanding an ETF into its constituents here would optimise a book
+    nobody holds and then propose it as this one.
+    """
+    state = bundle.state
+    out: list[OptimizationAsset] = []
+    for i, ticker in enumerate(state.tickers):
+        fact = facts.get(ticker)
+        column = state.columns.get(ticker, ())
+        usable = bool(state.days) and len(column) == len(state.days)
+        out.append(
+            OptimizationAsset(
+                ticker=ticker,
+                security_id=(
+                    str(fact.security_id) if fact and fact.security_id else None
+                ),
+                name=fact.name if fact else None,
+                asset_type=fact.asset_type if fact else None,
+                provided_weight=state.weights[i] if i < len(state.weights) else 0.0,
+                eligible=usable,
+                availability=(
+                    FamilyStatus.AVAILABLE
+                    if usable
+                    else FamilyStatus.INSUFFICIENT_HISTORY
+                ),
+                # The window's ends only for an asset that actually spans it.
+                # A column absent from the aligned matrix has no first return
+                # here, and reporting the portfolio's dates as its own would
+                # describe coverage it does not have.
+                first_return_on=state.days[0] if usable else None,
+                last_return_on=state.days[-1] if usable else None,
+                observations=len(column),
+                note=(
+                    ""
+                    if usable
+                    else (
+                        f"{ticker} has no aligned return column over this window, "
+                        "so it cannot enter an optimisation. Its weight is still "
+                        "reported as the version holds it."
+                    )
+                ),
+            )
+        )
+    return tuple(out)
+
+
+def _risk_free_context(conn: Any, days: Any) -> RiskFreeContext:
+    """The stored curve, read on the analysis calendar.
+
+    Absence is a status and a sentence, never a rate of zero. A zero arriving
+    from a curve nobody stored is indistinguishable on a screen from a zero
+    somebody meant, and it overstates every ratio built on it.
+
+    No lookahead is possible: the curve is a step function and every value is
+    read at a day inside the window, so the observation in force is always one
+    at or before that day.
+    """
+    from ramos.config import settings
+
+    tenor = settings.conventions.risk_free_tenor
+    if not days:
+        return RiskFreeContext(
+            tenor=tenor, note="There is no window to read a rate over."
+        )
+
+    curve = analytics_store.load_risk_free_curve(conn, tenor)
+    if curve is None or not len(curve):
+        return RiskFreeContext(
+            tenor=tenor,
+            # The fact, and only the fact. What an absent curve *costs*
+            # differs by caller -- one substitutes zero and says so, the other
+            # refuses -- so each says that itself rather than this sentence
+            # asserting a consequence that is false on the other path.
+            note=f"No risk-free curve is stored for the {tenor} tenor over this window.",
+        )
+
+    covers = curve.covers(days[0])
+    return RiskFreeContext(
+        tenor=tenor,
+        availability=FamilyStatus.AVAILABLE,
+        daily=tuple(
+            curve.daily_series(
+                days,
+                trading_days_per_year=settings.conventions.trading_days_per_year,
+            )
+        ),
+        mean_annual_rate=float(curve.mean_annual_rate(days)),
+        covers_window=bool(covers),
+        first_observation=curve.start,
+        last_observation=curve.end,
+        note=(
+            ""
+            if covers
+            else (
+                "The window begins before the first stored observation for this "
+                "tenor, so the earliest rates repeat the first one rather than "
+                "being readings of their own days."
+            )
+        ),
+    )
+
+
+def _benchmark_context(bundle: Any, days: Any) -> BenchmarkContext:
+    """The reference the state already resolved and aligned. Not a second one."""
+    definition = bundle.benchmark
+    if definition is None:
+        return BenchmarkContext(
+            note=(
+                "No default benchmark resolved, so nothing on this context is "
+                "measured relative to one."
+            )
+        )
+    returns = tuple(bundle.benchmark_returns)
+    if getattr(bundle, "benchmark_error", ""):
+        # A fault, not a gap. Reported under its own status and its own words,
+        # because "this reference has no history here" is something a reader
+        # acts on and "something raised while building it" is something an
+        # operator acts on.
+        return BenchmarkContext(
+            key=definition.key,
+            name=definition.name,
+            availability=FamilyStatus.UNAVAILABLE,
+            note=(
+                f"Building the {definition.name} series failed, so every "
+                "benchmark-relative reading is withheld. This is a fault rather "
+                "than a reference with no history over this window: "
+                f"{bundle.benchmark_error}"
+            ),
+        )
+    if not returns or len(returns) != len(days):
+        return BenchmarkContext(
+            key=definition.key,
+            name=definition.name,
+            note=(
+                f"{definition.name} could not be aligned to this window, so every "
+                "benchmark-relative reading is withheld. An empty series is not a "
+                "benchmark that went nowhere."
+            ),
+        )
+    return BenchmarkContext(
+        key=definition.key,
+        name=definition.name,
+        availability=FamilyStatus.AVAILABLE,
+        returns=returns,
+    )
+
+
+def build_context(
+    conn: Any,
+    portfolio_id: str,
+    *,
+    version_no: int | None = None,
+    lookback: int | None = None,
+    as_of: date | None = None,
+    expected: ExpectedReturns | None = None,
+) -> OptimizationAnalysisContext:
+    """Assemble the one analysis a Strategies run reads, from the existing engines.
+
+    No engine is added here and none is duplicated. Phase 4's `build_state` is
+    called once; it runs Phase 2 internally and now hands back the analysis it
+    was already building, so the canonical return series, the aligned asset
+    matrix and the covariance all come out of a single pass over a single
+    window. The benchmark is the one that state already resolved and aligned to
+    the portfolio's calendar; the risk-free curve is the one Phase 2 discounts
+    by.
+
+    The version is resolved **once**, here, and frozen onto the identity. A
+    caller that re-resolved "current" downstream could compare a proposal
+    against a portfolio it was not computed from.
+    """
+    started = time.perf_counter()
+
+    record = portfolio_store.get_portfolio(conn, portfolio_id, version_no=version_no)
+    if record is None:
+        raise PortfolioNotFound(portfolio_id)
+
+    bundle = risk_pipeline.build_state(
+        conn,
+        portfolio_id,
+        lookback=lookback,
+        version_no=record.get("version_no"),
+        as_of=as_of,
+    )
+    state = bundle.state
+    analysis = bundle.analysis
+    series = analysis.series if analysis is not None else None
+    days = state.days
+
+    diagnostics: list[Diagnostic] = []
+
+    # The provided portfolio's own returns, put on the state's calendar by
+    # lookup rather than by re-slicing it the way `build_state` did. If a day
+    # the state kept is absent from the series it came from, that is a
+    # contradiction rather than a short series, and it is said out loud instead
+    # of being zipped over.
+    portfolio_returns: tuple[float, ...] = ()
+    if series is not None and days:
+        index = {day: i for i, day in enumerate(series.days)}
+        if all(day in index for day in days):
+            portfolio_returns = tuple(series.returns[index[day]] for day in days)
+        else:
+            diagnostics.append(
+                Diagnostic(
+                    code="portfolio_series_unaligned",
+                    severity=SEVERITY_FATAL,
+                    message=(
+                        "The risk window contains sessions the portfolio's own "
+                        "return series does not, so the two cannot be put on one "
+                        "calendar."
+                    ),
+                )
+            )
+
+    if not days:
+        diagnostics.append(
+            Diagnostic(
+                code="no_usable_history",
+                severity=SEVERITY_FATAL,
+                message=(
+                    state.message or "This portfolio has no aligned history to analyse."
+                ),
+            )
+        )
+
+    facts = portfolio_store.security_facts(conn, list(state.tickers))
+    assets = _assets(bundle, facts)
+    benchmark = _benchmark_context(bundle, days)
+    risk_free = _risk_free_context(conn, days)
+    inflation = InflationContext()
+
+    if days and (state.covariance is None or state.validity.status is not MatrixStatus.OK):
+        diagnostics.append(
+            Diagnostic(
+                code="covariance_unusable",
+                severity=SEVERITY_WARNING,
+                message=(
+                    state.message
+                    or "The covariance matrix is not usable over this window, so "
+                    "every mean-variance reading is withheld. Readings that need "
+                    "only the return history are unaffected."
+                ),
+            )
+        )
+    for warning in state.warnings:
+        diagnostics.append(
+            Diagnostic(
+                code="risk_state_warning",
+                severity=SEVERITY_WARNING,
+                message=warning,
+            )
+        )
+    if not benchmark.available:
+        diagnostics.append(
+            Diagnostic(
+                code="benchmark_unavailable",
+                severity=SEVERITY_WARNING,
+                message=benchmark.note,
+            )
+        )
+    if not risk_free.available:
+        diagnostics.append(
+            Diagnostic(
+                code="risk_free_unavailable",
+                severity=SEVERITY_WARNING,
+                message=(
+                    f"{risk_free.note} Every objective that needs a rate is "
+                    "refused here rather than solved against an assumed zero, "
+                    "which would change the answer and not only the ratio "
+                    "reported beside it."
+                ),
+            )
+        )
+    elif risk_free.note:
+        diagnostics.append(
+            Diagnostic(
+                code="risk_free_extrapolated",
+                severity=SEVERITY_WARNING,
+                message=risk_free.note,
+            )
+        )
+    diagnostics.append(
+        Diagnostic(
+            code="inflation_unavailable",
+            severity=SEVERITY_WARNING,
+            message=inflation.note,
+        )
+    )
+    if lookback:
+        diagnostics.append(
+            Diagnostic(
+                code="window_shortened",
+                severity=SEVERITY_INFO,
+                message=(
+                    f"The window was shortened to the last {lookback} sessions at "
+                    "the caller's request."
+                ),
+            )
+        )
+    if as_of is not None:
+        diagnostics.append(
+            Diagnostic(
+                code="cutoff_applied",
+                severity=SEVERITY_INFO,
+                message=(
+                    f"No price observation dated after {as_of.isoformat()} was "
+                    "read: the bars were windowed at the query rather than "
+                    "trimmed afterwards."
+                ),
+            )
+        )
+        # Said out loud rather than left for somebody to discover. The claim
+        # "nothing after the cutoff was read" was too broad and this is the
+        # part of it that is not true: a security's adjustment basis is read
+        # as the NEWEST classification, with no date predicate, because
+        # `load_adjustment_bases` has none to give. This codebase re-runs that
+        # classifier -- policy 2026.2 moved COST and AAPL -- so a historical
+        # run made after a reclassification uses a basis that was not in force
+        # at its own cutoff, which can change every return in the window or
+        # quarantine a book that was analysable then. Pinning it needs a
+        # `computed_at` predicate on a Phase 0 loader every phase reads, and a
+        # decision about comparing a timestamp against a date; that is not a
+        # change to make inside a Strategies foundation.
+        diagnostics.append(
+            Diagnostic(
+                code="basis_not_pinned_to_cutoff",
+                severity=SEVERITY_WARNING,
+                message=(
+                    "Adjustment bases are read as they stand now, not as they "
+                    "stood at the cutoff. If a security has been reclassified "
+                    "since then, this run reflects the newer verdict and is "
+                    "reproducible only against today's classifications."
+                ),
+            )
+        )
+    window = analysis.window if analysis is not None else None
+    if window is not None and window.constraining:
+        diagnostics.append(
+            Diagnostic(
+                code="window_constrained",
+                severity=SEVERITY_INFO,
+                message=(
+                    "The window starts where it does because these holdings have "
+                    "no history before it."
+                ),
+                tickers=tuple(window.constraining),
+            )
+        )
+
+    conventions = analysis.conventions if analysis is not None else None
+    identity = SourceIdentity(
+        portfolio_id=str(portfolio_id),
+        portfolio_name=bundle.portfolio_name,
+        version_id=str(record.get("version_id") or "") or None,
+        version_no=bundle.version_no,
+        as_of=as_of,
+        requested_lookback=lookback,
+        window_start=days[0] if days else None,
+        window_end=days[-1] if days else None,
+        observations=len(days),
+        constraining=tuple(window.constraining) if window is not None else (),
+        return_basis=getattr(conventions, "return_basis", "total_return"),
+        rebalance_policy=getattr(conventions, "rebalance_policy", ""),
+        construction_mode=getattr(conventions, "construction_mode", ""),
+        benchmark_key=benchmark.key,
+        risk_free_tenor=risk_free.tenor,
+        analytics_config_hash=(
+            conventions.config_hash() if conventions is not None else ""
+        ),
+        risk_config_hash=state.conventions.config_hash(),
+    )
+
+    return OptimizationAnalysisContext(
+        identity=identity,
+        assets=assets,
+        cash_weight=state.cash_weight,
+        state=state,
+        series=series,
+        analysis=analysis,
+        portfolio_returns=portfolio_returns,
+        benchmark=benchmark,
+        risk_free=risk_free,
+        inflation=inflation,
+        expected_returns=ExpectedReturnInputs(
+            supplied=expected,
+            window_start=days[0] if days else None,
+            window_end=days[-1] if days else None,
+        ),
+        diagnostics=tuple(diagnostics),
+        compute_ms=int((time.perf_counter() - started) * 1000),
+    )
+
+
+def propose_in_context(
+    context: OptimizationAnalysisContext, request: OptimizationRequest
+) -> OptimizationProposal:
+    """Optimise inside a frozen context, so a proposal and its comparison agree.
+
+    This is the path Parts 2 to 4 extend. It differs from `propose` in one way
+    that matters: the window, the benchmark and the risk-free convention were
+    settled before the objective was chosen, so the Provided portfolio a screen
+    draws beside the answer was measured over exactly the same history.
+
+    The solve itself is unchanged. `engine.optimize` takes the same `RiskState`
+    it always has and annualizes the covariance in the one place it always did.
+    """
+    if request.portfolio_id != context.identity.portfolio_id or (
+        request.version_no is not None
+        and request.version_no != context.identity.version_no
+    ):
+        raise ValueError(
+            "this request names a different portfolio version than the context "
+            "was built for"
+        )
+
+    # Everything the context knows that bears on a solve, carried onto the
+    # object a screen actually renders. A proposal is what gets drawn; the
+    # context is not, so a caveat that lives only on the context is a caveat
+    # nobody sees. A near-singular-but-usable covariance is the case that
+    # matters: it reaches `proposal.warnings` rather than staying behind.
+    carried = tuple(
+        d.message
+        for d in context.warnings
+        if d.code not in READING_ONLY_DIAGNOSTICS
+    )
+
+    def _refuse(status: OptimizationStatus, message: str) -> OptimizationProposal:
+        return refusal(
+            request.objective,
+            status,
+            message,
+            constraints=request.constraints,
+            portfolio_id=context.identity.portfolio_id,
+            portfolio_version_no=context.identity.version_no,
+            context_hash=context.context_hash(),
+            warnings=carried,
+        )
+
+    issues = validate(request)
+    for finding in refusals(issues):
+        status = (
+            OptimizationStatus.MISSING_EXPECTED_RETURNS
+            if finding.code == "expected_returns_required"
+            else OptimizationStatus.UNSUPPORTED_PORTFOLIO
+        )
+        return _refuse(status, finding.message)
+
+    if not context.usable:
+        return _refuse(
+            OptimizationStatus.RISK_UNAVAILABLE,
+            context.refusals[0].message
+            if context.refusals
+            else "This portfolio has no usable history.",
+        )
+
+    rate = request.risk_free_rate
+    if rate is None:
+        rate = context.risk_free.mean_annual_rate
+
+    # **A missing rate refuses here rather than becoming zero**, and the
+    # distinction is not cosmetic: `engine.optimize` hands the rate to
+    # `solver.maximum_sharpe`, so it shapes the tangency portfolio itself and
+    # not merely the ratio printed beside it. A book optimised against an
+    # assumed 0% where the convention is 4-5% is a different, more aggressive
+    # allocation, returned with status OK and nothing on it that a reader could
+    # tell apart from an answer.
+    #
+    # Only for an objective that consumes it. Minimum variance and risk parity
+    # are functions of the covariance alone; refusing those for want of a rate
+    # they never read would be a refusal with no subject.
+    if request.objective.needs_expected_returns and rate is None:
+        return _refuse(
+            OptimizationStatus.RISK_UNAVAILABLE,
+            "No risk-free curve is available for this analysis, and "
+            f"{request.objective.label} maximises a ratio of excess return to "
+            "volatility -- so a rate is an input to the answer and not only to "
+            "the figure reported beside it. Supply one, or choose an objective "
+            "that reads the covariance alone."
+            + (f" {context.risk_free.note}" if context.risk_free.note else ""),
+        )
+
+    proposal = engine.optimize(
+        context.state,
+        request.objective,
+        constraints=request.constraints,
+        expected=request.expected,
+        risk_free_rate=rate if rate is not None else 0.0,
+        portfolio_id=context.identity.portfolio_id,
+        portfolio_version_no=context.identity.version_no,
+    )
+
+    # Carried on the result rather than logged, so the ratio and the reason it
+    # may be doubted travel together. Only for an objective that reads the
+    # rate: warning a minimum-variance answer about a curve it never consulted
+    # is how a reader learns to skip warnings.
+    extra: tuple[str, ...] = ()
+    if (
+        proposal.is_ok
+        and request.objective.needs_expected_returns
+        and context.risk_free.note
+    ):
+        extra = extra + (context.risk_free.note,)
+    seen: set[str] = set()
+    merged: list[str] = []
+    for message in proposal.warnings + carried + extra:
+        if message and message not in seen:
+            seen.add(message)
+            merged.append(message)
+    return dataclasses.replace(
+        proposal,
+        context_hash=context.context_hash(),
+        warnings=tuple(merged),
+    )

@@ -4311,6 +4311,228 @@ Testing: `... pytest services/analytics/tests/test_fund_chart.py
 tests/test_risk_range.py -q` (~3 s, no DB), `... test_risk_range_api.py -q`
 (~60 s, needs DB), `... test_fund_detail_api.py -q` (~40 s, needs DB).
 
+## One analysis behind every Strategies figure (RC16 Part 1)
+
+Not a phase, and it moves no engine, formula, hash, window, convention or
+methodology. It adds no optimization objective and changes no screen. It is the
+foundation the expanded Strategies workstation is built on: **one context,
+assembled once per run, that every future optimizer and every future table and
+chart reads instead of assembling its own.**
+
+| Concern | File |
+|---|---|
+| **The context: one calendar, and what is missing from it** | `ramos/optimize/context.py` |
+| The request, and which parts of an ask each objective can honour | `ramos/optimize/request.py` |
+| Assembling it from the existing engines | `ramos/pipeline/optimize.py` — `build_context`, `propose_in_context` |
+| The Phase 2 analysis Phase 4 was already building | `ramos/pipeline/risk.py` — `RiskBundle.analysis` |
+| The calendar-month convention, over any column | `ramos/analytics/metrics.py` — `calendar_months_of` |
+
+### The rule that matters here
+
+**Every series on a context is indexed by `RiskState.days`.** The asset columns,
+the provided portfolio's own returns, the benchmark's returns and the risk-free
+series are all on that one vector, and `__post_init__` refuses a context whose
+parts are not. That is the whole point of the object.
+
+The failure it exists to prevent is not a wrong formula. It is *two right
+formulas over two quietly different samples* — a frontier built on one covariance
+beside a Sharpe table built on another, a growth chart starting a week after the
+drawdown table, a beta measured over a calendar the tracking error never saw.
+Each figure is defensible alone and the screen as a whole says nothing true.
+Fifteen objectives and several dozen tables is exactly the shape of feature that
+invites it.
+
+### It adds no engine, and the reuse is structural
+
+| | the canonical path, reused |
+|---|---|
+| Portfolio returns | Phase 2 `analytics.analyze` → `PortfolioSeries` |
+| Aligned asset matrix | `RiskState.columns`, which *is* `PortfolioSeries.asset_returns` |
+| Covariance | Phase 4 `pipeline.risk.build_state` |
+| Benchmark | the one `build_state` already resolved and ran through Phase 2 |
+| Risk-free | the stored curve Phase 2 discounts by, at the configured tenor |
+| Monthly | `analytics.metrics.calendar_months_of` |
+| Wealth path | `analytics.series.wealth_index` |
+
+**Nothing here was written twice, and two things that looked new turned out to
+exist.** A monthly aggregation was going to be the one genuinely new primitive
+until `calendar_months` was found; it is now *extracted* to
+`calendar_months_of(days, returns)` so a security's column, a benchmark's and a
+portfolio's are bucketed by the identical rule, and `calendar_months` delegates
+to it. And the `$10,000` growth index needed no calculator at all —
+`wealth_index(returns, start=)` has taken a starting balance since Phase 2.
+A second implementation of either is how a monthly table and a monthly chart come
+to disagree about which return belongs to March.
+
+**`build_state` now hands back the analysis it was already building.**
+`RiskBundle.analysis` is additive and defaulted; the call was always happening
+and the result was always being discarded, so a caller wanting the canonical
+return series had no choice but to run Phase 2 a second time over the same
+window. It is deliberately *that* analysis rather than
+`pipeline.analytics.analyze_version`'s: the two differ for a share-quantity book,
+because that one sets `wants_prices` from the construction mode and this one does
+not, and a consumer reading the series against this bundle's covariance wants the
+analysis the covariance came from.
+
+### The cutoff is enforced at the read, not by trimming afterwards
+
+`build_state(..., as_of=)` passes the date to `load_price_bars(end=)`, so bars
+after it are never fetched and nothing downstream — the window, the alignment,
+the covariance, the benchmark — can have seen them. The context re-checks it in
+`__post_init__` anyway, because a context is the thing a later part will point at
+when it claims a run was reproducible.
+
+**`None` is not the same statement as a cutoff of today.** One means "everything
+stored" and gives a different answer next week; the other is reproducible. The
+field records which was asked for.
+
+**It is deliberately not stamped into `RiskConventions`.** That type's
+`fingerprint` is the input to every stored Phase 4 `config_hash`, and adding a
+field would move every one of them for runs whose numbers had not changed. The
+window it produced is already recorded there as `window_end`.
+
+**Two honest limits, and the second was found in review after the first had
+been written down.** A back-adjusted vendor series encodes distributions after
+the bar it is stored against — that is what back-adjustment *is*, and it is a
+property of the stored data rather than something a cutoff introduces.
+
+And **a security's adjustment basis is not pinned to the cutoff.**
+`load_adjustment_bases` has no date predicate to give: it returns the newest
+classification, full stop. This codebase re-runs that classifier — policy
+2026.2 moved COST and AAPL — so a historical run made after a reclassification
+reads a basis that was not in force at its own cutoff, which can change every
+return in the window or quarantine a book that was analysable then. Pinning it
+needs a `computed_at` predicate on a Phase 0 loader every phase reads, plus a
+decision about comparing a timestamp to a date, and that is not a change to
+make inside a Strategies foundation.
+
+So the claim was narrowed to what is enforced. The diagnostic says *price
+observation*, not "nothing"; it no longer says "reproducible"; and
+`basis_not_pinned_to_cutoff` is a warning of its own. The first draft said
+"Nothing dated after {cutoff} was read, so this run is reproducible", which was
+a sentence that read as covering a thing it did not cover.
+
+### Missing is never zero, and every absence has a code
+
+A missing benchmark, a missing risk-free curve and a missing inflation series are
+each a `FamilyStatus` and a sentence, never an aligned series of zeros — which
+arrives looking exactly like a benchmark that went nowhere, a world with no
+interest rates, or a year in which prices did not move. `mean_annual_rate` is
+`None` rather than `0.0` for the same reason: zero is a rate somebody could mean.
+
+**And a missing rate refuses a maximum-Sharpe run rather than becoming zero.**
+Two reviewers found this independently and it was the worst defect in the pass.
+`engine.optimize` hands the rate to `solver.maximum_sharpe`, so it shapes the
+tangency portfolio itself and not merely the ratio printed beside it: a book
+optimised at an assumed 0% where the convention is four or five percent is a
+different, more aggressive allocation, returned with status OK. The warning
+attached to it said the figure had been *withheld rather than computed against
+an assumed rate of zero* — false in exactly the case that produced it. The
+refusal is scoped to objectives that actually read the rate; minimum variance
+and risk parity are functions of the covariance alone and are not refused for
+want of something they never consult.
+
+**A failure and an absence are different statuses here too.**
+`_benchmark_series` catches every exception and yields an empty series, so a
+genuine fault in the reference's own data used to read identically to a
+benchmark whose calendar does not cover the window — one of which an operator
+acts on and the other a reader does. `RiskBundle.benchmark_error` records why,
+the exception is still caught and still not propagated, and the two now get
+different sentences.
+
+**A caveat that lives only on the context is a caveat nobody sees.** The
+proposal is the object a screen renders, so it echoes every context warning
+that bears on a solve. `READING_ONLY_DIAGNOSTICS` is the exclusion list and is
+stated as an exclusion deliberately: a diagnostic added in a later part is
+carried unless somebody decides otherwise, which fails towards saying too much
+rather than towards silence.
+
+Warnings are `analytics.engine.Diagnostic` — `code`, `severity`, `message`,
+`tickers` — rather than prose, reusing the vocabulary the data-quality surface
+already styles. `critical` means the analysis cannot proceed, `warning` that it
+can but something is narrower than asked for, `info` is provenance.
+
+**A warning narrows a context; it does not blank one.** An unstable covariance
+means every mean-variance reading is withheld and the growth chart, the trailing
+returns and the monthly table are unaffected — so `usable` and `covariance_usable`
+are separate questions. Refusing the whole context for the matrix would blank
+eleven honest sections to protect one.
+
+### Inflation does not exist here, and saying so is the feature
+
+There is no consumer-price index, no deflator and no macro feed anywhere in this
+system. The only figure of that name is the rate a person types into a Phase 7
+goal projection, which is an assumption about their own plan. So the Portfolio
+Growth chart's Inflation Adjusted mode must be **refusable**, with a reason a
+screen can render: an inflation adjustment of zero is not a missing feature, it
+is a false claim.
+
+### Nothing forecasts a return, and Part 1 did not become the first thing that does
+
+`ExpectedReturnInputs` records what a caller supplied and the convention it is
+read under — **annual**, because `optimize.engine` compares these against an
+annualized covariance and an annual risk-free rate. Recorded rather than assumed,
+so nothing downstream multiplies by 252 or 12 a second time. Maximum Sharpe
+without a supplied vector is a refusal, not a trailing average quietly promoted
+to a forecast.
+
+**The covariance is handed out periodic.** `RiskState.covariance` is periodic,
+`RiskMatrix.annualize()` is idempotent, and `optimize.engine` calls it in the one
+place it always did — on the `RiskState`, which is what the context passes it.
+`annualized_covariance()` exists for a reader; nothing in the solve path uses it.
+
+### Support is declared, so an unsupported constraint refuses rather than vanishing
+
+Parts 2 to 4 bring a CVaR confidence level, a tracking-error ceiling, an Omega
+threshold, a drawdown limit. The failure to design against is the quiet one: a
+request carrying `max_tracking_error` reaching a minimum-variance solve that has
+never heard of it, solving happily, and returning a portfolio that satisfies a
+constraint the user believes was applied.
+
+So every objective states, for every constraint, whether it is a **bound** on the
+feasible set or a **check** applied to the answer — `leverage_cap` and
+`turnover_limit` are checks today, which is what `optimize.engine` actually does
+with them — and anything a request carries that no objective declares is refused
+by name. `CONSTRAINT_NAMES` is written out rather than reflected off the
+dataclass, so a field added to `Constraints` without a decision fails a test
+instead of defaulting to silence. The three shipped objectives declare **no**
+tuning parameters, which is the real state of the system rather than a stub.
+
+### A proposal is still a proposal
+
+Unchanged, and the reason `propose_in_context` exists rather than a new engine:
+the solve is `engine.optimize` on the same `RiskState` it has always taken. What
+the context adds is that the window, the benchmark and the risk-free convention
+were settled *before* the objective was chosen, so the Provided portfolio a
+screen draws beside the answer was measured over exactly the same history. A
+request naming a different version than the context was built for raises rather
+than quietly rerouting.
+
+`OptimizationProposal.context_hash` is additive and empty on the direct `propose`
+path, which predates contexts and is untouched. The existing minimum-variance,
+risk-parity and maximum-Sharpe answers are unchanged, asserted by running both
+paths over one book and comparing weight for weight.
+
+**No schema change.** Migration head stays at 018. Nothing here persists
+anything, and `$10,000` is a reporting normalization that is never written as a
+portfolio value.
+
+**No route, no permission, no screen.** Strategies is still `OPTIMIZER_RUN`,
+still member-tier, and an advisor still cannot reach it. `platform/` has zero
+diff.
+
+**One deliberate divergence, with an end date.** `propose` and
+`propose_in_context` differ in exactly one respect: with no stored curve, the
+old path substitutes zero and says so — behaviour the Strategies screen has
+shipped with and which Part 1 was told not to change — and the new path
+refuses. They read the curve through **one** function, so they cannot disagree
+about the fact of its absence, only about the consequence, and each states its
+own. `propose` is superseded once the screen moves onto the context in Part 2,
+and should be retired then rather than left as a permanent second entry point.
+
+Testing: `... pytest services/analytics/tests/test_optimization_context.py -q`
+(~2 s, no DB), `... test_optimization_context_api.py -q` (~60 s, needs DB).
+
 ---
 
 The roadmap is complete through Phase 9, and the cockpit, Stats and the client
