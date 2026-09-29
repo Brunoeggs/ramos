@@ -385,3 +385,264 @@ def test_an_ordinary_fund_is_not_handed_a_sentence_about_shorts():
     )
     assert "accounts for <strong>80.00%" in html
     assert "net of the negative" not in html
+
+
+# ====================================================== the categorical palette
+#
+# The ring drew one hue mixed toward the surface at eleven strengths, so the
+# largest holding and the smallest were the same colour at different dilutions.
+# Size is already printed on every legend row and again in the table; what a
+# reader could not do was carry an arc to its legend entry. These pin the
+# replacement and, as much as they pin anything, pin what it must NOT touch.
+
+
+def test_every_drawn_slice_wears_its_own_declared_hue():
+    """Ten constituents, ten different tokens -- not ten strengths of one."""
+    tones = [charts._ring_tone(i, 10, False) for i in range(10)]
+    assert tones == [f"var(--fund-{n})" for n in range(1, 11)]
+    assert len(set(tones)) == 10, "a repeated hue says two holdings are one"
+    assert not any("color-mix" in t for t in tones), "that is the old ramp"
+
+
+def test_the_remainder_is_a_neutral_and_never_the_eleventh_hue():
+    """`Other` is a bag of holdings, not the smallest one."""
+    other = charts._ring_tone(10, 11, True)
+    assert "var(--ink-2)" in other
+    assert "--fund-" not in other
+
+
+def test_a_slot_past_the_palette_folds_rather_than_cycling():
+    """A repeated hue asserts that two unrelated holdings are the same one.
+
+    Unreachable today -- `funds.TOP_HOLDINGS` is ten -- which is exactly why it
+    is worth pinning: raising the cap must fold, not wrap around to `--fund-1`.
+    """
+    beyond = charts._ring_tone(charts.FUND_SLOTS, 12, False)
+    assert beyond == charts._ring_tone(0, 12, True)
+    assert "--fund-" not in beyond
+
+
+def test_a_holding_keeps_its_colour_when_the_slice_count_changes():
+    """Colour follows the entity, never the count of its neighbours.
+
+    The ramp read `total`, so publishing one more constituent repainted every
+    arc behind it. A reader comparing two funds -- or one fund before and after
+    a rebalance -- was comparing colours that meant different things.
+    """
+    for index in range(charts.FUND_SLOTS):
+        assert charts._ring_tone(index, 10, False) == charts._ring_tone(
+            index, 4, False
+        ), index
+    assert "total" not in inspect.getsource(charts._ring_tone).split('"""')[2]
+
+
+def _theme_scopes():
+    """tokens.css sliced into the three scopes that actually style a reader.
+
+    Counting occurrences across the whole file cannot do this job, and the
+    first version of these tests proved it: the block was pasted TWICE into
+    the @media scope and left out of :root[data-theme="dark"] entirely, and a
+    `count(...) == 3` assertion passed on that. Three occurrences, two scopes,
+    every arc resolving to nothing for a reader who used the in-app toggle.
+    """
+    from pathlib import Path
+
+    text = (
+        Path(charts.__file__).parent / "static" / "css" / "tokens.css"
+    ).read_text(encoding="utf-8")
+    # Both scope markers must be UNIQUE, because test_frontend.py's own
+    # test_both_themes_define_every_token locates the same three blocks with
+    # `css.index(...)` on these strings. A comment that merely QUOTES one
+    # moves that index into the wrong block and empties a whole scope -- which
+    # is not hypothetical: a comment added here saying which rule serves the
+    # in-app toggle broke that test by naming the selector.
+    for marker in ("@media (prefers-color-scheme: dark)", ':root[data-theme="dark"]'):
+        assert text.count(marker) == 1, (
+            f"{marker!r} appears {text.count(marker)} times; scope detection "
+            "here and in test_frontend.py locates blocks by it"
+        )
+    media = text.index("@media (prefers-color-scheme: dark)")
+    toggle = text.index(':root[data-theme="dark"] {')
+    assert media < toggle, "the file's scope order changed; re-read this test"
+    return {
+        "light": text[text.index(":root {") : media],
+        "os-dark": text[media:toggle],
+        "toggle-dark": text[toggle:],
+    }
+
+
+def test_the_palette_is_declared_in_every_theme_scope():
+    """A token missing from one scope is a chart with no colour in it.
+
+    Not a contrast problem -- `var(--fund-3)` that resolves to nothing is an
+    invalid value, so the arc and its legend swatch lose their fill entirely.
+    And `test_both_themes_define_every_token` does NOT cover this family: its
+    token list is a literal naming no --fund-*, --series-* or --corr-*. So
+    this is the only thing checking it.
+    """
+    for name, body in _theme_scopes().items():
+        for n in range(1, charts.FUND_SLOTS + 1):
+            assert body.count(f"--fund-{n}:") == 1, (
+                f"--fund-{n} appears {body.count(f'--fund-{n}:')} times in the "
+                f"{name} scope; expected exactly once"
+            )
+
+
+def test_the_dark_steps_are_selected_and_not_an_automatic_flip():
+    """The two dark scopes must agree, and differ from light somewhere.
+
+    They are separate CSS rules serving the same reader in two ways -- OS
+    preference and in-app toggle -- so a hue that differs between them is a
+    chart that changes colour when somebody flips a switch.
+    """
+    scopes = _theme_scopes()
+    differing = []
+    for n in range(1, charts.FUND_SLOTS + 1):
+        found = {
+            name: re.findall(rf"--fund-{n}:\s*(#[0-9a-f]{{6}})", body)
+            for name, body in scopes.items()
+        }
+        assert all(len(v) == 1 for v in found.values()), (n, found)
+        light = found["light"][0]
+        assert found["os-dark"][0] == found["toggle-dark"][0], (
+            f"--fund-{n} differs between the two dark scopes"
+        )
+        if found["os-dark"][0] != light:
+            differing.append(n)
+    assert differing, "no dark step was chosen -- this is a flip, not a palette"
+
+
+def test_the_strategies_ring_is_untouched_by_the_fund_palette():
+    """A slice carrying its own tone still wins, which is the whole seam.
+
+    Part 2's allocation rings colour by ENTITY across two portfolios, decided
+    once from both so a holding keeps its hue when optimisation reorders it.
+    That set is eight and is a different question from a fund's ten. This
+    change was scoped to the fallback and must stay there.
+    """
+
+    class Carries:
+        is_other = False
+        tone = "var(--series-3)"
+
+    assert charts._tone_of(Carries(), 0, 9) == "var(--series-3)"
+
+    class Bare:
+        is_other = False
+
+    assert charts._tone_of(Bare(), 0, 9) == "var(--fund-1)"
+
+
+# ============================================ the remainder, at the widest case
+#
+# Ten named holdings plus `Other` is the most the ring ever draws, and it is
+# the case where a categorical palette is likeliest to be stretched into an
+# eleventh hue. These pin that it is not.
+
+
+def _oklab(hexv):
+    def lin(c):
+        c /= 255.0
+        return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+    r, g, b = (lin(int(hexv[i : i + 2], 16)) for i in (1, 3, 5))
+    import math
+
+    l = math.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b)
+    m = math.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b)
+    s = math.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b)
+    return (
+        0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+        1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+        0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s,
+    )
+
+
+def _chroma(hexv):
+    import math
+
+    _, a, b = _oklab(hexv)
+    return math.hypot(a, b)
+
+
+def _widest():
+    """Thirteen constituents, so the ring folds into ten named plus `Other`."""
+    return etf.allocation_slices(
+        rows(0.20, 0.12, 0.10, 0.09, 0.08, 0.07, 0.06, 0.05, 0.04, 0.03, 0.02, 0.015, 0.01),
+        limit=10,
+    )
+
+
+def test_the_widest_ring_is_ten_named_holdings_and_one_remainder():
+    allocation = _widest()
+    assert len(allocation.slices) == 11
+    assert [s.is_other for s in allocation.slices] == [False] * 10 + [True]
+    assert allocation.slices[-1].label == "Other"
+
+
+def test_the_remainder_never_wears_a_named_holdings_colour():
+    """`Other` is a bag of holdings, so it must not borrow one's identity."""
+    allocation = _widest()
+    html = charts.donut_chart(allocation, label="x")
+    arcs = re.findall(r'ring-arc[^>]*--ring-tone:([^;"]+)', html)
+
+    assert len(arcs) == 11
+    assert len(set(arcs)) == 11, "two slices share a colour"
+    assert sum(1 for t in arcs if t.startswith("var(--fund-")) == 10
+    assert not arcs[-1].startswith("var(--fund-")
+    assert "--ink-2" in arcs[-1]
+
+
+def test_the_ring_and_its_legend_cannot_disagree_about_a_colour():
+    """Both read `_tone_of` with the same index, so this holds by construction.
+
+    Pinned anyway: they are two separate loops over the same list, and the
+    legend is the accessible reading of an aria-hidden figure. A swatch that
+    named a different slice than its arc would be worse than no swatch.
+    """
+    html = charts.donut_chart(_widest(), label="x")
+    arcs = re.findall(r'ring-arc[^>]*--ring-tone:([^;"]+)', html)
+    swatches = re.findall(r'ring-swatch" style="--ring-tone:([^;"]+)', html)
+    assert arcs == swatches
+
+
+def test_the_remainder_is_achromatic_where_every_named_hue_is_not():
+    """The distinction a reader actually uses: grey against ten saturated hues.
+
+    Measured rather than asserted, in both themes. `Other` mixes --ink-2 34%
+    into the surface, which lands at chroma 0.008 light and 0.017 dark, while
+    the least saturated named hue is 0.126 -- an order of magnitude apart. Its
+    OKLab distance to the nearest named hue is 14.5 and 16.9, above the >=8
+    the named hues are held to among themselves.
+    """
+    scopes = _theme_scopes()
+    for name, body in (("light", scopes["light"]), ("dark", scopes["toggle-dark"])):
+        hues = [
+            re.search(rf"--fund-{n}:\s*(#[0-9a-f]{{6}})", body).group(1)
+            for n in range(1, charts.FUND_SLOTS + 1)
+        ]
+        assert min(_chroma(h) for h in hues) > 0.10, name
+
+        ink2 = re.search(r"--ink-2:\s*(#[0-9A-Fa-f]{6})", body).group(1)
+        surface = re.search(r"--surface:\s*(#[0-9A-Fa-f]{6})", body).group(1)
+        # color-mix(in oklab, var(--ink-2) 34%, var(--surface))
+        mixed = tuple(
+            0.34 * a + 0.66 * b for a, b in zip(_oklab(ink2), _oklab(surface))
+        )
+        import math
+
+        assert math.hypot(mixed[1], mixed[2]) < 0.05, (
+            f"{name}: the remainder is not achromatic, so it reads as an "
+            "eleventh category"
+        )
+
+
+def test_folding_into_the_remainder_changes_no_weight():
+    """Presentation only: top-n plus `Other` still totals the snapshot."""
+    holdings = rows(
+        0.20, 0.12, 0.10, 0.09, 0.08, 0.07, 0.06, 0.05, 0.04, 0.03, 0.02, 0.015, 0.01
+    )
+    allocation = etf.allocation_slices(holdings, limit=10)
+    assert sum(s.weight for s in allocation.slices) == pytest.approx(
+        etf.audit_weights(holdings).total
+    )

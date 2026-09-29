@@ -923,3 +923,142 @@ def test_no_ticker_and_no_model_name_is_written_into_the_advisor_source():
             )
         for name in ("MODEL 1", "MODEL 2", "MODEL 3", "MODEL 4", "MODEL 5"):
             assert name not in code, f"{module.__name__} names {name}"
+
+
+# ============================================ naming the holding that blocks income
+#
+# Four figures -- Estimated Annual Income, Estimated Monthly Income, Average
+# Dividend Yield and Net Distribution (Monthly) -- went blank together on real
+# models and the sheet said only that a weighted total is refused when any
+# holding is missing its figure. True, and unactionable: an advisor could not
+# tell whether the book was wrong, the data was late, or Ramos was broken.
+#
+# THE RULE IS UNCHANGED. These pin that first, because the tempting fix is to
+# total the holdings that do have income, and a partial sum of a client's
+# income is a confident understatement of it.
+
+
+def test_naming_the_blocker_does_not_change_a_single_figure():
+    """The whole change must be invisible to the arithmetic."""
+    covered = _sheet([_full("AAA"), _full("BBB"), _full("CCC")]).summary
+
+    assert covered.income_blocked_by == ()
+    assert covered.estimated_annual_income is not None
+
+    blocked = _sheet(
+        [_full("AAA"), _full("BBB", annual_yield=None), _full("CCC")]
+    ).summary
+    # Still absent, not the covered part -- and absent all the way down.
+    assert blocked.estimated_annual_income is None
+    assert blocked.estimated_monthly_income is None
+    assert blocked.average_dividend_yield is None
+    assert blocked.net_distribution_monthly is None
+
+
+def test_every_blocking_holding_is_named_not_only_the_first():
+    """The loop used to stop at the first gap.
+
+    Stopping was right for the arithmetic -- the answer is settled the moment
+    one row is absent -- and it meant the screen could name one holding while
+    three others were equally responsible, which reads as a single fixable
+    problem.
+    """
+    summary = _sheet(
+        [
+            _full("AAA"),
+            _full("BBB", annual_yield=None),
+            _full("CCC"),
+            _full("DDD", annual_yield=None),
+        ]
+    ).summary
+    assert summary.income_blocked_by == ("BBB", "DDD")
+
+
+def test_a_measured_zero_yield_blocks_nothing_and_is_still_a_total():
+    """A non-payer is a measurement, and this must not turn it into a gap.
+
+    `pipeline.transition.income_summary` books an explicit `has_dividend =
+    False` as `(0.0, 0)` precisely so a non-payer reads as zero rather than as
+    an absence. If naming blockers ever caught one, the fix would have
+    reintroduced the very confusion it exists to prevent.
+    """
+    summary = _sheet(
+        [_full("AAA", annual_yield=0.0), _full("BBB", annual_yield=0.0)]
+    ).summary
+    assert summary.income_blocked_by == ()
+    assert summary.estimated_annual_income == pytest.approx(0.0)
+    assert summary.average_dividend_yield == pytest.approx(0.0)
+
+
+def test_an_empty_book_has_no_blockers_and_no_total():
+    """Empty is not "nothing blocked" -- a reader must check the figure."""
+    summary = _sheet([]).summary
+    assert summary.income_blocked_by == ()
+    assert summary.estimated_annual_income is None
+
+
+def test_the_reason_on_the_screen_names_the_holding():
+    """The sentence an advisor actually reads."""
+    from ramos.api import advisor as advisor_ui
+
+    html = advisor_ui._summary(
+        _sheet([_full("AAA"), _full("ZZZ", annual_yield=None)])
+    )
+    assert "ZZZ" in html
+    assert "no income figure Ramos can quote" in html
+    # and the rule it always gave is still there
+    assert "absent rather" in html
+
+
+def test_a_long_list_of_blockers_is_capped_and_counted():
+    """Eight, then a count -- the convention refusals here already use.
+
+    A sentence running to twenty tickers is one nobody reads beside a client,
+    and truncating without saying so would under-report the problem.
+    """
+    from ramos.api import advisor as advisor_ui
+
+    holdings = [_full(f"T{i:02d}", annual_yield=None) for i in range(11)]
+    html = advisor_ui._summary(_sheet(holdings))
+    assert "T00" in html and "T07" in html
+    assert "T08" not in html
+    assert "and 3 more" in html
+
+
+def test_an_unresolvable_investment_amount_blames_no_holding():
+    """A weight model has no NAV, and that is not the holdings' fault.
+
+    `market_value(nav, allocation)` returns None for EVERY row when the amount
+    is unresolvable, so the income that descends from it does too. The obvious
+    implementation therefore fills the blocker list with the entire book and
+    the screen blames every holding by name -- specific, actionable and false
+    -- for a fact about the investment amount. Found in review; the first
+    version did exactly this while its own docstring claimed it did not.
+    """
+    summary = _sheet([_full("AAA"), _full("BBB"), _full("CCC")], nav=None).summary
+
+    assert summary.investment_amount is None
+    assert summary.estimated_annual_income is None
+    # every holding's own yield is present and fine
+    assert summary.income_blocked_by == ()
+
+
+def test_the_screen_states_the_rule_alone_when_no_holding_is_at_fault():
+    """With nothing blocked, `income_gap` falls through to the figure's own
+    sentence rather than inventing a list of culprits."""
+    from ramos.api import advisor as advisor_ui
+
+    html = advisor_ui._summary(
+        _sheet([_full("AAA"), _full("BBB")], nav=None)
+    )
+    assert "no income figure Ramos can quote" not in html
+    # the rule itself is still stated
+    assert "absent rather" in html
+
+
+def test_a_real_per_holding_gap_is_still_named_when_the_amount_resolves():
+    """The counter-case, so the fix above cannot be over-applied."""
+    summary = _sheet(
+        [_full("AAA"), _full("ZZZ", annual_yield=None)], nav=250_000.0
+    ).summary
+    assert summary.income_blocked_by == ("ZZZ",)

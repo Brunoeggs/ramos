@@ -653,6 +653,17 @@ class Summary:
     estimated_annual_income: float | None = None
     estimated_monthly_income: float | None = None
     average_dividend_yield: float | None = None
+    #: The holdings whose OWN projected income is absent, in the order the
+    #: sheet lists them. Carried so the screen can say which holding rather
+    #: than only which rule; it changes no figure on the sheet.
+    #:
+    #: EMPTY IS NOT "NOTHING IS WRONG". It is empty in two other states, and
+    #: a reader must check the figure rather than this field's length: a book
+    #: with no rows has no blockers and no total, and a book whose NAV cannot
+    #: be resolved has no total while every holding's own data is fine. The
+    #: second is the one worth stating, because the obvious implementation
+    #: fills this with every ticker in the book and blames them all.
+    income_blocked_by: tuple[str, ...] = ()
 
     #: The annual rate in force for this rendering, as a fraction. Always
     #: present -- `Scenario` resolves a default -- because a fee line with no
@@ -735,12 +746,42 @@ def summary_for(
     # The income total is the sum of the column the reader can see, not a
     # second derivation of it -- so a row showing a gap is a row that makes
     # the total a gap, visibly, rather than one quietly dropped from it.
+    # NAMING THE BLOCKERS DOES NOT CHANGE THE TOTAL. The rule is unchanged and
+    # deliberate -- one holding with no projected income makes the total
+    # absent rather than smaller, because a partial sum of a client's income
+    # is a confident understatement of it. What was missing is WHICH holding,
+    # and an absence a reader cannot act on is most of the way to no absence
+    # at all: four blank figures and a rule is indistinguishable from four
+    # blank figures and a fault.
+    #
+    # So the loop no longer stops at the first gap. Stopping was correct for
+    # the arithmetic -- the answer is settled the moment one row is absent --
+    # and it meant the screen could name one holding while three others were
+    # equally responsible, which reads as a single fixable problem.
+    # AND A HOLDING IS NAMED ONLY WHEN THE HOLDING IS THE CAUSE. This was
+    # wrong in the first version and wrong in the way that matters: a weight
+    # model genuinely has no NAV, `market_value(nav, allocation)` returns
+    # `None` for EVERY row when the amount is unresolvable, and so does the
+    # income that descends from it. Naming the blockers then listed the entire
+    # book -- "AAA, BBB, CCC and 4 more have no income figure" -- about
+    # holdings whose own yields and weights were all present, for a fact about
+    # the investment amount. That is a worse sentence than the generic one it
+    # replaced, because it is specific, it is actionable, and it is false.
+    #
+    # So the book-level cause is checked once, outside the loop, and when it
+    # is the reason no holding is named at all. The figure's own sentence then
+    # stands unqualified, which is what `income_gap` falls through to.
     income: float | None = 0.0
+    blocked: list[str] = []
+    nav_known = _finite(nav) is not None
     for row in rows:
         if row.projected_annual_income is None:
             income = None
-            break
-        income += row.projected_annual_income
+            if nav_known:
+                blocked.append(row.ticker)
+            continue
+        if income is not None:
+            income += row.projected_annual_income
     if not rows:
         income = None
 
@@ -759,6 +800,7 @@ def summary_for(
         estimated_annual_income=income,
         estimated_monthly_income=monthly,
         average_dividend_yield=average_yield,
+        income_blocked_by=tuple(blocked),
         advisor_fee_rate=plan.fee,
         advisor_fee_annual=fee_annual(nav, plan.fee),
         advisor_fee_monthly=fee_monthly(nav, plan.fee),

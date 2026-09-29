@@ -4780,6 +4780,122 @@ whose only target was the width of their own words.
 Testing: `... pytest services/analytics/tests/test_strategies.py -q` (~3 s, no
 DB), `... test_strategies_api.py -q` (~40 s, needs DB).
 
+## Fund colours, and an absence that names its cause (RC16 corrective)
+
+Not a phase, and smaller than one: two presentation corrections on top of RC16
+Part 2. **No engine, formula, hash, window, convention or methodology moved**,
+migration head stays at 018, and no route or permission changed.
+
+| Concern | File |
+|---|---|
+| **The fund ring's categorical palette** | `ramos/api/charts.py` — `_ring_tone`, `FUND_SLOTS` |
+| The ten hues, per theme, and the evidence | `api/static/css/tokens.css` — `--fund-1..10` |
+| **Which holdings blocked the income total** | `ramos/advisor/modelsheet.py` — `summary_for` |
+| The sentence an advisor reads | `ramos/api/advisor.py` — `income_gap` |
+
+### The ring is a set, not a scale
+
+The fund composition ring drew one hue mixed toward the surface at eleven
+decreasing strengths. That encodes **magnitude**, and a fund's constituents are
+a categorical set whose only ordering -- size -- is already printed on every
+legend row and again in the holdings table. Two holdings a few rows apart were
+one shade apart, which does not survive the trip from an arc to its legend
+entry, and that trip is the only thing the ring is for.
+
+Ten declared hues now, with **dark steps selected rather than flipped** (six of
+the ten differ from their light value). On the adjacent pairlist both themes
+clear every check: worst CVD dE 19.2 light and 18.6 dark, normal-vision 29.2
+and 27.5.
+
+**Two limits are written into `tokens.css` rather than left out.** Across ALL
+pairs the worst CVD dE is 6.5 and 6.1 -- the 6-8 floor band -- and three steps
+per theme sit below 3:1 against the surface, named with their ratios. Both are
+permitted only because every arc is also a labelled legend row carrying its own
+percentage and the holdings table repeats all of it with no colour at all.
+
+**The floor is a search result and is phrased as one.** Annealing over an OKLCH
+pool against these two surfaces, scored on all pairs under Machado protan and
+deutan, found 9.6 at eight categories, 8.9 at nine and 7.4 at ten. One anneal
+per size, not an enumeration: the claim is that ten hues clearing 8 were not
+found, **not** that none exist. And the maximising palette was deliberately not
+shipped -- it came back muted and blue-heavy, which is worse for the large
+majority of readers -- so the ten maximise normal-vision separation subject to
+a 6.0 CVD floor. That tradeoff is the decision, not a hidden limit.
+
+**`Other` is a bag of holdings and never an eleventh hue.** It takes a neutral
+mix of `--ink-2`, measured at chroma 0.008 light and 0.017 dark where the least
+saturated named hue is 0.126, and its distance to the nearest named hue is 14.5
+and 16.9. The arc and its legend swatch both come from `_tone_of` at the same
+index, so they cannot name different slices. Folding changes no weight: top-n
+plus `Other` still totals the snapshot.
+
+**Strategies is untouched.** Its slices carry their own `.tone`, which
+`_tone_of` honours before falling through, and a test pins that seam.
+
+### An absence that states the rule is not an absence a reader can act on
+
+The advisor sheet's four income figures went blank together and said only that a
+weighted total is refused when any holding is missing its figure. True, and
+unactionable: four blanks and a rule is indistinguishable from four blanks and a
+fault. They now name the holdings, capped at eight with the remainder counted.
+
+**No income mathematics defect was proven, and none was changed.** The
+all-or-nothing completeness rule is intentional and pinned -- a partial sum of a
+client's income is a confident understatement of it -- and
+`pipeline.transition.income_summary` correctly books an explicit
+`has_dividend IS FALSE` as a measured `0.0` on the export path, so a non-payer
+is a zero rather than a gap. This pass improves the causal diagnostic and
+enumerates the gaps. It manufactures no partial figure and **repairs no
+production model**.
+
+**A holding is named only when the holding is the cause**, and getting that
+wrong was the worst defect in the pass. `market_value(nav, allocation)` returns
+`None` for every row when the NAV is unresolvable -- a weight model genuinely
+has none -- so the obvious implementation filled the list with the entire book
+and blamed holdings whose own yields were all present, for a fact about the
+investment amount. Specific, actionable and false is worse than generic and
+true. The book-level cause is checked once, outside the loop.
+
+### Recorded rather than fixed
+
+- **The three weighted metrics still state the rule rather than the cause.**
+  Prior-year return, YTD return and beta go through the shared
+  `modelsheet.weighted`, which returns a bare `float | None`, so naming their
+  blocking holdings is a wider change than this pass. The diagnostic-quality
+  limitation is unchanged for those three and is deliberate scope, not an
+  oversight.
+- **`test_frontend.py` locates CSS scopes with `css.index(selector)`**, so a
+  comment that merely QUOTES `:root[data-theme="dark"]` moves that index into
+  the wrong block and empties a whole scope. Not hypothetical -- a comment added
+  in this pass did exactly that, reporting 25 tokens missing. Test-infrastructure
+  debt. `test_fund_chart.py` asserts both scope markers appear exactly once,
+  which guards the existing test from the outside without rewriting it.
+
+### The lesson worth keeping, and its boundary
+
+Two of this pass's own guards were **vacuous and passed**. `count("--fund-N:")
+== 3` was satisfied by one declaration in light, two in the `@media` block and
+**none** in the toggle scope -- certifying a palette that resolved to nothing
+for a reader who used the in-app theme switch. And a docstring claimed the
+NAV case was avoided while the code produced it.
+
+So: **for a material financial, safety or UI invariant, demonstrate the test
+against a counterexample.** Reintroduce the defect, watch the test fail, restore
+the implementation. A test that has never failed has not been shown to test
+anything.
+
+**This is not a requirement to mutation-test every implementation detail**, and
+applying it that way would be a waste. It earns its cost on invariants of this
+shape: missing data silently becoming a zero or a default; a malformed
+constraint silently changing the requested solve; an objective dispatched
+wrongly; a holdings representation that is incomplete; a financial value absent
+from the accessible alternative; double annualization; an infeasible constraint
+reported as a success; a dependency gate that does not gate; and a provenance or
+assumption report that is materially false.
+
+Testing: `... pytest services/analytics/tests/test_fund_chart.py
+tests/test_advisor_model_sheet.py -q` (~4 s, no DB).
+
 ---
 
 The roadmap is complete through Phase 9, and the cockpit, Stats and the client

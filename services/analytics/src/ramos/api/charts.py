@@ -541,25 +541,37 @@ RING_CENTRE = RING_SIZE / 2.0
 RING_RADIUS = 92.0
 RING_THICKNESS = 34.0
 
-#: A hairline of background between neighbouring arcs, so two adjacent shades
-#: of one hue still read as two slices. Degrees, taken off the end of each arc.
+#: A hairline of background between neighbouring arcs, so two arcs read as two
+#: slices rather than one shape that changed colour. Degrees, taken off the end
+#: of each arc. It is also the separator the palette's own validation assumes:
+#: adjacent fills are checked as adjacent, and touching fills of similar
+#: lightness are what that check exists to catch.
 RING_GAP_DEGREES = 1.0
 
 #: A slice thinner than this cannot carry a gap without inverting -- its end
 #: would precede its start -- so it is drawn gapless rather than backwards.
 RING_MIN_GAP_ARC = 2.5
 
-#: The sequential ramp, strongest first. A SINGLE HUE, mixed toward the
-#: surface in decreasing strength, rather than a categorical palette.
+#: WHY THIS IS A CATEGORICAL PALETTE AND NOT THE SEQUENTIAL RAMP IT WAS.
 #:
-#: The reason is that these slices are ALREADY ORDERED, largest to smallest,
-#: and a sequential ramp encodes that same ordering a second time: the ring
-#: darkens toward the holding that matters most. A categorical palette would
-#: encode nothing -- eleven unrelated hues asserting eleven unrelated
-#: categories, which is both the rainbow this was asked not to be and a claim
-#: about the data that is false, since the slices differ only in size.
-RING_STRONGEST = 88.0
-RING_FAINTEST = 26.0
+#: The ramp was one hue mixed toward the surface in decreasing strength, and
+#: the argument for it was that these slices are ALREADY ORDERED, largest to
+#: smallest, so a ramp encodes that ordering a second time. That is true, and
+#: it is the wrong thing to encode twice. Size is printed as a percentage on
+#: every legend row and again in the holdings table; what a reader cannot do
+#: without is tell WHICH ARC IS WHICH, and two holdings a few rows apart were
+#: one shade apart -- a difference that does not survive the trip from the
+#: ring to the legend, which is the only trip that matters here.
+#:
+#: The other half of the old argument was that eleven unrelated hues assert
+#: eleven unrelated categories. A fund's constituents ARE unrelated
+#: categories: they share nothing but membership, and the ring is a set, not
+#: a scale. The rainbow this was asked not to be is an unvalidated one.
+#: How many declared categorical hues the fund ring has. Ten, because a fund
+#: publishes its top ten constituents and `funds.TOP_HOLDINGS` asks for that
+#: many. An eleventh slice is the remainder and wears a neutral, never a
+#: generated hue -- a palette has as many colours as were validated for it.
+FUND_SLOTS = 10
 
 
 def _ring_point(radius: float, degrees: float) -> tuple[float, float]:
@@ -588,22 +600,36 @@ def _ring_arc(start: float, end: float) -> str:
 
 
 def _ring_tone(index: int, total: int, is_other: bool) -> str:
-    """One slice's fill, as a `color-mix` against the surface.
+    """One slice's fill: a declared categorical hue, or the remainder's neutral.
 
-    Inline rather than a token, exactly as the advisor sheet's section tints
-    are: a custom property has to be declared in `:root` and in both dark
-    blocks, and `test_both_themes_define_every_token` rightly fails one that is
-    not. A ramp of eleven would be eleven such declarations, three times over.
+    A TOKEN PER SLOT, WHERE THIS USED TO BE ONE MIX OF THE ACCENT. The ramp it
+    replaces was a single hue at eleven strengths, so the largest holding and
+    the smallest were the same colour at different dilutions. That is a
+    sequential encoding -- it says *more* and *less* -- and a fund's
+    constituents are a categorical set whose only order is the size already
+    printed beside every one of them. Two holdings four rows apart were a
+    shade apart, which is not a distinction a reader can carry to a legend.
+
+    Tokens rather than `color-mix`, reversing what this docstring used to
+    argue. The objection was sound for what it described: a mix of one accent
+    is *derivable*, so it needed no declaration in three theme scopes. These
+    are ten chosen hues whose dark steps are selected rather than flipped, so
+    there is nothing to derive them from -- `tokens.css` carries the
+    validation evidence and the limit.
+
+    `total` is deliberately unread. The slot is the slice's own position, so a
+    holding keeps its colour when the fund publishes one more constituent:
+    colour follows the entity, never the count of its neighbours.
     """
-    if is_other:
-        # Never a step on the ramp. `Other` is not the smallest holding, it is
-        # a different kind of thing -- a bag of them -- and giving it the
-        # faintest shade of the same hue would file it as the eleventh
-        # constituent. A neutral says it is a remainder.
+    if is_other or index >= FUND_SLOTS:
+        # Never a generated hue. `Other` is not the smallest holding, it is a
+        # different kind of thing -- a bag of them -- and a step of the same
+        # palette would file it as the eleventh constituent. A neutral says it
+        # is a remainder. An index past the last declared slot folds here for
+        # the same reason rather than cycling: a repeated hue asserts that two
+        # unrelated holdings are the same one.
         return "color-mix(in oklab, var(--ink-2) 34%, var(--surface))"
-    span = max(1, total - 1)
-    strength = RING_STRONGEST - (RING_STRONGEST - RING_FAINTEST) * (index / span)
-    return f"color-mix(in oklab, var(--accent) {strength:.1f}%, var(--surface))"
+    return f"var(--fund-{index + 1})"
 
 
 def _tone_of(piece: Any, index: int, total: int) -> str:

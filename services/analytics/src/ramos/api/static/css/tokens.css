@@ -108,6 +108,65 @@
   --series-6: #008300;
   --series-7: #4a3aa7;
   --series-8: #e34948;
+  
+  /* A fund's composition, by constituent. A SEPARATE SET FROM --series-*,
+     because these answer a different question: --series-* names a holding
+     across two portfolios being compared, and eight slots is the whole of
+     that job. A fund publishes its top ten, so this one needs ten.
+  
+     Tokens rather than the color-mix ramp they replace, and that is the
+     reason the ramp existed: a mix of one accent is derivable, so it needed
+     no declaration. These are ten chosen hues whose dark steps are SELECTED
+     rather than flipped -- six differ from their light value -- so there is
+     nothing to derive them from. DECLARED IN ALL THREE SCOPES, and the one
+     that is easy to miss is this one: an OS-dark reader is served by the
+     @media block and a reader who used the in-app toggle is served by
+     the explicit data-theme rule below. Shipped once with the block
+     pasted twice into @media and absent from that rule, where every
+     arc then resolved
+     to nothing at all. test_both_themes_define_every_token does NOT cover
+     this family -- its token list is a literal that names no --fund-*,
+     --series-* or --corr-* -- so test_fund_chart.py slices this file into
+     its three scopes and checks each by name.
+  
+     Validated with the dataviz validator against this application's own
+     surfaces. On the adjacent pairlist both themes pass every check
+     (worst CVD dE 19.2 light, 18.6 dark; normal-vision 29.2 and 27.5).
+     ACROSS ALL PAIRS the worst CVD dE is 6.5 light and 6.1 dark, which is
+     the 6-8 floor band. And three steps per theme sit below 3:1 against
+     the chart surface -- light #14c466 2.30, #13b3ef 2.41, #ee8710 2.59;
+     dark #980bcf 2.79, #b50a87 2.86, #2f48fd 2.95. BOTH of those are
+     permitted only because every arc is also a labelled legend row
+     carrying its own percentage and the holdings table below repeats all
+     of it with no colour at all.
+  
+     THAT FLOOR IS A SEARCH RESULT AND NOT A PROOF. Simulated annealing
+     over an OKLCH pool -- hue every 4 to 6 degrees, five or six lightness
+     steps inside each theme's own band, chroma just inside gamut and above
+     the 0.1 floor -- scored on ALL pairs under the Machado protan and
+     deutan transforms in OKLab, against these two surfaces. The best
+     separation FOUND was 9.6 at eight categories, 8.9 at nine and 7.4 at
+     ten. One anneal per size, not an exhaustive enumeration: a wider pool,
+     a different metric or a longer search may do better. What is claimed is
+     that ten hues clearing 8 were not found here, not that none exist.
+  
+     And the palette that MAXIMISED that score was deliberately not
+     shipped. It came back muted and blue-heavy -- the opposite of the
+     bright, distinctive set this was asked for, and worse for the readers
+     who are the large majority. These ten maximise normal-vision
+     separation subject to a 6.0 CVD floor instead, which is the tradeoff
+     being made rather than a limit being hidden. Remove the legend or the
+     table and this palette stops being compliant. */
+  --fund-1: #980bcf;
+  --fund-2: #14c466;
+  --fund-3: #aa70fd;
+  --fund-4: #5a7406;
+  --fund-5: #fe16be;
+  --fund-6: #ee8710;
+  --fund-7: #13b3ef;
+  --fund-8: #dd0d2c;
+  --fund-9: #2f48fd;
+  --fund-10: #b50a87;
 
   /* The correlation ramp. Diverging, and deliberately not --pos/--neg: a
      negative correlation is not "bad", and this codebase already reverted an
@@ -293,6 +352,65 @@
     --series-6: #008300;
     --series-7: #9085e9;
     --series-8: #e66767;
+    
+    /* A fund's composition, by constituent. A SEPARATE SET FROM --series-*,
+       because these answer a different question: --series-* names a holding
+       across two portfolios being compared, and eight slots is the whole of
+       that job. A fund publishes its top ten, so this one needs ten.
+    
+       Tokens rather than the color-mix ramp they replace, and that is the
+       reason the ramp existed: a mix of one accent is derivable, so it needed
+       no declaration. These are ten chosen hues whose dark steps are SELECTED
+       rather than flipped -- six differ from their light value -- so there is
+       nothing to derive them from. DECLARED IN ALL THREE SCOPES, and the one
+       that is easy to miss is this one: an OS-dark reader is served by the
+       @media block and a reader who used the in-app toggle is served by
+       the explicit data-theme rule below. Shipped once with the block
+       pasted twice into @media and absent from that rule, where every
+       arc then resolved
+       to nothing at all. test_both_themes_define_every_token does NOT cover
+       this family -- its token list is a literal that names no --fund-*,
+       --series-* or --corr-* -- so test_fund_chart.py slices this file into
+       its three scopes and checks each by name.
+    
+       Validated with the dataviz validator against this application's own
+       surfaces. On the adjacent pairlist both themes pass every check
+       (worst CVD dE 19.2 light, 18.6 dark; normal-vision 29.2 and 27.5).
+       ACROSS ALL PAIRS the worst CVD dE is 6.5 light and 6.1 dark, which is
+       the 6-8 floor band. And three steps per theme sit below 3:1 against
+       the chart surface -- light #14c466 2.30, #13b3ef 2.41, #ee8710 2.59;
+       dark #980bcf 2.79, #b50a87 2.86, #2f48fd 2.95. BOTH of those are
+       permitted only because every arc is also a labelled legend row
+       carrying its own percentage and the holdings table below repeats all
+       of it with no colour at all.
+    
+       THAT FLOOR IS A SEARCH RESULT AND NOT A PROOF. Simulated annealing
+       over an OKLCH pool -- hue every 4 to 6 degrees, five or six lightness
+       steps inside each theme's own band, chroma just inside gamut and above
+       the 0.1 floor -- scored on ALL pairs under the Machado protan and
+       deutan transforms in OKLab, against these two surfaces. The best
+       separation FOUND was 9.6 at eight categories, 8.9 at nine and 7.4 at
+       ten. One anneal per size, not an exhaustive enumeration: a wider pool,
+       a different metric or a longer search may do better. What is claimed is
+       that ten hues clearing 8 were not found here, not that none exist.
+    
+       And the palette that MAXIMISED that score was deliberately not
+       shipped. It came back muted and blue-heavy -- the opposite of the
+       bright, distinctive set this was asked for, and worse for the readers
+       who are the large majority. These ten maximise normal-vision
+       separation subject to a 6.0 CVD floor instead, which is the tradeoff
+       being made rather than a limit being hidden. Remove the legend or the
+       table and this palette stops being compliant. */
+    --fund-1: #980bcf;
+    --fund-2: #0fa957;
+    --fund-3: #a368f5;
+    --fund-4: #5a7406;
+    --fund-5: #f211b5;
+    --fund-6: #cd740c;
+    --fund-7: #0f9ace;
+    --fund-8: #dd0d2c;
+    --fund-9: #2f48fd;
+    --fund-10: #b50a87;
 
   --corr-neg: #6FB3DE;
   --corr-pos: #E39B54;
@@ -344,6 +462,65 @@
   --series-6: #008300;
   --series-7: #9085e9;
   --series-8: #e66767;
+  
+  /* A fund's composition, by constituent. A SEPARATE SET FROM --series-*,
+     because these answer a different question: --series-* names a holding
+     across two portfolios being compared, and eight slots is the whole of
+     that job. A fund publishes its top ten, so this one needs ten.
+  
+     Tokens rather than the color-mix ramp they replace, and that is the
+     reason the ramp existed: a mix of one accent is derivable, so it needed
+     no declaration. These are ten chosen hues whose dark steps are SELECTED
+     rather than flipped -- six differ from their light value -- so there is
+     nothing to derive them from. DECLARED IN ALL THREE SCOPES, and the one
+     that is easy to miss is this one: an OS-dark reader is served by the
+     @media block and a reader who used the in-app toggle is served by
+     the explicit data-theme rule below. Shipped once with the block
+     pasted twice into @media and absent from that rule, where every
+     arc then resolved
+     to nothing at all. test_both_themes_define_every_token does NOT cover
+     this family -- its token list is a literal that names no --fund-*,
+     --series-* or --corr-* -- so test_fund_chart.py slices this file into
+     its three scopes and checks each by name.
+  
+     Validated with the dataviz validator against this application's own
+     surfaces. On the adjacent pairlist both themes pass every check
+     (worst CVD dE 19.2 light, 18.6 dark; normal-vision 29.2 and 27.5).
+     ACROSS ALL PAIRS the worst CVD dE is 6.5 light and 6.1 dark, which is
+     the 6-8 floor band. And three steps per theme sit below 3:1 against
+     the chart surface -- light #14c466 2.30, #13b3ef 2.41, #ee8710 2.59;
+     dark #980bcf 2.79, #b50a87 2.86, #2f48fd 2.95. BOTH of those are
+     permitted only because every arc is also a labelled legend row
+     carrying its own percentage and the holdings table below repeats all
+     of it with no colour at all.
+  
+     THAT FLOOR IS A SEARCH RESULT AND NOT A PROOF. Simulated annealing
+     over an OKLCH pool -- hue every 4 to 6 degrees, five or six lightness
+     steps inside each theme's own band, chroma just inside gamut and above
+     the 0.1 floor -- scored on ALL pairs under the Machado protan and
+     deutan transforms in OKLab, against these two surfaces. The best
+     separation FOUND was 9.6 at eight categories, 8.9 at nine and 7.4 at
+     ten. One anneal per size, not an exhaustive enumeration: a wider pool,
+     a different metric or a longer search may do better. What is claimed is
+     that ten hues clearing 8 were not found here, not that none exist.
+  
+     And the palette that MAXIMISED that score was deliberately not
+     shipped. It came back muted and blue-heavy -- the opposite of the
+     bright, distinctive set this was asked for, and worse for the readers
+     who are the large majority. These ten maximise normal-vision
+     separation subject to a 6.0 CVD floor instead, which is the tradeoff
+     being made rather than a limit being hidden. Remove the legend or the
+     table and this palette stops being compliant. */
+  --fund-1: #980bcf;
+  --fund-2: #0fa957;
+  --fund-3: #a368f5;
+  --fund-4: #5a7406;
+  --fund-5: #f211b5;
+  --fund-6: #cd740c;
+  --fund-7: #0f9ace;
+  --fund-8: #dd0d2c;
+  --fund-9: #2f48fd;
+  --fund-10: #b50a87;
 
   --corr-neg: #6FB3DE;
   --corr-pos: #E39B54;

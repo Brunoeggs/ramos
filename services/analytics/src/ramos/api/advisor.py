@@ -508,6 +508,43 @@ def _summary(sheet: advisor_pipeline.Sheet) -> str:
         "the covered part would describe some of the book while reading as "
         "all of it."
     )
+
+    def income_gap(why: str) -> str:
+        """That figure's own rule, and the holdings that actually triggered it.
+
+        The rule on its own is true and unactionable. An advisor sitting with
+        a client saw four blank figures and a sentence about weighted totals,
+        and could not tell whether the book was wrong, the data was late, or
+        Ramos was broken -- which is most of the way to showing no reason at
+        all. Naming the holding changes no figure on the sheet; the total
+        stays absent, for the same reason it always did.
+
+        CAPPED AT EIGHT WITH THE REMAINDER COUNTED, which is the convention
+        this codebase already uses wherever a refusal names its causes. A
+        sentence that runs to twenty tickers is one nobody reads beside a
+        client.
+
+        Returns `why` untouched when nothing is blocked, because the figure
+        can also be absent for a reason that is not a holding at all -- an
+        investment amount that could not be resolved, most often -- and
+        naming holdings for that would be a confident wrong answer.
+
+        THAT SAFETY IS NOT THIS FUNCTION'S. It holds only because
+        `modelsheet.summary_for` leaves `income_blocked_by` empty when the
+        cause is book-level; read as a promise made here it is false, and it
+        was false for one revision. Every row's income is `None` when the NAV
+        is, so the list arrives holding the whole book unless that is checked
+        upstream, where the reason is actually known.
+        """
+        names = s.income_blocked_by
+        if not names:
+            return why
+        shown = ", ".join(names[:8])
+        if len(names) > 8:
+            shown += f", and {len(names) - 8} more"
+        verb = "has" if len(names) == 1 else "have"
+        return f"{shown} {verb} no income figure Ramos can quote. {why}"
+
     cells = [
         _amount_input(s),
         cell(
@@ -522,23 +559,29 @@ def _summary(sheet: advisor_pipeline.Sheet) -> str:
             "Estimated Annual Income",
             s.estimated_annual_income,
             d.money,
-            "A holding with no projected income makes the total absent rather "
-            "than smaller.",
+            income_gap(
+                "A holding with no projected income makes the total absent "
+                "rather than smaller."
+            ),
             hook="data-total-annual",
         ),
         cell(
             "Estimated Monthly Income",
             s.estimated_monthly_income,
             d.money,
-            "It is the annual figure divided by twelve, and that is absent.",
+            income_gap(
+                "It is the annual figure divided by twelve, and that is absent."
+            ),
             hook="data-total-monthly",
         ),
         cell(
             "Average Dividend Yield",
             s.average_dividend_yield,
             d.pct,
-            "It is annual income over the investment amount, and one of those "
-            "is absent.",
+            income_gap(
+                "It is annual income over the investment amount, and one of "
+                "those is absent."
+            ),
             hook="data-total-yield",
         ),
         _fee_input(s),
@@ -566,8 +609,10 @@ def _summary(sheet: advisor_pipeline.Sheet) -> str:
             # telling a client their distribution is negative when the truth
             # is that Ramos could not total the income would be the worst
             # single sentence this screen could produce.
-            "It is monthly income less the monthly fee, and the income is "
-            "absent. It is not the fee on its own.",
+            income_gap(
+                "It is monthly income less the monthly fee, and the income is "
+                "absent. It is not the fee on its own."
+            ),
             hook="data-net-monthly",
         ),
     ]
