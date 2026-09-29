@@ -110,6 +110,7 @@ from ramos.export import model as cells
 from ramos.export import sheets as authored
 from ramos.export import ooxml
 from ramos.pipeline import cockpit as cockpit_pipeline
+from ramos.enrichment import distribution as dist
 from ramos.enrichment.types import Field as EnrichmentField
 from ramos.enrichment.types import Source as EnrichmentSource
 from ramos.enrichment.types import Status as EnrichmentStatus
@@ -926,6 +927,13 @@ def _backed_columns() -> str:
 #:
 #: Phase 7's figure is unchanged and still drives every dashboard income reading;
 #: it is simply not what this column is for.
+#: ONE NARROW WIDENING, DECLARED HERE RATHER THAN ONLY IN PROSE. `annual_yield`
+#: stays Ramos's: every non-zero value is still computed from `corporate_action`
+#: and no Bloomberg NUMBER can reach this column. What a Bloomberg reading may
+#: now do is establish that the correct value is a measured ZERO, through
+#: `reconciled_yield` -- it supplies no figure, only the statement that there is
+#: nothing to figure. `test_distribution_status.py` pins both halves: a stored
+#: figure is never overridden, and an unknown never becomes a zero.
 RAMOS_BACKED = (
     "ticker",
     "name",
@@ -1171,6 +1179,53 @@ def _stale_enrichment(
         )
         out.append(f"{field.label} is {label}{stamp}")
     return sorted(out)
+
+
+def reconciled_yield(
+    stored: float | None, resolved: Any | None, payments: int = 0
+) -> float | None:
+    """The trailing yield, or a MEASURED zero where nothing is distributed.
+
+    **MONEY THAT MOVED IS NEVER OVERRIDDEN.** `payments > 0` returns the stored
+    figure untouched, so no classification from any source can erase income a
+    client actually received.
+
+    **BUT A STORED ZERO IS NOT ALWAYS A MEASUREMENT, AND THAT SHIPPED WRONG.**
+    `pipeline.transition.income_summary` injects a synthetic `(0.0, 0)` for any
+    security whose legacy `has_dividend` is `False`, so the income engine
+    returns `yield_on_price = 0.0` -- a real-looking figure produced by a flag
+    captured once at onboarding and never refreshed. Returning any non-`None`
+    stored value meant that flag pre-empted the master's current schedule,
+    which is precisely the precedence this reconciliation exists to invert. A
+    security whose flag said "pays nothing" years ago and whose master now
+    names a Quarterly schedule was reported at 0.00% yield, silently
+    understating a client's income -- the one direction that must never fail.
+    Two reviewers found it independently.
+
+    So a zero with NO recorded payments is treated as what it is, a
+    classification, and the reconciled verdict decides. `payments > 0` is the
+    only evidence of a measurement, because a positive dividend always carries
+    a positive count.
+
+    An UNKNOWN or PAYER verdict returns `None` and the figure stays absent,
+    which is what blocks the model's income total. That is the behaviour to
+    protect: a total that blocks gets asked about, and a confident wrong zero
+    does not.
+
+    Top-level rather than a closure so it can be imported and tested against
+    its own inputs. It was a closure, and the test for it could only match the
+    call site's source text -- which would have passed on a no-op passthrough,
+    since the function would still have been called by that name from that
+    line.
+    """
+    if payments > 0:
+        return stored
+    if resolved is None:
+        # Nothing to reconcile against: leave the engine's own answer alone.
+        return stored
+    if resolved.pays_nothing:
+        return 0.0
+    return None
 
 
 def _payment_counts(
@@ -1609,6 +1664,50 @@ def read(
         found = enriched.get(ticker, {}).get(field)
         return found.value if found is not None and found.quotable else None
 
+    # ---------------------------------------------------------- distribution
+    #
+    # WHETHER EACH SECURITY DISTRIBUTES, RECONCILED ONCE, HERE.
+    #
+    # Here because this is the sanctioned delivery path: the advisor sheet and
+    # the client workbook already resolve one Bloomberg record set through this
+    # function, and `test_domain_isolation` admits it for exactly that reason.
+    # Resolving in `pipeline.transition` instead would need a second crossing
+    # and would put the master inside Ramos's own analytics, which is what that
+    # file exists to prevent.
+    #
+    # ONE RESOLUTION PER HOLDING, feeding one income figure. All four summary
+    # metrics are functions of `annual_yield`, so classifying separately for
+    # each is how they would come to disagree.
+    # `pipeline.transition.income_summary` ALREADY read these same two fields
+    # over these same tickers, to decide whether to inject a synthetic zero for
+    # a legacy `False`. Read again here rather than threaded out of the income
+    # payload, which would mean changing a function the model cockpit also
+    # calls. The duplication is one indexed SELECT; the thing to know is that
+    # the legacy-`False` rule is applied in BOTH places, and `reconciled_yield`
+    # is what stops the upstream copy from pre-empting this one.
+    legacy_facts = dstore.security_costs(conn, list(ordered))
+    resolutions: dict[str, dist.DistributionResolution] = {}
+    for ticker in ordered:
+        fact = legacy_facts.get(ticker, {})
+        resolutions[ticker] = dist.resolve(
+            # Money that actually moved, from Phase 7's own count. NOT the
+            # last-dividend field, which is historical -- see the resolver.
+            payments=int(income.get(ticker, {}).get("payments") or 0),
+            legacy_has_dividend=fact.get("has_dividend"),
+            frequency=enriched.get(ticker, {}).get(
+                EnrichmentField.DIVIDEND_FREQUENCY
+            ),
+            asset_type=fact.get("asset_type"),
+        )
+
+    def _annual_yield(ticker: str) -> float | None:
+        row = income.get(ticker, {})
+        return reconciled_yield(
+            row.get("yield_on_price"),
+            resolutions.get(ticker),
+            int(row.get("payments") or 0),
+        )
+
     holdings = tuple(
         cells.Holding(
             ticker=ticker,
@@ -1621,7 +1720,7 @@ def read(
             # the column beside it keeps its old source with nothing to notice --
             # which is the mixed-methodology failure this whole arrangement
             # exists to make impossible.
-            annual_yield=income.get(ticker, {}).get("yield_on_price"),
+            annual_yield=_annual_yield(ticker),
             **{
                 attribute: _enriched(ticker, field)
                 for attribute, field in BLOOMBERG_BACKED.items()
@@ -1631,6 +1730,29 @@ def read(
     )
 
     warnings = list(bundle.warnings)
+
+    # A SOURCE DISAGREEMENT IS REPORTED, NEVER ONLY RESOLVED. The resolution
+    # above decides what the sheet shows; this is what stops the system being
+    # the last to know that two sources contradict each other. It lands on the
+    # workbook's `Export Details` tab, beside the rest of the provenance -- the
+    # advisor's own screen prints no warnings at all, deliberately, because an
+    # advisor reads it sitting beside a client.
+    for ticker in ordered:
+        resolved = resolutions.get(ticker)
+        if resolved is None:
+            continue
+        if resolved.conflicted:
+            warnings.append(f"{ticker}: {resolved.conflict}.")
+        elif resolved.pays_nothing:
+            # THE QUIET CASE NEEDS A SENTENCE TOO. A confident 0.00% on a
+            # client sheet, arrived at from a classification rather than from
+            # observed payments, is exactly what a reader asks about later --
+            # and without this the only explanation was that no source
+            # disagreed, which is not an explanation.
+            warnings.append(
+                f"{ticker}: annual yield reported as zero because "
+                f"{resolved.reason}."
+            )
 
     # Two claims in one sentence, and both halves are load-bearing.
     #

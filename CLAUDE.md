@@ -4896,6 +4896,116 @@ assumption report that is materially false.
 Testing: `... pytest services/analytics/tests/test_fund_chart.py
 tests/test_advisor_model_sheet.py -q` (~4 s, no DB).
 
+## Distribution status: three sources, one verdict
+
+Not a phase. No engine, formula, hash, window or methodology moved; migration
+head stays at **018** and no migration 019 exists. It reconciles a question
+three sources could already answer separately and nothing compared.
+
+| Concern | File |
+|---|---|
+| **The resolver, and what it refuses to read** | `ramos/enrichment/distribution.py` |
+| Where it is applied, once per holding | `ramos/pipeline/export.py` — `resolutions`, `_annual_yield` |
+
+### The rule that matters here
+
+**Money that moved outranks every classification.** Ramos's `corporate_action`
+history is the record of distributions that actually happened; the Bloomberg
+master's `DVD_FREQ` and the legacy Unusual Whales `has_dividend` are
+*classifications*. A classification that outranked the payment history would
+understate a client's income, which is the one direction this must never fail
+in — so a source claiming non-payer against real payments is reported as a
+disagreement and the payments are used.
+
+Then, and only where no money moved, **the re-read source decides.**
+`security.has_dividend` is an Unusual Whales boolean captured **once, at
+onboarding**: `upsert_security` has one call site, `onboard_missing` skips a
+ticker that already exists, and `pipeline/refresh.py` names none of
+`stock_info`, `load_security`, `upsert_security` or `has_dividend`. Bloomberg's
+`DVD_FREQ` answers the same question and is re-read every time an operator
+refreshes the master. A stale `True` beside a current `None` and an empty
+payment history blocked a client's entire income total — four figures absent on
+a book whose income is genuinely zero.
+
+**The legacy flag remains the fallback and is never overwritten.** A workspace's
+master covers its active models' universe and nothing else, so for everything
+outside it the behaviour is exactly what it was: `False` is a measured zero,
+`True` with missing distributions blocks, `NULL` blocks. The stored column is
+read, never written, and no production value is rewritten by this.
+
+**`DVD_SH_LAST` is not an input and must not become one.** Production carries
+the trap directly: `DVD_FREQ = None` beside `DVD_SH_LAST = 0.005`. A security
+that paid once and stopped carries a non-zero last dividend forever, so reading
+it as current status would classify every former payer as a payer. The two
+fields have different temporal meanings. `next_pay_date` is excluded for the
+same reason — it is the most recently *declared* pay date, not a schedule.
+Asserted on the **signature**, because a test that passed the argument and
+checked the answer would pass on an implementation that read it elsewhere.
+
+**Only proven states are interpreted.** `#N/A Field Not Applicable` is a
+definitive absence — Bloomberg holds the field and this security has none — and
+`definitive_absence` is deliberately narrow, so `#N/A N/A` and `#N/A Invalid
+Security` stay unknown and **never** become a zero. Unrecognised schedule text
+is UNKNOWN rather than PAYER: `normalize_frequency` passes an unfamiliar word
+through precisely to keep provenance, so inferring a live schedule from it would
+read a parse failure as a fact.
+
+**A definitive absence is not extended to funds.** What `DVD_FREQ` returns for
+an ETF is not established in this codebase, and a fund distributes rather than
+pays a dividend. `FUND_TYPES` falls through to the legacy flag for those —
+today's behaviour — rather than acquiring a confident zero from an unproven
+reading. That is the one open question here, and it is a data question rather
+than a design one.
+
+### Why it lives in the delivery path
+
+`pipeline/export.py`, because `test_domain_isolation.py` admits it for exactly
+this: the advisor sheet and the client workbook already resolve **one** Bloomberg
+record set through `pipeline.export.read`, and *"a second resolve here would be a
+second opinion about the same twelve fields"*. Putting it in
+`pipeline/transition.py` would have needed a second crossing and would have put
+the master inside Ramos's own analytics, which is what that file exists to
+prevent.
+
+**One resolution per holding feeds one figure.** All four summary metrics —
+Estimated Annual Income, Estimated Monthly Income, Average Dividend Yield, Net
+Distribution Monthly — are functions of `annual_yield`, so classifying
+separately for each is how they would come to disagree. `_annual_yield` never
+overrides a stored yield; it fills in only the case the income engine cannot
+express: no distributions found, and a source stating there are none, which is a
+**measured zero** rather than the absence it used to read as.
+
+All-or-nothing completeness is unchanged. A confirmed non-payer contributes a
+measured zero; a payer with missing distribution data still blocks; an unknown
+still blocks. There are still no partial portfolio income totals.
+
+**One consequence to state rather than bury.** `annual_yield` remains
+`RAMOS_BACKED` and every non-zero value is still Ramos's own computation from
+`corporate_action`. What is new is that a Bloomberg *classification* can
+establish that the correct value is zero. That is a deliberate, narrow widening
+of the two-domain rule: Bloomberg supplies no figure here, only the statement
+that there is nothing to figure.
+
+**The workbook and the model cockpit may now disagree, and that is the
+existing rule rather than a new exception.** The reconciliation lands in the
+delivery path, so a book whose only gap was a stale flag beside a current
+Bloomberg `None` shows a complete income total on the advisor sheet and the
+client workbook, while `pipeline/cockpit.py`'s own income readings still report
+it partial. The cockpit is the Ramos analytical domain and the master is not an
+input to it — which is the whole point of the separation, and the same shape as
+*"the workbook can now be fresher than the screen it was launched from"*. Each
+says what it is.
+
+**And `UW_HAS_DIVIDEND_CONTRACT` remains NOT PROVEN.** No schema, captured
+response or vendor documentation in this repository states what that key means;
+the code comments state Ramos's assumption. `docs/uw-api-findings.md` §3.2
+already set the house rule for an undocumented vendor field — *"Compute beta
+in-house … Vendor betas may be shown as a cross-check, never as the number"* —
+and treating the flag as a fallback is that rule applied.
+
+Testing: `... pytest services/analytics/tests/test_distribution_status.py -q`
+(~2 s, no DB).
+
 ---
 
 The roadmap is complete through Phase 9, and the cockpit, Stats and the client

@@ -370,8 +370,11 @@ COLUMNS: tuple[ColumnSpec, ...] = (
         "annual_yield",
         Group.DISTRIBUTION,
         Kind.PERCENT,
-        "Ramos recorded no distributions for this security over the trailing "
-        "year.",
+        # The ABSENT cell, which after distribution reconciliation means "no
+        # source could say" rather than "none were recorded". A recorded
+        # absence of distributions now renders as a measured 0.00% instead,
+        # so the old sentence described the wrong state.
+        "No source could establish whether this security distributes.",
     ),
     ColumnSpec(
         "Dividend Per Share",

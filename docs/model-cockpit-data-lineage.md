@@ -397,7 +397,31 @@ open model's current version and nothing wider.
 | Daily bars, trailing 1 year | `daily_ohlc(ticker, timeframe="1Y")` | `price_bar` (upsert on `security_id, day, session`) | Phase 2 `series.py`, Phase 4 `matrix.py` | observed | every security in the current version | the bar's own `day` |
 | Splits | `splits(ticker)` | `corporate_action` where `action_type='split'` | Phase 2 adjustment | observed | same | `effective_date` |
 | Dividends | `dividends(ticker)` | `corporate_action` where `action_type='dividend'` | Phase 2, Phase 7 income | observed | same | `effective_date` |
-| Name, sector, issue type, `has_dividend` | `stock_info(ticker)` | `security` | every screen's labelling | observed | same | `security.updated_at` |
+| Name, sector, issue type, `has_dividend` | `stock_info(ticker)` | `security` | every screen's labelling | observed | **NOT REFRESHED — written once at onboarding; see below** | `security.updated_at`, which is **not** this row's as-of |
+
+**That row was wrong, and the correction matters more than the row.** It is in a
+table headed *Refreshed field*, and `stock_info` is not refreshed by anything.
+`load_security` is its only caller; `load_security` is called from
+`pipeline/onboard.py` and a diagnostic job, and nowhere else; `upsert_security`
+has exactly one call site, in that same onboarding path; and `onboard_missing`
+*"skips what exists rather than re-fetching it"*. `pipeline/refresh.py` names
+none of `stock_info`, `load_security`, `upsert_security` or `has_dividend`.
+
+So every value in that row is a **point-in-time capture from the day the ticker
+was first added**, and nothing in the application can revise it. The cited
+as-of is misleading too: `security.updated_at` advances when other paths touch
+the row — the fund classification and the expense-ratio import both do — while
+these values stay frozen.
+
+`security.has_dividend` is the one where that matters financially, because the
+income engine reads it to decide whether a zero yield is a measurement. Its
+provenance is the Unusual Whales `/api/stock/{ticker}/info` key `has_dividend`,
+captured at onboarding. **The vendor's semantics for that key are not
+established**: no schema, captured response or vendor documentation in this
+repository states what it means, and the code comments state Ramos's assumption
+rather than a contract. It is treated as a fallback for that reason — see
+*Distribution status* in CLAUDE.md.
+
 | Fund composition | `etf_holdings(ticker)` | `etf_holding`, `etf_holding_summary` | Phase 4 `lookthrough.py` | observed | funds only | vendor's own `as_of` |
 | Fund expense ratio | `etf_info(ticker)` | `security.expense_ratio` | Phase 7 `income.py` | observed | funds only | `security.updated_at` |
 | Implied / realized volatility | `volatility_realized`, `volatility_stats` | `volatility_stat` | Phase 4 `forward.py` | observed | whatever the vendor answers for | the row's `day` |

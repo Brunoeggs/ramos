@@ -578,6 +578,12 @@ def normalize_frequency(text: str) -> str:
 #: are not in here -- 3, because a quarter was missed; 5, because a special
 #: dividend landed on top of four regulars -- are refused rather than rounded,
 #: which is the difference between reporting a schedule and reporting a tally.
+#: Every canonical frequency word, exposed so a reader outside this module
+#: derives the vocabulary rather than retyping it. `distribution.py` needs it
+#: to tell a named schedule from Bloomberg's own word for "there is none".
+CANONICAL_FREQUENCIES: frozenset[str] = frozenset(_FREQUENCY_WORDS.values())
+
+
 COUNT_TO_FREQUENCY: dict[int, str] = {
     1: "Annual",
     2: "Semi-Annual",
