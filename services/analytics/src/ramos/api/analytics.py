@@ -27,12 +27,16 @@ from __future__ import annotations
 import logging
 from typing import Any, Mapping
 
-from fastapi import APIRouter
+from urllib.parse import urlencode
+
+from fastapi import APIRouter, Query
 from fastapi.responses import HTMLResponse
 
 from ramos.analytics import AnalysisStatus, AnalyticsResult, Metric, Window
 from ramos import provenance
+from ramos.api import charts
 from ramos.api import design as d
+from ramos.comparison import timeframes
 from ramos.deliverables import format as fmt
 from ramos.api import funds as funds_ui
 from ramos.api import workspace
@@ -143,50 +147,52 @@ def _metric_rows(metrics: tuple[Metric, ...], labels: dict[str, str]) -> str:
 
 
 def _chart(
-    points: list[dict[str, Any]], *, label: str, negative: bool = False
+    points: list[dict[str, Any]],
+    *,
+    label: str,
+    id: str,
+    series_label: str = "Portfolio",
+    note: str = "",
+    caption: str = "",
+    measure: str = "cumulative return",
 ) -> str:
-    """One line, drawn from the numbers themselves.
+    """One analytical line, drawn by the shared interactive primitive.
 
-    The same SVG idiom the risk-free curve on the dashboard already uses: a
-    polyline over a viewBox, no chart library, no canvas, and the points are the
-    computed points rather than a smoothed impression of them.
+    **This used to be a hand-rolled sparkline and that is what it was wrong
+    about.** It emitted a `viewBox="0 0 100 40"` with `preserveAspectRatio="none"`
+    -- so the drawing stretched to whatever width the column happened to be, and
+    a slope on screen corresponded to no consistent rate -- with no axis, no
+    ticks, no gridlines and no interaction of any kind. The only scale furniture
+    was a four-cell strip printing the first day, the low, the high and the last
+    day, in which the low and the high sat in the middle of the row rather than
+    at the values they described. A reader could see a shape and could not
+    answer what date any part of it was.
+
+    `charts.line_chart` already answered all of that for the Stats and Scenarios
+    screens: real x and y axes, nice-number ticks, gridlines, a zero reference,
+    a pointer crosshair that snaps to the nearest REAL observation, a keyboard
+    scrubber with a live readout, and the chart as a table for a reader who
+    traverses rather than looks. Nothing new was written here; this screen simply
+    stopped declining to use it.
+
+    `x` is the session index on the shared spine rather than calendar distance,
+    which is the primitive's convention and the right one for a trading series:
+    the axis unit is a session, and spacing by calendar time would draw a gap
+    every weekend and a wider one every holiday.
     """
     if len(points) < 2:
         return ""
-
-    values = [p["value"] for p in points]
-    low, high = min(values), max(values)
-    span = (high - low) or 1.0
-    n = len(points) - 1
-    baseline = 38 - (0.0 - low) / span * 34 if low <= 0 <= high else None
-
-    def xy(i: int, value: float) -> str:
-        return f"{i / n * 100:.3f},{38 - (value - low) / span * 34:.3f}"
-
-    line = " ".join(xy(i, v) for i, v in enumerate(values))
-    floor = 40 if not negative else 0
-    area = f"0,{floor} {line} 100,{floor}"
-
-    first, last = points[0], points[-1]
-    rule = (
-        f'<line class="base" x1="0" y1="{baseline:.3f}" x2="100" y2="{baseline:.3f}"/>'
-        if baseline is not None
-        else ""
-    )
-
-    return (
-        f'<div class="series{" negative" if negative else ""}">'
-        f'<div class="series-head"><span class="series-now">{d.pct(last["value"])}</span>'
-        f'<span class="series-when">{esc(label)} &middot; {d.day(last["day"])}</span></div>'
-        '<svg viewBox="0 0 100 40" preserveAspectRatio="none" role="img" '
-        f'aria-label="{esc(label)}, {d.day(first["day"])} to {d.day(last["day"])}, '
-        f'ending at {d.pct(last["value"])}">'
-        f'<polygon class="area" points="{area}"/>{rule}'
-        f'<polyline class="line" points="{line}"/>'
-        "</svg>"
-        f'<div class="series-scale"><span>{d.day(first["day"])}</span>'
-        f"<span>low {d.pct(low)}</span><span>high {d.pct(high)}</span>"
-        f"<span>{d.day(last['day'])}</span></div></div>"
+    return charts.line_chart(
+        [{"key": id, "label": series_label, "points": points}],
+        id=id,
+        label=label,
+        note=note,
+        caption=caption,
+        measure=measure,
+        # Both series this screen draws are fractions -- growth is the wealth
+        # index less one, drawdown is the underwater curve -- so both are
+        # percentages. Declared rather than assumed; see `charts.LINE_UNITS`.
+        unit="percent",
     )
 
 
@@ -287,7 +293,121 @@ _CONCENTRATION_LABELS = {
 }
 
 
-def _basis(result: AnalyticsResult) -> Any:
+def _narrow(
+    conn: Any,
+    chosen: str,
+    version: int | None,
+    result: AnalyticsResult,
+    window: str,
+) -> tuple[AnalyticsResult, tuple[Any, ...], Any]:
+    """Re-analyse over the requested timeframe, and offer the ones the data has.
+
+    Returns `(result, offers, frame)`. Three rules, and each of them is a rule
+    this codebase already settled somewhere else:
+
+    **The window is a parameter to the engine, never a slice of its answer.**
+    `analyze_version(start=)` makes Phase 2 load, align and analyse over the
+    narrower window. Truncating a wider result instead would leave every weight
+    path anchored at the old start, which is the defect `SubjectPanel` records
+    and `pipeline.performance` was built to avoid.
+
+    **Two passes, and the second only when it would change something.** The
+    offers cannot be built without knowing how far the data reaches, and that is
+    what the first pass establishes. When the reader has asked for MAX -- the
+    default -- `frame.start` is `None` and there is no second pass at all, so the
+    common case costs exactly what it did before.
+
+    **A window the data cannot fill is disclosed, not silently shortened.**
+    `timeframes.offers` marks an unavailable timeframe with its reason rather
+    than hiding it, because a reader who cannot find 5Y cannot otherwise tell
+    whether the product lacks it or their model does.
+    """
+    span = result.window
+    if span is None or span.start is None or span.end is None:
+        return result, (), None
+    offers = timeframes.offers(anchor=span.end, earliest=span.start)
+    if not window:
+        return result, offers, None
+    frame = timeframes.timeframe(window)
+    requested = frame.start(span.end)
+    if requested is None or requested <= span.start:
+        # MAX, or a window at least as wide as the history. Nothing to narrow --
+        # and no frame either, because the figures ARE the full history and a
+        # frame here would have the caption claim a window nobody measured.
+        return result, offers, None
+    try:
+        narrowed = analyze_version(
+            conn,
+            chosen,
+            version_no=version,
+            start=requested,
+            window_spec=frame.key,
+        )
+    except Exception as exc:  # noqa: BLE001 - the wider answer is still good
+        log.warning("analytics: %s window failed for %s: %s", frame.key, chosen, exc)
+        return result, offers, None
+    if narrowed is None or narrowed.window is None or not narrowed.window.observations:
+        # **Fall back under MAX's own name.** Returning the wide result while
+        # still reporting the requested frame would leave the tab current over
+        # figures measured on a different window, which is the mislabelling
+        # `pipeline.performance` had to fix once already.
+        return result, offers, None
+    return narrowed, offers, frame
+
+
+def _frames(chosen: str, version: int | None, offers, current: str) -> str:
+    """The timeframe control: links, so it works with scripting off.
+
+    The same construction the Stats screen uses -- every control on that screen
+    carries the whole state in its href, so a view is bookmarkable and the back
+    button behaves. An unavailable timeframe is rendered disabled and focusable
+    with its reason attached, rather than hidden.
+    """
+    if not offers:
+        return ""
+    items = []
+    for offer in offers:
+        if not offer.available:
+            items.append(
+                f'<span class="seg-off" tabindex="0" role="note" '
+                f'data-why="{esc(offer.why)}" aria-disabled="true">'
+                f"{esc(offer.label)}"
+                f'<span class="u-sr"> — unavailable. {esc(offer.why)}</span></span>'
+            )
+            continue
+        # **Stay in the workspace.**
+        #
+        # A link to the legacy path walks the reader out of the model shell on
+        # the first timeframe click -- the rail and the breadcrumb go, and for a
+        # role that only holds `MODEL_WORKSPACE` the legacy route is refused
+        # outright, so the tab is a dead link. Phase 9's rule is that every
+        # model-scoped screen has a canonical URL and a control must not leave
+        # it.
+        ws = workspace.active()
+        parts = []
+        if ws is None:
+            parts.append(("portfolio", chosen))
+        if version is not None:
+            parts.append(("version", str(version)))
+        parts.append(("window", offer.key))
+        query = urlencode(parts)
+        href = (
+            f"{workspace.href(ws.model_id, '/analytics')}?{query}"
+            if ws is not None
+            else f"/analytics?{query}"
+        )
+        items.append(
+            f'<a href="{esc(href)}"'
+            + (' aria-current="true"' if offer.key == current else "")
+            + f">{esc(offer.label)}</a>"
+        )
+    return (
+        '<div class="perf-frames" role="group" aria-label="Timeframe">'
+        f'<div class="segmented">{"".join(items)}</div></div>'
+    )
+
+
+def _basis(result: AnalyticsResult, frame: Any = None) -> Any:
     """The window this whole screen is measured over.
 
     `AnalyticsResult.window` already carries the start, the end, the session
@@ -298,9 +418,32 @@ def _basis(result: AnalyticsResult) -> Any:
     reader to wonder whether the book is young or the data is missing.
     """
     window = result.window
+    # **The requested frame is read off the engine's own stamp, not passed in.**
+    #
+    # `AnalyticsConventions.window_spec` is what `analyze_version` was actually
+    # told, so a caption built from it cannot claim a window the figures were
+    # not computed over. Threading the frame down from the route would have
+    # given five call sites the chance to disagree with the engine and with
+    # each other; there is nothing to thread.
+    if frame is None:
+        spec = str(getattr(result.conventions, "window_spec", "") or "")
+        if spec and spec != "max":
+            frame = timeframes.timeframe(spec)
+    if frame is None:
+        return provenance.from_analytics_window(
+            window.as_dict() if window else None,
+            requested_label="Full stored history",
+            source="Phase 2 analytics",
+        )
+    # A timeframe was asked for, so the basis carries what was REQUESTED beside
+    # what was measured -- which is what lets the caption report a 5Y tab over
+    # eighteen months of history as shorter than requested rather than as five
+    # years.
     return provenance.from_analytics_window(
         window.as_dict() if window else None,
-        requested_label="Full stored history",
+        requested_key=frame.key,
+        requested_label=frame.label,
+        requested_start=frame.start(window.end) if window and window.end else None,
         source="Phase 2 analytics",
     )
 
@@ -376,20 +519,44 @@ def _growth(result: AnalyticsResult, payload: dict[str, Any]) -> str:
     # The wealth index starts at 1.0; shown as growth so the axis reads as return
     # rather than as a multiple nobody asked for.
     growth = [{"day": p["day"], "value": p["value"] - 1.0} for p in wealth]
-    charted = series.get("charted", 0)
-    total = series.get("observations", 0)
-    meta = f"{d.count(total)} sessions"
-    if charted < total:
-        meta += f" &middot; drawn from {d.count(charted)} points"
 
+    basis = _basis(result)
     return d.section(
-        f'<div class="panel"><div class="panel-body" style="padding:0">'
-        f'{_chart(growth, label="Growth of the portfolio")}</div></div>',
+        _chart(
+            growth,
+            label="Cumulative total return",
+            id="growth-chart",
+            caption=(
+                "One unit invested at the start of the window, compounded by "
+                "the portfolio's own daily returns."
+            ),
+            note="One unit invested at the start of the window, compounded by "
+                 "the portfolio's own daily returns. Not a price: it already "
+                 "carries the rebalance policy and the dividends.",
+        ),
         heading="Growth",
-        meta=meta,
-        note="One unit invested at the start of the window, compounded by the "
-             "portfolio's own daily returns. Not a price: it already carries the "
-             "rebalance policy and the dividends.",
+        meta=d.provenance(basis) + _drawn_from(series),
+        note=d.provenance_note(basis),
+    )
+
+
+def _drawn_from(series: Mapping[str, Any]) -> str:
+    """How many of the window's sessions the line actually draws.
+
+    Disclosed rather than hidden, because the chart is now inspectable: a reader
+    can scrub to a point and read its date, and the honest thing to say is that
+    between two drawn points there are sessions the line does not carry. The
+    sampler keeps the first day, the last day and every line's highest and
+    lowest point, so nothing a reader would look for is missing -- but "480 of
+    4,900" is a fact about the figure and belongs beside it.
+    """
+    charted = series.get("charted") or 0
+    total = series.get("observations") or 0
+    if not charted or not total or charted >= total:
+        return ""
+    return (
+        f'<span class="prov"> {fmt.SEPARATOR}drawn from '
+        f"{d.count(charted)} of {d.count(total)} sessions</span>"
     )
 
 
@@ -400,11 +567,15 @@ def _drawdown_panel(result: AnalyticsResult, payload: dict[str, Any]) -> str:
     if metrics is None:
         return ""
 
-    chart = (
-        f'<div class="panel"><div class="panel-body" style="padding:0">'
-        f'{_chart(curve, label="Below the previous peak", negative=True)}</div></div>'
-        if len(curve) >= 2
-        else ""
+    chart = _chart(
+        curve,
+        label="Below the previous peak",
+        id="drawdown-chart",
+        measure="drawdown from the prior peak",
+        caption=(
+            "Each session's distance below the highest level compounded wealth "
+            "had reached by then. Zero means at a new peak."
+        ),
     )
 
     episodes = payload.get("drawdown_episodes") or []
@@ -915,7 +1086,11 @@ def _blocked(result: AnalyticsResult) -> str:
 
 
 @router.get("/analytics", response_class=HTMLResponse)
-def analytics_screen(portfolio: str | None = None, version: int | None = None) -> str:
+def analytics_screen(
+    portfolio: str | None = None,
+    version: int | None = None,
+    window: str = Query(default=""),
+) -> str:
     """Return, risk, drawdown and contribution for one saved portfolio version."""
     try:
         with _conn() as conn:
@@ -932,6 +1107,7 @@ def analytics_screen(portfolio: str | None = None, version: int | None = None) -
             if result is None:
                 return _nothing_to_analyse()
 
+            result, offers, frame = _narrow(conn, chosen, version, result, window)
             payload = result_payload(result)
             name = next(
                 (p["name"] for p in portfolios if str(p["id"]) == chosen), "Portfolio"
@@ -957,7 +1133,14 @@ def analytics_screen(portfolio: str | None = None, version: int | None = None) -
         raise
 
     return _render(
-        result, payload, name=name, portfolios=portfolios, chosen=chosen, roles=roles
+        result,
+        payload,
+        name=name,
+        portfolios=portfolios,
+        chosen=chosen,
+        roles=roles,
+        offers=offers,
+        frame=frame,
     )
 
 
@@ -1017,6 +1200,8 @@ def _render(
     portfolios: list[dict],
     chosen: str,
     roles: Mapping[str, str] | None = None,
+    offers: tuple[Any, ...] = (),
+    frame: Any = None,
 ) -> str:
     version = result.conventions.portfolio_version_no
 
@@ -1049,6 +1234,21 @@ def _render(
         ),
         strip=_context_strip(result),
         actions=_picker(portfolios, chosen),
+    )
+
+    # The timeframe control sits directly under the head, above every figure it
+    # governs. Every chart, table and figure on this screen is measured over
+    # the one window it selects, so it belongs at the top rather than beside
+    # any single section.
+    # **The tab marks the window that was MEASURED, not the one asked for.**
+    #
+    # A second pass that fails, or a frame the history cannot fill, falls back
+    # to the whole history -- and marking the requested tab current over those
+    # figures is the mislabel-on-fallback defect `pipeline.performance` already
+    # had to fix once. `frame` is `None` on every fallback path, so MAX is
+    # current and the caption agrees with it.
+    body += _frames(
+        chosen, version, offers, frame.key if frame is not None else timeframes.DEFAULT
     )
 
     if not result.status.is_ok:

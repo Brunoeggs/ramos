@@ -324,32 +324,142 @@ def quality_flags(conn: Any, view: PortfolioView) -> dict[str, list[dict[str, An
 #: How many points the charted series is reduced to before it crosses the wire.
 #: Nineteen years is ~4,900 days; an 1,100px chart cannot draw more points than it
 #: has pixels, and sending them makes the response an order of magnitude larger
-#: for no visible difference. Downsampling is by stride with the endpoints kept,
-#: so the first day, the last day and the shape all survive.
+#: for no visible difference. Downsampling keeps the first day, the last day and
+#: **every line's highest and lowest point**, so the shape and its extremes all
+#: survive -- see `chart_indexes`.
 CHART_POINTS = 480
+
+
+def chart_indexes(
+    lines: Sequence[Sequence[float]], n: int, points: int = CHART_POINTS
+) -> list[int]:
+    """Which sample indexes to draw, decided ONCE for every line.
+
+    **Why this is not a plain stride, which is what it used to be.** Stride
+    decimation picks every k-th observation and drops everything between, so a
+    trough that falls between two strides is not drawn. On nineteen years of
+    daily history the stride is about ten sessions, which is wide enough to miss
+    a one-day dislocation entirely -- and the consequence is not cosmetic: the
+    drawdown panel reports `max_drawdown` from the FULL curve while the line
+    beside it bottoms out somewhere shallower. Before this pass a reader could
+    not check one against the other; with a crosshair they can scrub to the
+    lowest drawn point and read a number that disagrees with the headline.
+
+    So each bucket contributes its minimum AND its maximum. The global extremes
+    are the extremes of their own buckets, so they cannot be dropped, and the
+    reported figure is always somewhere on the drawn line.
+
+    **One index set for every line, which is the other half of the contract.**
+    `lines` is a sequence of series, not one series, because a comparison draws
+    several subjects on one calendar and `AlignedComparison` guarantees they
+    share it. Sampling each subject at its own extremes would give each its own
+    day list, and a multi-series tooltip could then no longer report one session
+    across all of them. The union over every line preserves both properties:
+    each line keeps its own extremes, and all lines keep the same days.
+
+    The bucket count is divided by the number of lines so the union stays near
+    `points` rather than growing with the subject count.
+    """
+    if n <= 0:
+        return []
+    # **Before the short-circuit, not after it.** The check sat below the
+    # `n <= points` early return, so a mismatched line on a series short enough
+    # not to need sampling sailed straight past it -- and that is the common
+    # case, not the rare one.
+    for line in lines:
+        if len(line) != n:
+            raise ValueError(
+                f"a charted line has {len(line)} values for {n} sessions"
+            )
+    if n <= points:
+        return list(range(n))
+    keep = {0, n - 1}
+    # Checked above, before the short-circuit.
+    usable = list(lines) or [range(n)]
+    # Two indexes per bucket per line, so this many buckets lands the union at
+    # roughly `points`.
+    buckets = max(1, points // max(1, 2 * len(usable)))
+    size = n / buckets
+    for line in usable:
+        for b in range(buckets):
+            lo = int(b * size)
+            hi = min(n, int((b + 1) * size))
+            if hi <= lo:
+                continue
+            span = range(lo, hi)
+            keep.add(min(span, key=lambda i: line[i]))
+            keep.add(max(span, key=lambda i: line[i]))
+    return sorted(keep)
 
 
 def _thin(
     days: tuple[date, ...], values: tuple[float, ...], points: int = CHART_POINTS
 ) -> list[dict[str, Any]]:
-    """Downsample one line to at most `points`, keeping the first and last day.
+    """Downsample one line, keeping its endpoints and its extremes.
 
     `points` is a parameter rather than a constant read from the module so a
-    caller drawing several lines on one chart can pick a stride and have every
-    line sampled on it — lines thinned differently are no longer comparable point
-    for point.
+    caller drawing several lines on one chart can pick one sample and have every
+    line drawn on it -- lines thinned differently are no longer comparable point
+    for point, and a tooltip over them could not name one session.
     """
     n = len(values)
     if n == 0:
         return []
-    if n <= points:
-        indexes = range(n)
-    else:
-        stride = n / points
-        picked = {int(i * stride) for i in range(points)}
-        picked.add(n - 1)
-        indexes = sorted(picked)
-    return [{"day": days[i].isoformat(), "value": values[i]} for i in indexes]
+    return _points_at(days, values, chart_indexes([values], n, points))
+
+
+def _drawn_line(
+    days: tuple[date, ...], values: Sequence[float], indexes: Sequence[int]
+) -> list[dict[str, Any]]:
+    """`_points_at`, or nothing at all for a line that does not cover the window.
+
+    An absent curve is an absence and renders as one; it is not a reason for the
+    whole payload to fail. The strict check stays inside `_points_at`, so a line
+    that claims to cover the window and does not still raises.
+    """
+    if len(values) != len(days):
+        return []
+    return _points_at(days, values, indexes)
+
+
+def _points_at(
+    days: tuple[date, ...], values: Sequence[float], indexes: Sequence[int]
+) -> list[dict[str, Any]]:
+    """One line, sampled at the shared indexes. The only place a point is built.
+
+    The day is an ISO string, never a datetime: these are trading SESSIONS, and
+    a value carrying a time would let a browser shift it across a date boundary.
+    Nothing downstream parses it back into a date -- `chart.js` compares the
+    strings and renders a label the server already formatted.
+
+    **`i` is the point's TRUE session ordinal, and it is not decoration.**
+
+    A chart places x from a point's position. While the sample was a plain
+    stride that was harmless, because every gap between drawn points was the
+    same width in sessions -- so position in the sample was a faithful proxy for
+    position in time. Keeping each bucket's extremes broke that: two adjacent
+    drawn points can now be one session apart or twenty, and drawing both gaps
+    at the same width bunches a volatile stretch and stretches a calm one, which
+    also puts every date tick in the wrong place.
+
+    Review caught it. The ordinal travels with the point so the chart can place
+    it where the session actually falls, which keeps the extremes AND the time
+    axis rather than trading one for the other.
+
+    A length mismatch RAISES rather than being skipped. A line shorter than the
+    calendar used to raise an `IndexError` here from a completely unrelated
+    line; one longer was silently sampled at indexes chosen for other lines, so
+    its days misaligned against the calendar while still looking plausible. That
+    second case is the failure this whole module is arranged to prevent.
+    """
+    if values is not None and len(values) != len(days):
+        raise ValueError(
+            f"a charted line has {len(values)} values for {len(days)} sessions; "
+            "sampling it would attribute its values to the wrong days"
+        )
+    return [
+        {"day": days[i].isoformat(), "value": values[i], "i": i} for i in indexes
+    ]
 
 
 def _metrics(*metrics: Metric) -> dict[str, Any]:
@@ -445,11 +555,25 @@ def result_payload(
         }
 
     if include_series and result.series is not None and result.drawdown is not None:
+        days = result.series.days
+        # **Only the curves that actually cover the calendar.**
+        #
+        # `drawdown_metrics` returns a `DrawdownMetrics` with an EMPTY curve on
+        # its non-finite-wealth branch -- a state it models deliberately -- and
+        # the old sampler returned `[]` for it. Passing it here raised an
+        # `IndexError` out of a render instead, which is a 500 where the engine
+        # already had a sentence explaining itself.
+        lines = [
+            line
+            for line in (result.drawdown.wealth, result.drawdown.curve)
+            if len(line) == len(days)
+        ]
+        drawn = chart_indexes(lines, len(days)) if lines else []
         payload["series"] = {
-            "wealth": _thin(result.series.days, result.drawdown.wealth),
-            "drawdown": _thin(result.series.days, result.drawdown.curve),
+            "wealth": _drawn_line(days, result.drawdown.wealth, drawn),
+            "drawdown": _drawn_line(days, result.drawdown.curve, drawn),
             "observations": len(result.series),
-            "charted": min(len(result.series), CHART_POINTS),
+            "charted": len(drawn),
             "rebalances": [d.isoformat() for d in result.series.rebalance_days],
         }
 

@@ -5440,6 +5440,144 @@ to be asserted. Fifteen mutations, all caught.
 Testing: `... pytest services/analytics/tests/test_time_provenance.py
 tests/test_modeled_stress.py -q` (~4 s, no DB).
 
+## The Analytics and Benchmarks charts became inspectable (RC16 Part 2.5.1)
+
+Not a phase. It adds no engine, no objective, no route and no migration -- head
+stays at **018** -- and it writes nothing. It makes four charts answer the
+question they could not: *what date is this, and what was it worth?*
+
+| Concern | File |
+|---|---|
+| **The one interactive chart primitive** | `ramos/api/charts.py` -- `line_chart` |
+| Its unit contract | `charts.py` -- `LINE_UNITS`, `unit_formatter` |
+| The interaction layer | `api/static/js/chart.js` |
+| **The sample that keeps a line's extremes** | `pipeline/analytics.py` -- `chart_indexes`, `_points_at` |
+| The two Analytics charts | `api/analytics.py` -- `_chart`, `_growth`, `_drawdown_panel` |
+| The two Benchmarks overlays | `api/comparison.py` -- `_overlay` |
+| The timeframe control, both screens | `_frames` / `_narrow` in each |
+
+### Nothing new was built. Two screens stopped declining to use what existed
+
+`line_chart` has had real x and y axes, nice-number ticks, gridlines, a zero
+reference, a pointer crosshair that snaps to the nearest REAL observation,
+per-series markers, a keyboard scrubber with a live readout, a legend carrying
+end values and the whole figure as a table since the Stats and Scenarios screens
+were built. Analytics and Benchmarks each hand-rolled a `viewBox="0 0 100 40"`
+with `preserveAspectRatio="none"` instead -- stretched to whatever width the
+column happened to be, so a slope on screen corresponded to no consistent rate,
+with no axis, no ticks and no interaction of any kind. The only scale furniture
+was a four-cell strip printing the first day, the low, the high and the last
+day, in which the low and the high sat in the middle of the row rather than at
+the values they described.
+
+That is the same shape as the Risk and Reward scatter one pass earlier, and it
+has the same answer: migrate, do not rebuild. The four charts gained axes,
+ticks, a crosshair, a tooltip, touch, keyboard and a data table without a line
+of new JavaScript.
+
+**The x axis is the session index, not calendar distance.** That is the
+primitive's convention and the right one for a trading series: the unit is a
+session, and spacing by calendar time draws a gap every weekend. Tick GRAIN does
+follow the calendar -- `_date_ticks` reads weekly, monthly, quarterly or yearly
+off the span, and only ever places a tick on a session the data contains,
+because a generated tick lands on a weekend about a third of the time and has no
+x position.
+
+### The sampler was dropping the number the panel reported
+
+`_thin` was a plain stride: every k-th observation, everything between
+discarded. On nineteen years the stride is about ten sessions, wide enough to
+step over a one-day dislocation entirely -- and the consequence was not
+cosmetic. The drawdown panel reports `max_drawdown` from the FULL curve while
+the line beside it bottomed out wherever the stride happened to land. Measured
+on a 4,900-session fixture with its trough at index 3,117: the stride picked
+3,103, 3,113 and 3,123, and missed it by four sessions.
+
+It mattered less while the chart could not be interrogated. With a crosshair a
+reader scrubs to the lowest drawn point and reads a number that disagrees with
+the headline.
+
+`chart_indexes` buckets the series and keeps each bucket's **minimum and
+maximum**, so a global extreme is the extreme of its own bucket and cannot be
+dropped, plus the first and last day. **One index set across every line**, which
+is the other half of the contract: a crosshair names one session and reads every
+subject at it, which is only meaningful if point k of each line is the same day.
+Sampling each subject at its own extremes would have given each its own calendar
+and quietly ended the guarantee `align.py` exists to provide.
+
+`series.charted` is now the actual drawn count. It was
+`min(observations, CHART_POINTS)`, and the sampler dedupes, so the screen
+printed "drawn from 480 points" over a line that had fewer.
+
+### A chart declares its unit
+
+`line_chart` spelled every value with `d.pct`, hardcoded in four places. Every
+caller happened to be charting a fraction, so it happened to be right -- which
+is not the same as being a contract. The first caller with a wealth index would
+have had 1.18 rendered as "118.00%" on the axis, in the legend, in the tooltip
+and in the table, with nothing in the signature to have warned them.
+
+`unit` is now declared and `unit_formatter` **raises** on one the chart cannot
+spell. A silent fallback to percent is exactly the failure the table prevents:
+it puts a wrong number under a correct heading rather than leaving a gap.
+
+All four migrated charts are `percent`, and both Analytics series are fractions
+for a reason worth writing down: growth is the wealth index **less one**, so the
+axis reads as a return rather than as a multiple nobody asked for.
+
+### Both screens can now be asked about a period
+
+Neither had a timeframe selector; both engines had accepted one for phases.
+`analyze_version(start=)` and `compare_subjects(start=)` make Phase 2 and Phase
+3 load, align and analyse over the narrower window -- the window is a parameter
+to the engine, never a slice of its answer, because truncating a wider result
+leaves every weight path anchored at the old start.
+
+Two passes, and the second only when it would change something: the offers
+cannot be built without knowing how far the data reaches, and with MAX selected
+`frame.start` is `None` so the common case costs what it always did. A window
+the data cannot fill is offered **disabled with its reason** rather than hidden.
+
+**The requested frame is read off the engine's own stamp.**
+`AnalyticsConventions.window_spec` is what `analyze_version` was actually told,
+so the caption cannot claim a window the figures were not computed over.
+Threading the frame down from the route would have given five call sites the
+chance to disagree with the engine and with each other.
+
+Measured on a model holding 899 sessions: MAX and 3Y both draw the full history
+and say "Full stored history" (3Y is offered disabled, since the history is
+shorter than three years); 1Y draws 365, 6M 182, 3M 92, each with its own
+caption and its own dates.
+
+### What the frontend is still not allowed to do
+
+`chart.js` locates an observation and displays a string the server already
+formatted. It computes nothing, and **it never constructs a `Date`** -- days
+travel as ISO strings in `data-days` and as pre-rendered labels in
+`data-daylabels`, and are only ever compared. That is what makes a
+timezone-shifted trading day structurally impossible rather than merely
+unlikely, and `test_chart_interaction.py` asserts it against the executable
+script with the comments stripped.
+
+`chart.js` hardcodes the four plot pads despite a comment claiming it reads them
+off the viewBox -- only the width and height come from there. If `PAD_L` moves
+in Python and not in the script, the crosshair maps a pointer to the wrong date,
+silently, with the line still drawn correctly. There is a test for that now.
+
+### What mutation testing found in this pass's own tests
+
+Two of the twelve mutations were **MISSED**, and both were instructive. The
+first two -- removing an axis -- were written as `x_labels = "" or "".join(...)`,
+which in Python evaluates to the join: the mutation did not mutate, and the test
+was right not to fail. And the timeframe test asserted the narrowing only inside
+`if len(narrow) < len(wide)`, so an implementation that ignored the selection
+entirely satisfied it; whether a model CAN narrow is a fact about its stored
+history, so it is computed from the dates and then asserted unconditionally.
+Twelve mutations, all caught after the repair.
+
+Testing: `... pytest services/analytics/tests/test_chart_interaction.py -q`
+(~20 s; the pure half needs no DB).
+
 ---
 
 The roadmap is complete through Phase 9, and the cockpit, Stats and the client

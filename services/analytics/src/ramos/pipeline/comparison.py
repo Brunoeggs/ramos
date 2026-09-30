@@ -50,7 +50,12 @@ from ramos.config import settings
 from ramos.db import analytics as store
 from ramos.db import benchmarks as benchmark_store
 from ramos.db import portfolios as portfolio_store
-from ramos.pipeline.analytics import build_security_inputs, _serializable, _thin
+from ramos.pipeline.analytics import (
+    build_security_inputs,
+    _points_at,
+    _serializable,
+    chart_indexes,
+)
 from ramos.portfolio.types import ConstructionMode, PortfolioView
 from ramos.portfolio.view import build_view
 
@@ -361,30 +366,39 @@ def comparison_payload(
     }
 
     if include_series and aligned.days:
+        # **One sample, computed across every subject and both curves.**
+        #
+        # `AlignedComparison` guarantees all subjects sit on one calendar, and
+        # the charted lines have to keep that: a tooltip over this figure names
+        # ONE session and reads every subject at it, which is only meaningful if
+        # point k of each line is the same day. Sampling each subject separately
+        # -- which is what a per-line call does now that the sampler keeps each
+        # line's own extremes -- would give each its own day list and quietly
+        # end that guarantee. `test_the_charted_lines_share_one_calendar` is the
+        # test that would catch it.
+        #
+        # The union also means a trough belonging to only one subject survives
+        # on the shared calendar, so the benchmark's worst day is drawn even
+        # when the portfolio was flat through it.
+        lines = [
+            path
+            for path in list(aligned.wealth.values()) + list(aligned.drawdown.values())
+        ]
+        drawn = chart_indexes(lines, len(aligned.days), CHART_POINTS)
         payload["series"] = {
             "observations": len(aligned.days),
-            "charted": min(len(aligned.days), CHART_POINTS),
+            "charted": len(drawn),
             "wealth": {
-                key: _thin_points(aligned.days, path)
+                key: _points_at(aligned.days, path, drawn)
                 for key, path in sorted(aligned.wealth.items())
             },
             "drawdown": {
-                key: _thin_points(aligned.days, path)
+                key: _points_at(aligned.days, path, drawn)
                 for key, path in sorted(aligned.drawdown.items())
             },
         }
 
     return _serializable(payload)
-
-
-def _thin_points(days: tuple[date, ...], values: tuple[float, ...]) -> list[dict]:
-    """Downsample one line, keeping its endpoints.
-
-    Every subject shares `days`, so every line is thinned on the same stride and
-    the lines stay comparable point for point rather than each being sampled
-    somewhere slightly different.
-    """
-    return _thin(days, values, CHART_POINTS)
 
 
 @dataclass(frozen=True, slots=True)

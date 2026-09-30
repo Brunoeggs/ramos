@@ -411,17 +411,74 @@ def test_the_screen_renders_every_phase_three_family(screen):
 
 
 def test_the_screen_draws_one_line_per_subject_with_a_legend(screen):
-    assert screen.count('class="line s1"') >= 1
-    assert screen.count('class="line s2"') >= 1
-    assert "series-legend" in screen
+    """One drawn line per subject, and a legend that names the benchmark.
+
+    The contract is unchanged; the class names are the shared primitive's. This
+    screen drew its own SVG with a bespoke four-slot palette and its own legend
+    markup until the charts became interactive, and now uses `charts.line_chart`
+    like Stats and Scenarios -- so the treatments are `lc-line q1..q5` and the
+    legend is `lc-legend`.
+    """
+    assert screen.count('class="lc-line q1"') >= 1
+    assert screen.count('class="lc-line q2"') >= 1
+    assert "lc-legend" in screen
     assert "reference" in screen, "the legend does not mark the benchmark"
+
+
+def test_the_benchmark_chart_is_inspectable(screen):
+    """THE POINT OF THE MIGRATION.
+
+    A portfolio manager has to be able to put a pointer on this chart and read
+    the exact session and every subject's value at it. That needs: the figure to
+    be wired for the interaction layer, a crosshair to move, a tooltip to write
+    into, the spine of real session dates, each line's own days and its
+    already-formatted values, and a keyboard scrubber for a reader who does not
+    use a pointer.
+
+    Asserted on the rendered markup rather than on the source, because the
+    contract this depends on spans three files -- Python emits, CSS styles, JS
+    reads -- and nothing type-checks the names.
+    """
+    for hook in (
+        "data-lc",            # the interaction layer binds to this
+        "data-days",          # the spine of real sessions
+        "data-daylabels",     # server-formatted, so JS never parses a date
+        "lc-cross",           # the crosshair
+        "lc-tip",             # the tooltip
+        "lc-scrub",           # the keyboard path
+    ):
+        assert hook in screen, f"the chart is not inspectable: {hook} is missing"
+    assert 'data-d="' in screen, "a line does not carry its own days"
+    assert 'data-t="' in screen, "a line does not carry its formatted values"
+
+
+def test_the_benchmark_chart_has_both_axes(screen):
+    """Explicit axes, with labels a reader can read a value off.
+
+    The previous chart had neither: its only scale furniture was a four-cell
+    strip printing the first day, the low, the high and the last day, with the
+    low and high sitting in the middle of the row rather than at the values they
+    described.
+    """
+    assert "lc-ylab" in screen, "no y axis labels"
+    assert "lc-xlab" in screen, "no x axis labels"
+    assert re.search(r'class="lc-ylab"[^>]*>-?[\d.,]+%<', screen), (
+        "the y axis carries no percentage tick"
+    )
+
+
+def test_the_benchmark_chart_is_not_stretched(screen):
+    """`preserveAspectRatio="none"` stretched the old chart to its container, so
+    a slope on screen corresponded to no consistent rate."""
+    figure = screen[screen.index("data-lc") :]
+    assert "preserveAspectRatio" not in figure[: figure.index("</svg>")]
 
 
 def test_the_growth_legend_agrees_with_the_side_by_side_table(screen):
     """They are the same number and appeared as 2170.97% and 2070.97% once — a
     wealth multiple beside a return, one digit apart, on one page."""
     text = _visible(screen)
-    legend = re.findall(r"class=\"value\">([-\d,.]+%)<", screen)
+    legend = re.findall(r'class="lc-end">([-\d,.]+%)<', screen)
     assert legend, "the chart legend carries no values"
     for value in legend[:2]:
         assert value in text

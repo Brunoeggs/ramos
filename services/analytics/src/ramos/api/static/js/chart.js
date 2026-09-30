@@ -231,7 +231,14 @@
             rows[k].label + " " + (rows[k].absent ? "no value" : rows[k].text)
           );
         }
-        readout.textContent = parts.join(" · ");
+        var sentence = parts.join(" · ");
+        readout.textContent = sentence;
+        /* The slider's OWN announcement. Without `aria-valuetext` a range
+         * input announces its raw value -- "412" -- because that is what it
+         * is. The reader then hears a meaningless ordinal before the live
+         * region catches up, and on a slider that IS the value they are
+         * moving through, the date is the only useful name it has. */
+        if (scrub) scrub.setAttribute("aria-valuetext", sentence);
       }
     }
 
@@ -282,8 +289,16 @@
     // natively on a range input; nothing is bound for them here.
     if (scrub) {
       scrub.addEventListener("input", function () {
-        paint(parseInt(scrub.value, 10) || 0);
+        /* `true` is the whole point of this handler and it was missing.
+         * `paint` writes the live region only when asked to, and the comment
+         * above claimed this was the caller that asks -- it was not, so a
+         * keyboard reader moved the slider and heard nothing at all. The
+         * tooltip updated, which is why it looked as though it worked. */
+        paint(parseInt(scrub.value, 10) || 0, true);
       });
+      /* The crosshair is left standing when focus leaves the slider, because
+       * only `pointerleave` cleared it. */
+      scrub.addEventListener("blur", clear);
     }
 
     // --- legend emphasis. A press, not a hover: hovering a legend to dim four

@@ -337,7 +337,18 @@
    grid separates it from the value. In a key/value cell an inline span runs
    straight on from the number it annotates — "2070.97%Compounded daily returns"
    — so this one is a block with its own leading. */
-/* ------------------------------------------------------- overlaid series */
+/* The overlaid-series rules that used to live here are gone with the markup
+   they styled. The Benchmarks comparison drew its own stretched 100x40 chart
+   with a bespoke four-slot palette and its own legend; it now uses the shared
+   interactive primitive at the end of this sheet, which brings its own line
+   treatments, its own legend and a crosshair none of this had.
+
+   The base single-line rules above are NOT dead -- the dashboard's risk-free
+   rate history and the scenario path chart still use them.
+
+   No selector is named in this comment. Several tests in this project locate a
+   scope by plain substring search over the sheet, and a comment that quotes a
+   selector moves that index into the wrong block. */
 
 /* A comparison draws several lines on one pair of axes. `.series` styles exactly
    one, so an overlay needs its own slot per subject — and the slots have to be
@@ -347,48 +358,6 @@
 
    Four slots. Beyond four subjects a line chart stops being readable whatever the
    palette does, and the screen offers three. */
-.series.overlay svg { height: 148px; }
-.series.overlay .line { stroke-width: 1.5; }
-
-.series .s1 { stroke: var(--accent); }
-.series .s2 { stroke: var(--neg); stroke-dasharray: 5 3; }
-.series .s3 { stroke: var(--warn); stroke-dasharray: 2 2.5; }
-.series .s4 { stroke: var(--info); stroke-dasharray: 8 3 2 3; }
-
-.series .area.s1 { fill: color-mix(in oklab, var(--accent) 10%, transparent); stroke: none; }
-
-/* The legend carries the same swatch treatment the coverage timeline uses, so a
-   reader who has learned one has learned both. */
-.series-legend {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--s-2) var(--s-4);
-  padding: 0 var(--edge-x) var(--s-3);
-  font-size: var(--t-micro);
-  color: var(--muted);
-}
-
-.series-legend > span { display: inline-flex; align-items: center; gap: var(--s-2); }
-
-.series-legend .swatch {
-  width: 18px;
-  height: 0;
-  border-top-width: 2px;
-  border-top-style: solid;
-  flex: none;
-}
-
-.series-legend .swatch.s1 { border-top-color: var(--accent); }
-.series-legend .swatch.s2 { border-top-color: var(--neg); border-top-style: dashed; }
-.series-legend .swatch.s3 { border-top-color: var(--warn); border-top-style: dotted; }
-.series-legend .swatch.s4 { border-top-color: var(--info); border-top-style: dashed; }
-
-.series-legend .value { font-family: var(--mono); color: var(--ink-2); }
-
-/* The subject a comparison measures everything else against. Marked in the legend
-   rather than only in prose, because "which one is the benchmark" is the first
-   question a reader asks of any comparison chart. */
-.series-legend .reference { color: var(--faint); }
 
 .metric-why {
   display: block;
@@ -2752,8 +2721,14 @@ tr.sub > td {
   overflow: visible;
 }
 
+/* **These were not being drawn at all.** The stroke was `var(--hair)`, and
+   `--hair` is a WIDTH token (1px) -- `stroke: 1px` is not a colour, so the
+   declaration was invalid and every gridline rendered with no stroke. A reader
+   had axis tick labels with nothing to read across from, on every line chart in
+   the product. Found by review; the zero line was unaffected because it sets
+   its own colour below. */
 .lc-grid {
-  stroke: var(--hair);
+  stroke: var(--rule);
   stroke-width: 1;
   vector-effect: non-scaling-stroke;
 }
@@ -2764,11 +2739,27 @@ tr.sub > td {
   stroke: var(--rule-2);
 }
 
+/* Sized in USER UNITS against a 1000-wide viewBox, so the rendered size is
+   whatever the column width divides it down to. At 11u in a 360px column that
+   is about 4px -- unreadable, and page zoom narrows the column at the same
+   rate so zooming does not help. The breakpoints below raise the units as the
+   column narrows, which is the same correction the risk-and-reward scatter
+   already carries. */
 .lc-ylab,
 .lc-xlab {
   font-family: var(--mono);
-  font-size: 11px;
+  font-size: 15px;
   fill: var(--faint);
+}
+
+@media (max-width: 1000px) {
+  .lc-ylab,
+  .lc-xlab { font-size: 19px; }
+}
+
+@media (max-width: 720px) {
+  .lc-ylab,
+  .lc-xlab { font-size: 24px; }
 }
 
 .lc-line {
@@ -2781,9 +2772,14 @@ tr.sub > td {
 
 /* Five slots. Colour AND dash, never colour alone -- `test_frontend` already
    asserts this application does not encode meaning in hue for classification,
-   and a line chart is the same problem. The first four match `.series .s1-.s4`
-   on the Benchmarks screen so a reader moving between the two screens does not
-   have to relearn which line is the model. */
+   and a line chart is the same problem.
+
+   These four treatments were duplicated by the Benchmarks screen's own
+   four-slot palette, and this comment used to point at it so a reader moving
+   between the two screens would not have to relearn which line was the model.
+   That duplicate is gone: Benchmarks draws with this primitive now, so the two
+   screens match because they are the same code rather than because two
+   palettes were kept in step by hand. */
 .lc-line.q1 { stroke: var(--accent); }
 .lc-line.q2 { stroke: var(--neg); stroke-dasharray: 5 3; }
 .lc-line.q3 { stroke: var(--warn); stroke-dasharray: 2 2.5; }
@@ -3146,7 +3142,11 @@ a.chip:hover { text-decoration: underline; }
 a.chip:active { transform: scale(0.97); }
 
 a.chip:focus-visible {
-  outline: 2px solid var(--focus);
+  /* `--focus` is not a token this project defines, so this declaration was
+     invalid -- and because it outranks the base focus ring on specificity, the
+     element ended up with NO visible focus indicator at all. The base ring uses
+     the accent, so this does too. */
+  outline: 2px solid var(--accent);
   outline-offset: 2px;
   text-decoration: none;
 }
@@ -3293,7 +3293,9 @@ a.chip:focus-visible {
   border: 1px solid var(--rule);
   border-radius: var(--r-sm);
   background: var(--raised);
-  box-shadow: var(--shadow-2);
+  /* `--shadow-2` is undefined here as well. The border carries the popup on
+     its own, so the declaration is dropped rather than replaced with a shadow
+     nobody chose. */
   color: var(--ink-2);
   font-size: var(--t-micro);
   line-height: 1.4;
@@ -3318,7 +3320,11 @@ a.chip:focus-visible {
 }
 
 .seg-off:focus-visible {
-  outline: 2px solid var(--focus);
+  /* `--focus` is not a token this project defines, so this declaration was
+     invalid -- and because it outranks the base focus ring on specificity, the
+     element ended up with NO visible focus indicator at all. The base ring uses
+     the accent, so this does too. */
+  outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
 

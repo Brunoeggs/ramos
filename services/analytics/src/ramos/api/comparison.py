@@ -24,10 +24,17 @@ from typing import Any
 from fastapi import APIRouter, Query
 from fastapi.responses import HTMLResponse
 
+from ramos import provenance
+from ramos.api import charts
 from ramos.api import design as d
+from ramos.deliverables import format as fmt
 from ramos.api import workspace
 from ramos.api.design import esc, icon
+from collections.abc import Sequence
+from urllib.parse import urlencode
+
 from ramos.comparison import ComparisonStatus, SubjectKind, SubjectRef
+from ramos.comparison import timeframes
 from ramos.db import benchmarks as benchmark_store
 from ramos.db import portfolios as store
 from ramos.pipeline.comparison import (
@@ -46,12 +53,6 @@ log = logging.getLogger(__name__)
 #: the screen's own position is carried by the workspace navigation and the
 #: breadcrumb, which name the model as well as the section.
 SECTION = "models"
-
-#: How many subjects a line chart can carry before it stops being readable. The
-#: engine takes any number; the screen offers this many, and says so rather than
-#: pretending the control is the limit.
-MAX_CHARTED = 4
-
 
 def _conn():
     from ramos.db.engine import session
@@ -151,9 +152,126 @@ def _relative_table(metrics: dict[str, Any]) -> str:
 # ============================================================ the overlay chart
 
 
-def _slot(index: int) -> str:
-    """Which of the four line treatments a subject gets. Stable by position."""
-    return f"s{min(index + 1, MAX_CHARTED)}"
+def _frames(
+    portfolio: str, benchmark: str, offers: Sequence[Any], current: str
+) -> str:
+    """The timeframe control: links, so it works with scripting off.
+
+    Every control on this screen already carries the whole state in its href;
+    this one does the same, so a windowed comparison is bookmarkable and the
+    back button behaves. An unavailable timeframe is rendered disabled and
+    focusable with its reason attached rather than hidden -- a reader who cannot
+    find 5Y cannot otherwise tell whether the product lacks it or their model
+    does.
+    """
+    if not offers:
+        return ""
+    items = []
+    for offer in offers:
+        if not offer.available:
+            items.append(
+                f'<span class="seg-off" tabindex="0" role="note" '
+                f'data-why="{esc(offer.why)}" aria-disabled="true">'
+                f"{esc(offer.label)}"
+                f'<span class="u-sr"> — unavailable. {esc(offer.why)}</span></span>'
+            )
+            continue
+        # **Stay in the workspace, and keep the model.**
+        #
+        # Omitting the portfolio inside a workspace while still linking to the
+        # LEGACY path was the worst version of this: that route has no ambient
+        # model, so it fell back to whichever portfolio came first and the
+        # reader was silently shown a different book's 1Y figures under the tab
+        # they had just clicked.
+        ws = workspace.active()
+        parts = [("benchmark", benchmark), ("window", offer.key)]
+        if ws is None:
+            parts.insert(0, ("portfolio", portfolio))
+        query = urlencode(parts)
+        href = (
+            f"{workspace.href(ws.model_id, '/benchmarks')}?{query}"
+            if ws is not None
+            else f"/benchmarks?{query}"
+        )
+        items.append(
+            f'<a href="{esc(href)}"'
+            + (' aria-current="true"' if offer.key == current else "")
+            + f">{esc(offer.label)}</a>"
+        )
+    return (
+        '<div class="perf-frames" role="group" aria-label="Timeframe">'
+        f'<div class="segmented">{"".join(items)}</div></div>'
+    )
+
+
+def _narrow(
+    conn: Any, refs: Any, benchmark_key: str, result: Any, window: str
+) -> tuple[Any, tuple[Any, ...]]:
+    """Re-compare over the requested timeframe, and offer what the data has.
+
+    Two passes, and the second only when it would change something -- the same
+    construction `pipeline.performance` uses and for the same reasons. The
+    offers cannot be built without knowing how far the shared history reaches,
+    which is what the first pass establishes; and with MAX selected, which is
+    the default, `frame.start` is `None` and there is no second pass at all.
+
+    **The window is a parameter to the engine, never a slice of its answer.**
+    `compare_subjects(start=)` makes Phase 3 load, align and analyse over the
+    narrower window, so every weight path is anchored at the new start. Slicing
+    a wider result would leave them anchored at the old one, which is the defect
+    `SubjectPanel` records.
+    """
+    # The window lives on the ALIGNED comparison, which is the canonical object
+    # every Phase 3 metric reads -- `ComparisonResult` carries it rather than
+    # owning one, so there is exactly one answer about which sessions were
+    # measured.
+    aligned = getattr(result, "aligned", None)
+    conventions = getattr(aligned, "conventions", None)
+    start = getattr(conventions, "effective_start", None)
+    end = getattr(conventions, "effective_end", None)
+    if start is None or end is None:
+        return result, (), None
+    offers = timeframes.offers(anchor=end, earliest=start)
+    if not window:
+        return result, offers, None
+    frame = timeframes.timeframe(window)
+    requested = frame.start(end)
+    if requested is None or requested <= start:
+        # Nothing to narrow, so no frame: the figures are the whole shared
+        # history and the tab has to say so.
+        return result, offers, None
+    try:
+        narrowed = compare_subjects(
+            conn,
+            refs,
+            benchmark_key=benchmark_key,
+            start=requested,
+            window_spec=frame.key,
+        )
+    except Exception as exc:  # noqa: BLE001 - the wider answer is still good
+        log.warning("benchmarks: %s window failed: %s", frame.key, exc)
+        return result, offers, None
+    narrowed_aligned = getattr(narrowed, "aligned", None)
+    if narrowed is None or getattr(narrowed_aligned, "status", None) is not getattr(
+        aligned, "status", None
+    ):
+        # **Fall back under MAX's own name.** Leaving the requested frame marked
+        # current over figures measured on a different window is the
+        # mislabelling `pipeline.performance` had to fix once already.
+        return result, offers, None
+    return narrowed, offers, frame
+
+
+def _basis(payload: Mapping[str, Any]) -> Any:
+    """The window every figure on this screen is measured over.
+
+    `ComparisonConventions` is the one carrier that already distinguished
+    requested from effective, so the adapter reads both off the payload rather
+    than being told either.
+    """
+    return provenance.from_comparison_window(
+        payload.get("window"), source="Phase 3 comparison"
+    )
 
 
 def _overlay(
@@ -163,19 +281,39 @@ def _overlay(
     key: str,
     label: str,
     note: str,
-    negative: bool = False,
+    caption: str = "",
+    basis: Any = None,
     offset: float = 0.0,
 ) -> str:
-    """Several subjects on one pair of axes, drawn as server-rendered SVG.
+    """Several subjects on one pair of axes, drawn by the shared primitive.
 
-    One shared vertical scale across every line — separate scales would make two
-    subjects look alike while their returns differed by a factor of three, which
-    is the opposite of what a comparison chart is for.
+    **What this replaced.** A `viewBox="0 0 100 40"` with
+    `preserveAspectRatio="none"`, stretched to a fixed 148px height -- so the
+    vertical axis was exaggerated by roughly 3.7x at a typical width and a slope
+    on screen corresponded to no consistent rate -- carrying no axis, no ticks,
+    no gridlines, no tooltip and no interaction. A reader could see that one line
+    finished above another and could not ask what either was worth on any
+    particular day, which is the question a benchmark comparison exists to
+    answer.
 
-    `offset` shifts every line by a constant. The wealth matrix is an index
-    starting at 1.0, and charting it raw put "2170.97%" in the legend beside a
-    table reading "2070.97%" for the same subject — a multiple and a return, one
-    number apart, on one screen. Passing -1.0 turns the index into growth.
+    `charts.line_chart` supplies all of it, and the multi-series case is the one
+    it was built for: one shared vertical scale, a legend carrying each
+    subject's ending value, a crosshair that snaps to a real session and marks
+    EVERY subject at that same session, and the whole figure as a table.
+
+    **One session across every line, and that is guaranteed upstream rather than
+    arranged here.** `AlignedComparison` intersects its subjects onto one
+    calendar -- `align.py` says intersection, never forward fill -- and
+    `comparison_payload` samples every subject at one shared index set. So a
+    crosshair at a given x reads each subject at the same real trading day, and
+    no value is interpolated for a subject that did not trade. Nothing in this
+    function has to enforce that; it only has to not break it, which is why the
+    points are passed through untouched.
+
+    `offset` shifts every line by a constant, and exists for exactly one reason:
+    the wealth matrix is an index starting at 1.0 and `-1.0` turns it into a
+    cumulative return. Applied to every subject identically, so no subject is
+    normalised differently from another.
     """
     raw = series.get(key) or {}
     lines = {
@@ -186,59 +324,61 @@ def _overlay(
     }
     charted = [s for s in subjects if lines.get(s["key"])]
     if len(charted) < 2:
-        return ""
-
-    values = [p["value"] for s in charted for p in lines[s["key"]]]
-    if not values:
-        return ""
-    low, high = min(values), max(values)
-    span = (high - low) or 1.0
-    days = [p["day"] for p in lines[charted[0]["key"]]]
-    n = max(len(days) - 1, 1)
-
-    def path(points: list[dict[str, Any]]) -> str:
-        return " ".join(
-            f"{i / n * 100:.3f},{38 - (p['value'] - low) / span * 34:.3f}"
-            for i, p in enumerate(points)
+        # **Said, not skipped.** This returned an empty string, so the section
+        # vanished with no heading and no sentence -- and a missing section is
+        # harder to notice than a missing number. A reader who came looking for
+        # the growth chart could not tell whether the product lacks it, their
+        # model lacks the history, or something failed.
+        return d.section(
+            d.callout(
+                "<p>This chart needs at least two subjects with a shared "
+                "history to draw. Fewer than two have one over this window.</p>",
+                icon_name="info",
+            ),
+            heading=label,
+            meta=d.provenance(basis),
         )
 
-    baseline = ""
-    if low <= 0.0 <= high:
-        y = 38 - (0.0 - low) / span * 34
-        baseline = f'<line class="base" x1="0" y1="{y:.3f}" x2="100" y2="{y:.3f}"/>'
-
-    drawn = "".join(
-        f'<polyline class="line {_slot(i)}" points="{path(lines[s["key"]])}"/>'
-        for i, s in enumerate(charted)
-    )
-    legend = "".join(
-        f'<span><span class="swatch {_slot(i)}"></span>'
-        f'<span>{esc(s["label"])}</span>'
-        f'<span class="value">{d.pct(lines[s["key"]][-1]["value"])}</span>'
-        + ('<span class="reference">reference</span>' if s["is_benchmark"] else "")
-        + "</span>"
-        for i, s in enumerate(charted)
-    )
-
     return d.section(
-        '<div class="panel"><div class="panel-body" style="padding:0">'
-        f'<div class="series overlay{" negative" if negative else ""}">'
-        '<svg viewBox="0 0 100 40" preserveAspectRatio="none" role="img" '
-        f'aria-label="{esc(label)} for {esc(", ".join(s["label"] for s in charted))}, '
-        f'{d.day(days[0])} to {d.day(days[-1])}">'
-        f"{baseline}{drawn}</svg>"
-        f'<div class="series-scale"><span>{d.day(days[0])}</span>'
-        f"<span>low {d.pct(low)}</span><span>high {d.pct(high)}</span>"
-        f"<span>{d.day(days[-1])}</span></div>"
-        f'<div class="series-legend">{legend}</div>'
-        "</div></div></div>",
+        charts.line_chart(
+            [
+                {
+                    "key": s["key"],
+                    "label": s["label"],
+                    "is_reference": s["is_benchmark"],
+                    "points": lines[s["key"]],
+                }
+                for s in charted
+            ],
+            id=f"cmp-{key}",
+            label=label,
+            note=note,
+            caption=caption,
+            # Both overlays are fractions: growth is the wealth index less one,
+            # drawdown is already a fraction of the running peak.
+            unit="percent",
+        ),
         heading=label,
-        meta=f"{d.count(series.get('observations'))} shared sessions",
-        note=note,
+        meta=d.provenance(basis) + _drawn_from(series),
+        note=d.provenance_note(basis),
     )
 
 
-# ============================================================ panels
+def _drawn_from(series: Mapping[str, Any]) -> str:
+    """How many of the window's sessions the lines actually draw.
+
+    Disclosed because the figure is inspectable now: a reader can scrub to a
+    point and read its date, so the fact that sessions exist between two drawn
+    points is a property of the figure they are entitled to.
+    """
+    charted = series.get("charted") or 0
+    total = series.get("observations") or 0
+    if not charted or not total or charted >= total:
+        return ""
+    return (
+        f'<span class="prov"> {fmt.SEPARATOR}drawn from '
+        f"{d.count(charted)} of {d.count(total)} sessions</span>"
+    )
 
 
 def _verdict_panel(verdict: dict[str, Any]) -> str:
@@ -960,6 +1100,7 @@ def _nothing_to_compare(registry: list[Any]) -> str:
 def benchmarks_screen(
     portfolio: str | None = None,
     benchmark: str = Query(default="sp500"),
+    window: str = Query(default=""),
 ) -> str:
     """One portfolio against one benchmark, with a computed explanation of the gap."""
     try:
@@ -984,6 +1125,9 @@ def benchmarks_screen(
                 # to build another.
                 log.warning("comparison subject not found: %s", exc)
                 return _subject_missing(str(exc), availability, portfolios)
+            result, offers, frame = _narrow(
+                conn, refs, chosen_benchmark, result, window
+            )
             payload = comparison_payload(result)
     except Exception as exc:
         if _is_database_failure(exc):
@@ -999,6 +1143,8 @@ def benchmarks_screen(
         chosen_portfolio=chosen_portfolio,
         chosen_benchmark=chosen_benchmark,
         substituted=selection.substituted,
+        offers=offers,
+        frame=frame,
     )
 
 
@@ -1028,6 +1174,8 @@ def _render(
     chosen_portfolio: str,
     chosen_benchmark: str,
     substituted: tuple = (),
+    offers: Sequence[Any] = (),
+    frame: Any = None,
 ) -> str:
     subjects = payload["subjects"]
     benchmark = next((s for s in subjects if s["is_benchmark"]), None)
@@ -1068,6 +1216,16 @@ def _render(
     subject_label = subject["label"] if subject else "Portfolio"
     benchmark_label = benchmark["label"] if benchmark else "Benchmark"
 
+    # Above every figure it governs: both charts and every relative metric on
+    # this screen are measured over the one window it selects.
+    # The tab marks the window that was MEASURED. `frame` is `None` on every
+    # fallback path, so MAX is current and the caption agrees with it.
+    body += _frames(
+        chosen_portfolio,
+        chosen_benchmark,
+        offers,
+        frame.key if frame is not None else timeframes.DEFAULT,
+    )
     body += _verdict_panel(payload["verdicts"].get(key, {}))
     body += _overlay(
         series,
@@ -1075,6 +1233,11 @@ def _render(
         key="wealth",
         label="Growth",
         offset=-1.0,
+        basis=_basis(payload),
+        caption=(
+            "Cumulative total return since the first shared session. Every line "
+            "starts at zero, so the shapes are comparable."
+        ),
         note="One unit invested on the first shared day, compounded by each "
              "subject's own daily returns. Every line starts at the same place so "
              "the shapes are comparable; nothing about the underlying returns is "
@@ -1087,7 +1250,11 @@ def _render(
         subjects,
         key="drawdown",
         label="Drawdown",
-        negative=True,
+        basis=_basis(payload),
+        caption=(
+            "Each subject against its own running peak, on one calendar. Zero "
+            "means at a new peak."
+        ),
         note="Each subject against its own running peak, drawn on one calendar. "
              "The overlay aligns time, not episodes: two subjects that fell at "
              "different moments keep their own peaks and troughs.",

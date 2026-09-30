@@ -977,25 +977,35 @@ def ws_holdings(model_id: UUID, version: int | None = None) -> str:
 
 
 @router.get("/models/{model_id}/analytics", response_class=HTMLResponse)
-def ws_analytics(model_id: UUID, version: int | None = None) -> str:
+def ws_analytics(
+    model_id: UUID,
+    version: int | None = None,
+    window: str = Query(default=""),
+) -> str:
     from ramos.api import analytics
 
     return _in_workspace(
         model_id,
         "analytics",
-        lambda: analytics.analytics_screen(portfolio=str(model_id), version=version),
+        lambda: analytics.analytics_screen(
+            portfolio=str(model_id), version=version, window=window
+        ),
     )
 
 
 @router.get("/models/{model_id}/benchmarks", response_class=HTMLResponse)
-def ws_benchmarks(model_id: UUID, benchmark: str = Query(default="sp500")) -> str:
+def ws_benchmarks(
+    model_id: UUID,
+    benchmark: str = Query(default="sp500"),
+    window: str = Query(default=""),
+) -> str:
     from ramos.api import comparison
 
     return _in_workspace(
         model_id,
         "benchmarks",
         lambda: comparison.benchmarks_screen(
-            portfolio=str(model_id), benchmark=benchmark
+            portfolio=str(model_id), benchmark=benchmark, window=window
         ),
     )
 

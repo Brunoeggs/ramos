@@ -78,6 +78,49 @@ MAX_SERIES = 5
 #: land on four or six.
 Y_TICKS = 5
 
+#: How a chart spells its values, on the axis and everywhere else.
+#:
+#: This was `d.pct`, hardcoded in four places, and every caller happened to be
+#: charting a fraction so it happened to be right. That is not the same as being
+#: a contract: the first caller with a wealth INDEX would have had 1.18 rendered
+#: as "118.00%" on the axis, in the legend, in the tooltip and in the table, with
+#: nothing in the signature to have warned them.
+#:
+#: Declared as data so the four sites read one formatter, and so a unit the chart
+#: cannot spell is a `KeyError` at render rather than a wrong number on a screen.
+LINE_UNITS: dict[str, Any] = {
+    # A fraction rendered as a percentage: 0.1842 -> "18.42%". Cumulative
+    # return, drawdown, volatility -- almost everything this application charts.
+    "percent": lambda v: d.pct(v),
+    # A plain multiple: a wealth index, a ratio, a score. 1.18 -> "1.18".
+    "ratio": lambda v: d.ratio(v),
+    # A money amount, with separators and no symbol -- the symbol is the
+    # caller's, because this application does not assume a currency.
+    "money": lambda v: d.money(v),
+}
+
+#: What a caller gets if it says nothing. Percent, because that is what every
+#: existing caller charts and changing their output was not the point of adding
+#: the parameter.
+DEFAULT_UNIT = "percent"
+
+
+def unit_formatter(unit: str):
+    """The one formatter a chart spells all of its values with.
+
+    Raises on an unknown unit rather than falling back. A silent fallback to
+    percent is exactly the failure this table exists to prevent -- it would put
+    "118.00%" under a heading that says the axis is an index, which is a wrong
+    number rather than a missing one.
+    """
+    try:
+        return LINE_UNITS[unit]
+    except KeyError:
+        raise ValueError(
+            f"{unit!r} is not a unit this chart can spell; "
+            f"declare one of {sorted(LINE_UNITS)}"
+        ) from None
+
 
 def slot(index: int) -> str:
     """Which line treatment a series gets. Stable by position, clamped."""
@@ -222,6 +265,8 @@ def line_chart(
     label: str,
     note: str = "",
     caption: str = "",
+    unit: str = DEFAULT_UNIT,
+    measure: str = "cumulative return",
 ) -> str:
     """A large multi-series chart of cumulative return, with axes and a readout.
 
@@ -235,10 +280,23 @@ def line_chart(
     subjects look alike while their returns differed by a factor of three, which
     is the opposite of what a comparison chart is for -- the same reasoning
     `api/comparison._overlay` records.
+
+    `unit` is how every value on the figure is spelled -- the axis, the legend's
+    end values, the tooltip and the table all read one formatter, so they cannot
+    disagree about what the numbers mean.
+
+    `measure` is what the values ARE, in words, for the caption and the table's
+    accessible name. It was hardcoded to "cumulative return", which is right for
+    three of the four charts in this product and announced the drawdown chart --
+    "Below the previous peak" -- as a cumulative return to anyone who could not
+    see it. It follows that every series on one
+    chart must share a unit; a caller with two genuinely different units has two
+    charts, because one axis cannot be labelled for both.
     """
     drawn = _usable(series)
     if not drawn:
         return ""
+    fmt = unit_formatter(unit)
 
     values = [p["value"] for s in drawn for p in s["points"]]
     lo, hi = min(values), max(values)
@@ -272,11 +330,37 @@ def line_chart(
     # no longer a branch a wrong position could come out of. ISO dates sort
     # lexicographically, which is why this is a plain `sorted`.
     spine_days = sorted({p["day"] for s in drawn for p in s["points"]})
-    index_of = {day: i for i, day in enumerate(spine_days)}
-    n = max(len(spine_days) - 1, 1)
+
+    # **x comes from the session's TRUE ordinal where the caller supplies one.**
+    #
+    # Position in the drawn sample is only a faithful proxy for position in time
+    # while the sample is evenly spaced. `pipeline.analytics.chart_indexes`
+    # keeps each bucket's extremes, so it is not: two adjacent drawn points can
+    # be one session apart or twenty. Placing both gaps at the same width bunches
+    # a volatile stretch, stretches a calm one, and moves every date tick off the
+    # session it belongs to.
+    #
+    # So a point may carry `i`, its index in the FULL session calendar, and the
+    # axis is laid out on that. The fallback is the old sample-position rule,
+    # for a caller that has no ordinal to give -- a scenario replay builds its
+    # subjects independently and has no single calendar to be an ordinal in.
+    ordinal_of = {
+        p["day"]: p["i"]
+        for s in drawn
+        for p in s["points"]
+        if isinstance(p.get("i"), int)
+    }
+    if len(ordinal_of) == len(spine_days):
+        lo_ord = min(ordinal_of.values())
+        hi_ord = max(ordinal_of.values())
+        span_ord = max(hi_ord - lo_ord, 1)
+        position = {d: (ordinal_of[d] - lo_ord) / span_ord for d in spine_days}
+    else:
+        last = max(len(spine_days) - 1, 1)
+        position = {d: i / last for i, d in enumerate(spine_days)}
 
     def x_of(day: str) -> float:
-        return PAD_L + index_of[day] / n * plot_w
+        return PAD_L + position[day] * plot_w
 
     # --- gridlines and y labels
     grid = "".join(
@@ -288,14 +372,19 @@ def line_chart(
     )
     y_labels = "".join(
         f'<text class="lc-ylab" x="{PAD_L - 8:.1f}" y="{y_of(t) + 3.5:.2f}" '
-        f'text-anchor="end">{esc(d.pct(t))}</text>'
+        f'text-anchor="end">{esc(fmt(t))}</text>'
         for t in ticks
     )
 
     # --- x labels
+    # Placed with `x_of` on the same scale as the lines, so a tick sits over the
+    # session it names. Built from the spine's own days, so a tick only ever
+    # lands on a session the data contains.
+    _last = max(len(spine_days) - 1, 1)
     x_labels = "".join(
-        f'<text class="lc-xlab" x="{PAD_L + i / n * plot_w:.2f}" '
-        f'y="{HEIGHT - PAD_B + 18:.1f}" text-anchor="{_anchor(i, n)}">{esc(text)}</text>'
+        f'<text class="lc-xlab" x="{x_of(spine_days[i]):.2f}" '
+        f'y="{HEIGHT - PAD_B + 18:.1f}" '
+        f'text-anchor="{_anchor(i, _last)}">{esc(text)}</text>'
         for i, text in _date_ticks(spine_days)
     )
 
@@ -331,7 +420,7 @@ def line_chart(
             f'data-key="{esc(str(s["key"]))}" '
             f'data-label="{esc(str(s["label"]))}" '
             f'data-d="{",".join(p["day"] for p in points)}" '
-            f'data-t="{",".join(d.pct(p["value"]) for p in points)}"/>'
+            f'data-t="{",".join(fmt(p["value"]) for p in points)}"/>'
         )
 
     # --- the crosshair, empty until something moves it
@@ -364,7 +453,7 @@ def line_chart(
         f'data-first="{esc(spine_days[0])}" data-last="{esc(spine_days[-1])}" '
         f'data-days="{esc(",".join(spine_days))}" '
         f'data-daylabels="{esc(day_labels)}">'
-        + _legend(series, drawn)
+        + _legend(series, drawn, fmt)
         + '<div class="lc-plot">'
         + svg
         # The visual tooltip, and it is a *separate node* from the `<output>`
@@ -375,10 +464,10 @@ def line_chart(
         + '<div class="lc-tip" hidden aria-hidden="true"></div>'
         + "</div>"
         + _scrubber(id, spine_days)
-        + _figcaption(label, caption, drawn, spine_days)
+        + _figcaption(label, caption, drawn, spine_days, measure)
         + "</figure>"
         + _absences(series)
-        + _reading(series, spine_days, note=note)
+        + _reading(series, spine_days, note=note, fmt=fmt, measure=measure)
     )
 
 
@@ -392,7 +481,9 @@ def _anchor(i: int, n: int) -> str:
 
 
 def _legend(
-    series: Sequence[Mapping[str, Any]], drawn: Sequence[Mapping[str, Any]]
+    series: Sequence[Mapping[str, Any]],
+    drawn: Sequence[Mapping[str, Any]],
+    fmt: Any = None,
 ) -> str:
     """The legend, carrying each series' ending value as its direct label.
 
@@ -403,6 +494,7 @@ def _legend(
     legend is directly above the chart, which is near enough to be the same
     glance, and it never overlaps.
     """
+    spell = fmt or unit_formatter(DEFAULT_UNIT)
     out = []
     for index, s in enumerate(drawn):
         end = s["points"][-1]["value"]
@@ -414,7 +506,7 @@ def _legend(
             f'data-series="{esc(str(s["key"]))}" aria-pressed="false">'
             f'<span class="lc-swatch"></span>'
             f'<span class="lc-name">{esc(str(s["label"]))}</span>'
-            f'<span class="lc-end">{esc(d.pct(end))}</span>'
+            f'<span class="lc-end">{esc(spell(end))}</span>'
             f"{reference}</button>"
         )
     return f'<div class="lc-legend">{"".join(out)}</div>'
@@ -452,6 +544,7 @@ def _figcaption(
     caption: str,
     drawn: Sequence[Mapping[str, Any]],
     days: Sequence[str],
+    measure: str = "cumulative return",
 ) -> str:
     """What the chart is, and how to read it without a pointer."""
     subjects = ", ".join(str(s["label"]) for s in drawn)
@@ -459,7 +552,7 @@ def _figcaption(
     return (
         '<figcaption class="lc-cap">'
         f"{esc(label)}: {esc(subjects)}, {esc(d.day(days[0]))} to "
-        f"{esc(d.day(days[-1]))}, as cumulative return.{extra} "
+        f"{esc(d.day(days[-1]))}, as {esc(measure)}.{extra} "
         "Drag the slider, or use its arrow keys, to read every line at one date. "
         "The full figures are in the table below."
         "</figcaption>"
@@ -493,7 +586,12 @@ def _absences(series: Sequence[Mapping[str, Any]]) -> str:
 
 
 def _reading(
-    series: Sequence[Mapping[str, Any]], days: Sequence[str], *, note: str = ""
+    series: Sequence[Mapping[str, Any]],
+    days: Sequence[str],
+    *,
+    note: str = "",
+    fmt: Any = None,
+    measure: str = "cumulative return",
 ) -> str:
     """The chart as a table. Not a fallback for it -- it *is* it, for a reader
     who traverses rather than looks.
@@ -505,6 +603,9 @@ def _reading(
     drawn = _usable(series)
     if not drawn:
         return ""
+    # The same formatter the axis and the tooltip use, so the table cannot
+    # spell one of these numbers differently from the figure above it.
+    spell = fmt or unit_formatter(DEFAULT_UNIT)
     head = (
         "<tr><th>Date</th>"
         + "".join(f'<th class="num">{esc(str(s["label"]))}</th>' for s in drawn)
@@ -517,7 +618,7 @@ def _reading(
     rows = []
     for day in days:
         cells = "".join(
-            f'<td class="num">{esc(d.pct(m[day])) if day in m else d.absent("this subject has no session on this date")}</td>'
+            f'<td class="num">{esc(spell(m[day])) if day in m else d.absent("this subject has no session on this date")}</td>'
             for m in by_day
         )
         rows.append(f'<tr><th class="mono">{esc(d.day(day))}</th>{cells}</tr>')
@@ -526,7 +627,7 @@ def _reading(
         d.table(
             head,
             "".join(rows),
-            caption=note or "Cumulative return by session",
+            caption=note or f"{measure.capitalize()} by session",
             tall=True,
         ),
     )
