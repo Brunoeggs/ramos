@@ -242,9 +242,49 @@
       }
     }
 
+    /* The one piece of interaction state on this chart: the index of a
+     * DELIBERATE selection, or null.
+     *
+     * A hover is a question -- the pointer is passing over and the answer goes
+     * away with it. A tap is a statement: on a touch screen there is no hover
+     * at all, so the tap IS how a reader asks to see a value, and erasing it
+     * the instant the finger lifts leaves nothing behind. The two need
+     * different lifetimes, and one nullable index is the whole difference.
+     *
+     * Set by a touch tap or drag, and by the scrubber, which is deliberate for
+     * the same reason. NEVER by a mouse or pen hover -- making desktop hover
+     * sticky to solve touch would leave a crosshair standing on a chart the
+     * reader has moved away from. */
+    var selected = null;
+    /* Where the current touch contact started, so the end of a gesture can tell
+     * a tap (already announced) from a drag (not yet). */
+    var began = null;
+
     function clear() {
       cross.setAttribute("hidden", "");
       if (tip) tip.hidden = true;
+    }
+
+    /* What a transient interaction ending should do. With a deliberate
+     * selection standing, it returns to that selection rather than wiping the
+     * chart; with none, it clears as before. */
+    function restore() {
+      if (selected === null) {
+        clear();
+        return;
+      }
+      paint(selected);
+      /* And the slider goes back with it. `pointermove` writes `scrub.value`
+       * for EVERY pointer type, hover included, so without this a mouse passing
+       * over a standing selection left the thumb at the hover index: the
+       * crosshair said one session, the thumb said another, and the next arrow
+       * key moved from the one the reader had not chosen. */
+      if (scrub) scrub.value = selected;
+    }
+
+    function dismiss() {
+      selected = null;
+      clear();
     }
 
     function indexFromClientX(clientX) {
@@ -263,24 +303,70 @@
     // of samples a second and the readout is `aria-live="polite"`, so binding the
     // two produces a continuous stream of announcements for anyone using a mouse
     // and a screen reader together -- which is a common pairing, not an edge
-    // case. The scrubber's own `input` handler below is the only caller that
-    // passes true; it fires once per keypress or per drag step, which is the
-    // rate a spoken readout can carry.
+    // case. Exactly three callers pass true, and each is one DELIBERATE act
+    // rather than a sample of a continuous one: the scrubber's `input`, which
+    // fires once per keypress or drag step; a touch `pointerdown`, which is a
+    // tap; and a touch `pointerup`, which is a gesture ending. That is the rate
+    // a spoken readout can carry.
     //
-    // The slider is still moved in step with the pointer, so the two controls
-    // never disagree about where the crosshair is. Setting `.value` does not
-    // dispatch `input`, so this does not reach the readout by that route either.
+    // The slider is moved in step with the pointer so that arrowing onward
+    // continues from where the reader is looking. Setting `.value` does not
+    // dispatch `input`, so this does not reach the readout by that route.
+    //
+    // It follows a HOVER too, which is why `restore` below has to take the
+    // slider back: without that, a mouse passing over a standing selection left
+    // the thumb somewhere the crosshair was not.
     svg.addEventListener("pointermove", function (event) {
-      paint(indexFromClientX(event.clientX));
-      if (scrub) scrub.value = indexFromClientX(event.clientX);
+      var index = indexFromClientX(event.clientX);
+      paint(index);
+      if (scrub) scrub.value = index;
+      /* A touch drag is a moving selection, not a hover: the finger is still
+       * down and the reader is still asking. `pointermove` fires for touch only
+       * while the contact is held, so this cannot be reached by a hover.
+       *
+       * How far a drag gets on a real device is up to `touch-action`, which
+       * `.lc-svg` sets to `pan-y` -- vertical scrolling still belongs to the
+       * page, horizontal movement to the chart. Without that declaration the
+       * browser claims the drag for panning after a few pixels and only the tap
+       * and the scrubber work; the behaviour below would have been reachable
+       * only from the test harness. */
+      if (event.pointerType === "touch") selected = index;
     });
-    svg.addEventListener("pointerleave", clear);
-    // A touch tap should read a value and keep it, rather than flashing it away.
+
+    /* **`restore`, not `clear`.** This was `clear` unconditionally, and on
+     * touch the browser fires `pointerleave` immediately after `pointerup` --
+     * so the tap painted a value and the leave erased it in the same gesture.
+     * The comment below already said a tap should keep its value; the handler
+     * did not. A mouse leaving still clears, because `selected` is null for a
+     * hover and `restore` falls through to `clear`. */
+    svg.addEventListener("pointerleave", restore);
+
+    /* The end of a touch gesture announces once.
+     *
+     * A drag moves `selected` through `pointermove`, which deliberately does
+     * NOT announce -- one utterance per sample is the failure this module's
+     * rule about deliberate interactions exists to prevent. But without this
+     * the readout went on naming the session the drag started from while the
+     * crosshair showed where it ended: the visible state and the spoken state
+     * disagreeing, which is the one thing a chart may never do. */
+    svg.addEventListener("pointerup", function (event) {
+      if (event.pointerType !== "touch" || selected === null) return;
+      /* Only when the gesture MOVED. A plain tap has already announced from
+       * `pointerdown`, and saying the same session twice for one contact is the
+       * per-sample chatter this rule exists to prevent, just at a slower rate. */
+      if (selected === began) return;
+      paint(selected, true);
+    });
+
+    // A touch tap reads a value and KEEPS it, rather than flashing it away.
     // Deliberate and discrete, so this one does announce.
     svg.addEventListener("pointerdown", function (event) {
       if (event.pointerType === "touch") {
-        paint(indexFromClientX(event.clientX), true);
-        if (scrub) scrub.value = indexFromClientX(event.clientX);
+        var index = indexFromClientX(event.clientX);
+        selected = index;
+        began = index;
+        paint(index, true);
+        if (scrub) scrub.value = index;
       }
     });
 
@@ -294,12 +380,33 @@
          * above claimed this was the caller that asks -- it was not, so a
          * keyboard reader moved the slider and heard nothing at all. The
          * tooltip updated, which is why it looked as though it worked. */
-        paint(parseInt(scrub.value, 10) || 0, true);
+        var index = parseInt(scrub.value, 10) || 0;
+        /* Deliberate, like a tap: a reader who has arrowed to a session has
+         * asked for it, and tabbing away should not erase the answer. */
+        selected = index;
+        paint(index, true);
       });
-      /* The crosshair is left standing when focus leaves the slider, because
-       * only `pointerleave` cleared it. */
-      scrub.addEventListener("blur", clear);
+      /* Leaving the slider returns to whatever is deliberately selected --
+       * which, after a scrub, is where the slider was left. */
+      scrub.addEventListener("blur", restore);
     }
+
+    /* Two ways to put a deliberate selection down again.
+     *
+     * A tap anywhere outside the figure, which is what a touch reader reaches
+     * for, and Escape, which is what content shown on hover has to answer to.
+     * Without either, a tapped crosshair would stand until the page changed. */
+    document.addEventListener("pointerdown", function (event) {
+      if (selected !== null && !figure.contains(event.target)) dismiss();
+    });
+    document.addEventListener("keydown", function (event) {
+      /* Guarded on a standing selection, because this listener is on the
+       * document and fires for every Escape on the page. Unguarded, closing an
+       * unrelated menu also wiped the crosshair of a chart the reader had the
+       * pointer on. */
+      if (selected === null) return;
+      if (event.key === "Escape" || event.key === "Esc") dismiss();
+    });
 
     // --- legend emphasis. A press, not a hover: hovering a legend to dim four
     // lines is a state change a reader did not ask for, and on touch there is no

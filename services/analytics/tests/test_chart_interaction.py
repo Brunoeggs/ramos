@@ -15,11 +15,13 @@ from __future__ import annotations
 import ast
 import pathlib
 import re
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 import pytest
 
+from ramos import provenance
 from ramos.api import charts
+from ramos.api import design as d
 from ramos.comparison import timeframes
 from ramos.pipeline.analytics import CHART_POINTS, _points_at, chart_indexes
 
@@ -379,6 +381,12 @@ def test_the_keyboard_path_exists_and_is_not_a_focus_trap_on_the_svg():
 # ============================================================ the screens
 
 
+def _visible(markup: str) -> str:
+    """The screen's text with its markup removed."""
+    body = re.sub(r"<svg\b.*?</svg>", " ", markup, flags=re.S)
+    return re.sub(r"<[^>]+>", " ", body)
+
+
 def _strip(markup: str) -> str:
     return re.sub(r"<[^>]+>", " ", markup)
 
@@ -393,10 +401,56 @@ def client():
 
 @pytest.fixture(scope="module")
 def portfolio_id(client):
+    """A model these charts can actually be read against.
+
+    **Not `rows[0]`.** `/api/portfolios` orders by `updated_at`, so that is not
+    a choice but whichever book anything touched most recently -- CLAUDE.md
+    records forty-six failures traced to exactly that line repeated in six
+    files. Here it also picked a synthetic comparison fixture whose stored
+    series carries a bar every CALENDAR day, weekends included, which is the
+    one shape that makes a session count and a calendar span coincide. Every
+    session-semantics test below then skipped itself.
+
+    The property under test is a MARKET CALENDAR: a book whose stored series
+    has gaps where the exchange was shut. That is what makes "251 sessions" and
+    "365 calendar days" different numbers, and therefore what makes every
+    assertion below able to tell them apart.
+
+    It is measured, not assumed, and not read off a name. This workspace holds
+    three synthetic comparison fixtures carrying a bar every CALENDAR day --
+    899 observations across a 899-day span, ratio 1.000 -- for which a
+    365-session year is a TRUE count rather than a mislabelled span. The real
+    models measure 388 over 626, ratio 0.620. A name prefix was the first
+    attempt and was not good enough: `__cp_` is a convention only some of this
+    suite's fixtures follow, and it still ended in `[0]` of an `updated_at`
+    ordering, which is the anti-pattern CLAUDE.md traces forty-six failures to.
+
+    A run with no such book SKIPS with a stated reason rather than proceeding
+    against one that cannot answer the question.
+    """
     rows = client.get("/api/portfolios").json()
     if not rows:
         pytest.skip("no portfolio to chart")
-    return str(rows[0]["id"])
+    for row in rows:
+        book = str(row["id"])
+        payload = client.get(f"/api/portfolios/{book}/analytics").json()
+        if payload.get("status") != "ok":
+            continue
+        window = payload.get("window") or {}
+        observations = int(window.get("observations", 0))
+        if observations < 300:
+            continue
+        span = (
+            date.fromisoformat(window["end"]) - date.fromisoformat(window["start"])
+        ).days + 1
+        # A market calendar, measured: a bar on most weekdays and none at
+        # weekends lands near 0.69, a bar every day lands at 1.000.
+        if observations / span > 0.8:
+            continue
+        return book
+    pytest.skip(
+        "no analysable book on a market calendar with enough history to chart"
+    )
 
 
 def _analytics(client, portfolio_id, window=""):
@@ -741,8 +795,16 @@ def test_the_scrubber_announces_what_it_moved_to():
     reader moved the slider and heard nothing; the tooltip updated, which is why
     it looked as though it worked."""
     source = _js_code("chart.js")
-    handler = source[source.index('scrub.addEventListener("input"') :][:300]
-    assert "paint(parseInt(scrub.value, 10) || 0, true)" in handler
+    handler = source[source.index('scrub.addEventListener("input"') :][:400]
+    # The CONTRACT, not the expression: `paint`'s second argument is what
+    # writes the live region, and this handler is the caller that must pass it.
+    # Pinned to the literal one-liner at first, which broke the moment the
+    # handler grew a second statement while still being correct.
+    call = re.search(r"paint\(([^;]*)\)", handler)
+    assert call is not None, "the scrubber no longer paints"
+    assert call.group(1).rstrip().endswith("true"), (
+        "the scrubber paints without asking for an announcement"
+    )
     assert "aria-valuetext" in source, "the slider announces its raw index"
 
 
@@ -768,3 +830,196 @@ def test_a_chart_names_the_measure_it_draws():
 def payload_for():
     """Placeholder so the absence test reads like its neighbours."""
     return None
+
+
+# ================================================ what a "session" counts
+
+
+def test_a_session_count_is_observations_and_not_a_calendar_span():
+    """THE INVARIANT, at the layer that decides it.
+
+    `observations` is `len(days)` where `days` is the INTERSECTION of the
+    sessions each series actually holds -- there is no calendar arithmetic
+    anywhere on the path. This proves it with a weekday-only calendar carrying
+    a holiday gap, where the two quantities differ by a wide margin and a
+    substitution could not hide.
+    """
+    from ramos.marketdata.calendar import align_series
+    from ramos.marketdata.types import AdjustmentBasis, ReturnSeries
+
+    # One calendar year of weekdays, less one week of holiday.
+    days = []
+    cursor = date(2025, 1, 1)
+    while cursor < date(2026, 1, 1):
+        if cursor.weekday() < 5 and not (
+            date(2025, 7, 7) <= cursor <= date(2025, 7, 11)
+        ):
+            days.append(cursor)
+        cursor += timedelta(days=1)
+
+    basis = AdjustmentBasis.TOTAL_RETURN
+    series = [
+        ReturnSeries(
+            ticker=t,
+            days=tuple(days),
+            returns=tuple(0.001 for _ in days),
+            basis=basis,
+            source_basis=basis,
+            dividends_applied=False,
+        )
+        for t in ("AAA", "BBB")
+    ]
+    aligned = align_series(series)
+
+    span_days = (aligned.end - aligned.start).days + 1
+    assert aligned.observations == len(days)
+    assert aligned.observations == len(aligned.days)
+    # A year of weekdays less a holiday week: about 255, against 365 calendar
+    # days. Asserted as a relationship rather than a constant, because holidays
+    # and endpoints move.
+    assert aligned.observations < span_days * 0.8, (
+        f"{aligned.observations} sessions over {span_days} calendar days looks "
+        "like a calendar count"
+    )
+    assert 240 <= aligned.observations <= 270, aligned.observations
+
+
+def test_the_rendered_caption_quotes_the_session_count():
+    """And the wording says sessions, over the count the engine measured."""
+    basis = provenance.TimeBasis.window(
+        start="2025-09-30",
+        end="2026-09-30",
+        observations=251,
+        requested_key="1y",
+        requested_label="1Y",
+        requested_start="2025-09-30",
+    )
+    caption = d.provenance(basis)
+    assert "251 sessions" in caption
+    # And the span of that window -- 366 days inclusive -- appears nowhere, in
+    # either of the two spellings a substitution would produce. (The earlier
+    # version of this line checked for "365", which is neither, and so was
+    # satisfied by every implementation including a broken one.)
+    assert "366 sessions" not in caption and "365 sessions" not in caption
+
+
+def test_a_window_phrase_never_derives_its_count_from_its_dates():
+    """Two windows with the same dates and different observation counts must
+    render differently -- which they cannot if the count is computed from the
+    dates."""
+    from ramos.deliverables import format as fmt
+
+    dense = fmt.window_phrase(
+        label="1Y", start="2025-09-30", end="2026-09-30", observations=365
+    )
+    sparse = fmt.window_phrase(
+        label="1Y", start="2025-09-30", end="2026-09-30", observations=251
+    )
+    assert dense != sparse
+    assert "365 sessions" in dense
+    assert "251 sessions" in sparse
+
+
+def test_every_timeframe_reports_the_sessions_the_engine_measured(
+    client, portfolio_id
+):
+    """End to end, on a book that runs on a real market calendar.
+
+    **The first version of this test could not catch the defect it names**, and
+    that is worth recording because it read as thorough. It compared window W's
+    caption against `/api/portfolios/{id}/analytics` called with NO window --
+    the full-history payload -- so a 1Y caption reading "365 sessions" off a
+    calendar substitution was checked as `365 <= 899` and passed. Its other
+    assertion, `said <= calendar_days`, is satisfied by EXACTLY that mutation,
+    with equality. Three reviewers found it independently.
+
+    Two checks now, per window, and the first is the decisive one:
+
+    1. The count is far below the window's own calendar span. On a market
+       calendar a session count lands near 0.69 of the days it spans, so a
+       substitution is off by half again and cannot hide inside a margin. This
+       is what the fixture's calendar requirement buys.
+    2. The engine, re-asked for the same window, measures the same number --
+       give or take exactly one, for a reason worth stating rather than
+       tolerating. A return needs the bar BEFORE it. The screen slices an
+       already-built return series, so the return dated on the window's first
+       day exists, computed from the session before the window. Re-requesting
+       with that day as `start` puts that earlier bar out of range, so the
+       engine returns one fewer. The two are genuinely different quantities and
+       the difference is always one -- not a tolerance, a known offset.
+
+    One test rather than seven parametrized cases, deliberately: seven
+    independently skippable cases can all skip while the module reports green.
+    This one counts what it checked and fails if that is nothing.
+    """
+    checked = 0
+    for window in ("3m", "6m", "ytd", "1y", "3y", "5y", "max"):
+        screen = client.get(
+            f"/analytics?portfolio={portfolio_id}&window={window}"
+        ).text
+        caption = re.search(r'<span class="prov">([^<]*)</span>', screen)
+        if caption is None:
+            continue
+        phrase = caption.group(1)
+        span = re.search(
+            r"(\d{1,2} \w{3} \d{4}) to (\d{1,2} \w{3} \d{4})", phrase
+        )
+        count = re.search(r"(\d[\d,]*)\s+sessions", phrase)
+        assert span is not None and count is not None, phrase
+        sessions = int(count.group(1).replace(",", ""))
+        first = datetime.strptime(span.group(1), "%d %b %Y").date()
+        last = datetime.strptime(span.group(2), "%d %b %Y").date()
+        calendar_days = (last - first).days + 1
+
+        assert sessions < calendar_days * 0.8, (
+            f"{window}: {sessions} sessions across {calendar_days} calendar "
+            f"days on a market calendar is a calendar count wearing the word "
+            f"sessions"
+        )
+
+        measured = client.get(
+            f"/api/portfolios/{portfolio_id}/analytics"
+            f"?start={first.isoformat()}&end={last.isoformat()}"
+        ).json()
+        assert measured.get("status") == "ok", window
+        engine = measured["window"]["observations"]
+        assert sessions - engine in (0, 1), (
+            f"{window}: the caption says {sessions} sessions over "
+            f"{first}..{last}; the engine measures {engine} there, which is "
+            f"neither the same count nor the one-return offset"
+        )
+        checked += 1
+
+    assert checked >= 3, f"only {checked} timeframes were actually checked"
+
+
+def test_an_equity_window_holds_fewer_sessions_than_calendar_days(
+    client, portfolio_id
+):
+    """A market is shut at weekends, so an equity book's 1Y window holds about
+    252 sessions inside 365 calendar days.
+
+    Skipped rather than asserted for a book whose stored series genuinely has a
+    bar every calendar day -- the synthetic comparison fixtures do, and for
+    them a 365-session year is a TRUE count rather than a mislabelled span.
+    That distinction is the whole point of this test, so it is decided from the
+    data rather than assumed.
+    """
+    import re as _re
+
+    screen = client.get(f"/analytics?portfolio={portfolio_id}&window=1y").text
+    days = _re.search(r'data-days="([^"]*)"', screen)
+    if days is None:
+        pytest.skip("this model draws nothing")
+    drawn = [date.fromisoformat(x) for x in days.group(1).split(",")]
+    if any(x.weekday() >= 5 for x in drawn):
+        pytest.skip("this book's stored series carries weekend bars")
+
+    said = _re.search(r"(\d[\d,]*)\s+sessions", _visible(screen))
+    assert said is not None
+    sessions = int(said.group(1).replace(",", ""))
+    calendar_days = (drawn[-1] - drawn[0]).days + 1
+    assert sessions < calendar_days * 0.8, (
+        f"{sessions} sessions over {calendar_days} calendar days on a "
+        "weekday-only series looks like a calendar count"
+    )

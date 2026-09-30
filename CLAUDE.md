@@ -5578,6 +5578,188 @@ Twelve mutations, all caught after the repair.
 Testing: `... pytest services/analytics/tests/test_chart_interaction.py -q`
 (~20 s; the pure half needs no DB).
 
+## A tap is a statement, and a session is a session (RC16 Part 2.5.2)
+
+Not a phase, and smaller than one. **No engine, formula, hash, window,
+convention or methodology moved**, migration head stays at **018**, no route or
+permission changed, and no screen was redesigned. Two questions were settled
+before the chart work froze, and one of them turned out to need no production
+code at all.
+
+| Concern | File |
+|---|---|
+| **The one piece of interaction state** | `api/static/js/chart.js` — `selected`, `restore`, `dismiss` |
+| Whether a horizontal drag reaches the chart | `static/css/screens.css` — `.lc-svg` |
+| **What a "session" counts** | `ramos/marketdata/calendar.py` — `AlignmentResult.observations` |
+| The behaviour, driven through the shipped script | `tests/test_chart_touch.py` |
+| The semantics, end to end | `tests/test_chart_interaction.py` |
+
+### A session was always a session, and the report was wrong
+
+The Part 2.5.1 report read `MAX 899 -> 1Y 365 -> 6M 182 -> 3M 92`, which looks
+exactly like calendar days wearing the word *sessions* — 365 is a year and 92 is
+a quarter. It was investigated before anything was touched, and **the
+implementation is correct**: `observations` is `len(AlignmentResult.days)`, and
+`days` is the set intersection of the sessions each stored series actually
+holds. There is no date arithmetic anywhere on that path.
+
+What the report had done was demonstrate against `__cp_mixed__`, the first book
+by the ordering it took. Censused across the workspace:
+
+| book | observations | calendar span | ratio |
+|---|---|---|---|
+| `__cp_mixed__`, `__cp_diversified__`, `__cp_correlated__` | 899 | 899 | **1.000** |
+| MODEL 1, MODEL 2 | 388 | 626 | **0.620** |
+
+The synthetic comparison fixtures carry a bar every calendar day, weekends
+included, so for them **365 sessions in a year is a true count** and the two
+quantities coincide by construction. The real models run on a market calendar
+and report 251 sessions across 365 days, which is what an equity book should
+say. Every timeframe was checked on both screens: 3M 63/92, 6M 127/184, YTD
+177/256, 1Y 251/365, and 3Y/5Y/MAX all 388/626 with the drawn-subset disclosure
+present where the chart draws fewer points than the window holds.
+
+**So no production code changed for this half.** What changed is that the
+invariant is now pinned, at three layers, and that the fixture stops choosing a
+book that cannot tell the two apart.
+
+**The subject is chosen by the calendar, measured.** Not by name — `__cp_` is a
+convention only some of this suite's fixtures follow — and emphatically not by
+`rows[0]`, which is the anti-pattern this file traces forty-six failures to. The
+fixture reads each book's own observation-to-span ratio and takes one below 0.8,
+skipping with a stated reason when none exists. Before that, the test that most
+directly proves the invariant skipped itself on every run.
+
+**And the end-to-end test could not catch the defect it named.** Found
+independently by three reviewers, and it is the most useful thing in this pass.
+It compared window W's caption against `/api/portfolios/{id}/analytics` called
+with **no window** — the full-history payload — so a 1Y caption reading "365
+sessions" off a calendar substitution was checked as `365 <= 899` and passed.
+Its second assertion, `said <= calendar_days`, is satisfied by *exactly* that
+mutation, with equality. Both guards compared the wrong pair, which is the same
+shape as the `I3` range defect recorded further up this file.
+
+It now asserts, per window, that the count is below 0.8 of its own calendar span
+— which only means something because the fixture guarantees a market calendar —
+and re-asks the engine for the same window.
+
+**That comparison is off by exactly one, and the reason is worth stating rather
+than tolerating.** A return needs the bar *before* it. The screen slices an
+already-built return series, so the return dated on the window's first day
+exists, computed from the session before the window; re-requesting with that day
+as `start` puts the earlier bar out of range and the engine returns one fewer.
+Two genuinely different quantities, differing by a known offset rather than by a
+tolerance, so the test asserts `sessions - engine in (0, 1)`.
+
+**Seven parametrized cases became one loop that counts.** Every skip condition
+in that test is legitimate for *some* timeframe, and seven independently
+skippable cases can all skip while the module reports green.
+
+### A tap is a statement; a hover is a question
+
+`pointerleave` called `clear` unconditionally. A browser fires `pointerleave`
+immediately after `pointerup` on touch, so a tap painted a value and the same
+gesture erased it — **a touch reader could not read a figure off these charts at
+all.** The comment beside the handler already said a tap should keep its value.
+That is the second time in this one file a comment has described behaviour the
+code did not have.
+
+The fix is one nullable index. `selected` is set by a touch tap, a touch drag
+and the scrubber, and **never by a mouse or pen hover** — making desktop hover
+sticky to solve touch would leave a crosshair standing on a chart the reader has
+moved away from, which is the obvious wrong fix and has its own test.
+`pointerleave` and the scrubber's `blur` go through `restore()`, which repaints
+the selection or, with none, clears exactly as before.
+
+**The slider goes back with it**, and that was a defect in this pass's own first
+version that three reviewers found independently. `pointermove` writes
+`scrub.value` for *every* pointer type, hover included, so a mouse passing over a
+standing selection dragged the thumb away and `restore` repainted the crosshair
+without taking the slider back: the crosshair naming one session, the thumb
+sitting on another, and the next arrow key stepping from the one the reader never
+chose. It survived because **nothing in the touch suite read `scrub` at all** —
+forcing `scrub.value = 0` inside `pointermove` failed no test.
+
+**A gesture announces once, at its end.** A drag moves the crosshair through
+`pointermove`, which deliberately does not announce — one utterance per pointer
+sample is the failure the deliberate-interaction rule exists to prevent — so
+without an announcement on `pointerup` the live readout went on naming the
+session the drag *started* from while the crosshair showed where it finished.
+The visible state and the spoken state disagreeing is the one thing a chart may
+not do.
+
+**And a drag could not have started.** `.lc-svg` declared no `touch-action`, so a
+browser claims a horizontal drag for panning after a few pixels and fires
+`pointercancel`. The drag path was reachable from the test harness and from
+nowhere a reader could stand — tests asserting behaviour the CSS forbids is the
+worst shape of green. It is `pan-y` and not `none`: vertical scrolling stays the
+page's, or a reader cannot scroll past a full-width chart.
+
+**Escape is guarded on a standing selection.** The listener is on the document
+and fires for every Escape on the page; unguarded, closing an unrelated menu
+also wiped the crosshair of a chart the reader had the pointer on.
+
+**A timeframe change cannot carry a stale reading, structurally.** The control is
+a list of links, so changing it is a document navigation: the script is
+re-evaluated against new markup and there is no prior state a stale tooltip
+could come from. An in-place update would have had to clear the selection
+explicitly and could have forgotten to. Asserted both ways — the control emits
+links, and `chart.js` contains no `history.pushState`, `fetch(` or
+`XMLHttpRequest`.
+
+### The harness runs the shipped file, and says when it did not
+
+`test_chart_touch.py` drives the real `chart.js` under `node` against a DOM stub,
+because "does a tap survive the `pointerleave` that follows it" cannot be
+answered by reading the source. Three things about it were wrong and are the
+reusable part:
+
+- **Three cases were vacuous.** The stub's crosshair starts hidden, so "the
+  selection was cleared" and "the script never ran" are the same observation —
+  a renamed selector or an early return would have been reported as a pass.
+  `_wired()` now asserts the handlers were attached, and every dismissal case
+  establishes the state it puts down.
+- **The module-wide `skipif` hid two cases that need no interpreter.** On a
+  runner without node they vanished — the runner where the behavioural half is
+  already unverified. The mark is per test now.
+- **The program went to `node -e` as an argv string.** `chart.js` alone is
+  halfway to the Windows command-line limit; crossing it raises a WinError about
+  the argument list rather than failing an assertion, so the suite would have
+  begun reporting an OS fault as a chart regression the next time the module
+  grew. It goes to a file, with an explicit `utf-8` decode (the readout
+  separator is a middle dot) and a timeout.
+
+One smaller correction: the stub kept whatever was assigned to `scrub.value`,
+while a real `HTMLInputElement` coerces to a string. A stub that reports a type
+no browser produces is a stub that lies.
+
+Nine mutations, all caught: a session count replaced by a calendar difference, a
+touch `pointerleave` that clears, a timeframe change that keeps a stale index, a
+mouse hover that becomes sticky, a `restore` that leaves the slider behind, a
+gesture that never announces its end, a plain tap that announces the same session
+twice, pointer movement that announces every sample, and a plot that surrenders
+horizontal touch movement.
+
+### Recorded, not fixed
+
+- **A persisted tooltip can drift on rotation or resize.** Its transform is
+  computed in CSS pixels at paint time while the crosshair is in viewBox units.
+  Unreachable while a hover was transient; a standing selection makes it
+  reachable. A `resize` handler calling `restore()` would fix it.
+- **`dismiss()` leaves the readout's last sentence standing.** The live region
+  is written only on announce, so it reads as "the last thing you asked for"
+  rather than as a claim about the current crosshair.
+- **A touch reader's only dismissal is a tap outside the figure**, and a
+  `pointerdown` that begins a scroll counts as one. Escape does not exist on
+  most touch devices.
+- **The per-figure claim is a source pin, not a behavioural one.** `selected` is
+  declared inside `setup`, which the test greps for; proving it by behaviour
+  needs a two-figure stub.
+
+Testing: `... pytest services/analytics/tests/test_chart_touch.py -q` (~5 s, no
+DB, needs `node` for eleven of fourteen),
+`... test_chart_interaction.py -q` (~25 s; the pure half needs no DB).
+
 ---
 
 The roadmap is complete through Phase 9, and the cockpit, Stats and the client

@@ -139,10 +139,17 @@ def test_the_pointer_does_not_drive_the_live_region() -> None:
     tree = ast_free_calls(js, "paint")
     move = js[js.index('addEventListener("pointermove"') :]
     move = move[: move.index("});")]
-    assert "paint(indexFromClientX(event.clientX))" in move
-    assert "paint(indexFromClientX(event.clientX), true)" not in move, (
-        "pointermove announces to the live region"
-    )
+    # Asserted on WHAT THE HANDLER DOES, not on how it spells it. The first
+    # version pinned the literal `paint(indexFromClientX(event.clientX))`, so
+    # naming that expression to reuse it broke a test whose invariant was
+    # untouched -- and a test that fails on a rename teaches people to edit it
+    # without reading why it is there.
+    calls = re.findall(r"\bpaint\(([^;]*)\)", move)
+    assert calls, "pointermove paints nothing"
+    for call in calls:
+        assert not call.rstrip().endswith("true"), (
+            "pointermove announces to the live region"
+        )
     # And the readout is gated on the flag rather than on the element existing.
     assert "if (readout && announce)" in js, (
         "the readout is not gated on a deliberate action"

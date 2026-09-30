@@ -2719,6 +2719,15 @@ tr.sub > td {
   width: 100%;
   height: auto;
   overflow: visible;
+  /* Horizontal movement belongs to the chart, vertical to the page.
+
+     Without this the browser claims a touch drag for panning after a few
+     pixels and fires `pointercancel`, so scrubbing by finger never starts and
+     only a tap works -- the drag path in `chart.js` would have been reachable
+     from the test harness and nowhere else. `none` would have taken the page's
+     own vertical scroll with it, which on a full-width chart means a reader
+     cannot scroll past it. */
+  touch-action: pan-y;
 }
 
 /* **These were not being drawn at all.** The stroke was `var(--hair)`, and
