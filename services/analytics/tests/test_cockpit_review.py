@@ -218,6 +218,41 @@ def test_the_income_note_is_empty_rather_than_wrong_when_nothing_fits():
 # ============================================= nothing disappears without saying
 
 
+def _a_state(tickers, sessions=30):
+    """The smallest thing `pipeline.cockpit._scatter` reads.
+
+    A calendar and one return column per security -- which is what a `RiskState`
+    is, and what makes "both axes came off one window" checkable rather than
+    asserted.
+    """
+    from datetime import date, timedelta
+    from types import SimpleNamespace
+
+    days = tuple(date(2026, 1, 5) + timedelta(days=i) for i in range(sessions))
+    return SimpleNamespace(
+        days=days,
+        # Varying, because a column that never moves is a security that never
+        # traded and the plot now refuses one rather than drawing it at the
+        # origin as the least risky thing in the book.
+        columns={
+            t: tuple(0.01 * (1.0 if i % 2 else -0.5) for i in range(sessions))
+            for t in tickers
+        },
+        conventions=SimpleNamespace(constraining=()),
+    )
+
+
+def _a_basis(state):
+    from ramos import provenance
+
+    return provenance.TimeBasis.since_inception(
+        start=state.days[0],
+        end=state.days[-1],
+        observations=len(state.days),
+        source="Phase 4 risk model",
+    )
+
+
 def test_a_holding_the_plot_cannot_place_is_named_rather_than_dropped():
     """The scatter silently dropped holdings, then vanished with no explanation.
 
@@ -233,32 +268,88 @@ def test_a_holding_the_plot_cannot_place_is_named_rather_than_dropped():
         ]
     }
     # Only one of the two has a modelled volatility.
-    risk = {
-        "decomposition": {
-            "contributions": [{"ticker": "AAA", "standalone_volatility": 0.2}]
-        }
-    }
-    points, excluded = _scatter(analytics, risk)
+    state = _a_state(("AAA", "BBB"))
+    points, excluded = _scatter(
+        state,
+        {"AAA": 0.2},
+        {"AAA": 0.5, "BBB": 0.5},
+        {},
+        _a_basis(state),
+    )
     assert [p["ticker"] for p in points] == ["AAA"]
     assert excluded == ("BBB",), "the dropped holding has to be named"
 
 
 def test_a_holding_with_no_return_is_also_named():
+    """A security the risk model has no return column for cannot be placed.
+
+    It is excluded and named, never drawn. Plotting it at a zero return would
+    put it on the reference line looking like the flattest holding in the book,
+    which is a confident claim about a figure this system has not got.
+    """
     from ramos.pipeline.cockpit import _scatter
 
-    analytics = {
-        "holdings": [
-            {"ticker": "AAA", "own_return": None, "target_weight": 0.5, "name": "A"},
-        ]
-    }
-    risk = {
-        "decomposition": {
-            "contributions": [{"ticker": "AAA", "standalone_volatility": 0.2}]
-        }
-    }
-    points, excluded = _scatter(analytics, risk)
+    state = _a_state(("AAA",))
+    state.columns.pop("AAA")
+    points, excluded = _scatter(
+        state, {"AAA": 0.2}, {"AAA": 0.5}, {}, _a_basis(state)
+    )
     assert points == ()
     assert excluded == ("AAA",)
+
+
+def test_both_scatter_axes_are_read_from_one_window():
+    """THE DEFECT THIS PLOT WAS REBUILT FOR.
+
+    The x axis used to be Phase 4's volatility over the assumption's lookback
+    and the y axis Phase 2's own return over the whole stored history. Two
+    periods, plotted against each other, disclosed in a note that did not agree
+    with the note the Stats screen put under the same chart.
+
+    `_scatter` now takes ONE state and reads both axes from it, so the session
+    count on every point is the state's own. A mutation that sourced the return
+    from anywhere else fails here.
+    """
+    from ramos.pipeline.cockpit import _scatter
+
+    state = _a_state(("AAA", "BBB", "CCC"))
+    basis = _a_basis(state)
+    points, excluded = _scatter(
+        state,
+        {"AAA": 0.2, "BBB": 0.3, "CCC": 0.4},
+        {"AAA": 0.5, "BBB": 0.3, "CCC": 0.2},
+        {},
+        basis,
+    )
+    assert excluded == ()
+    assert len(points) == 3
+    assert {p["observations"] for p in points} == {len(state.days)}
+    assert all(p["observations"] == basis.observations for p in points)
+
+
+def test_an_extreme_return_reaches_the_plot_unchanged():
+    """No clipping, no winsorizing, no transform to tidy the layout.
+
+    A holding that ran 900% is the one a reader most wants to look at, and a
+    compressed axis would make the chart lie about exactly that holding.
+    """
+    from ramos.analytics.stats import compound
+    from ramos.pipeline.cockpit import _scatter
+
+    state = _a_state(("AAA", "BBB"))
+    state.columns["BBB"] = tuple(
+        0.10 * (1.0 if i % 2 else 0.5) for i in range(len(state.days))
+    )
+    points, _ = _scatter(
+        state,
+        {"AAA": 0.2, "BBB": 0.9},
+        {"AAA": 0.5, "BBB": 0.5},
+        {},
+        _a_basis(state),
+    )
+    reward = [p["reward"] for p in points if p["ticker"] == "BBB"][0]
+    assert reward == pytest.approx(compound(state.columns["BBB"]))
+    assert reward > 5.0, "the fixture has to actually be extreme for this to bite"
 
 
 def test_the_weight_column_says_why_a_cell_is_blank():

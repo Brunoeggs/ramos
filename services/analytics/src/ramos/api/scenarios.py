@@ -32,7 +32,9 @@ from fastapi import APIRouter, Query, Request
 from fastapi.responses import HTMLResponse
 
 from ramos.api import charts
+from ramos import provenance
 from ramos.api import design as d
+from ramos.deliverables import format as fmt
 from ramos.api import workspace
 from ramos.api.design import esc
 
@@ -202,6 +204,174 @@ def _path_chart(payload: dict[str, Any]) -> str:
 
 
 # ================================================================ replay result
+
+
+def _modeled_stress(block: dict[str, Any] | None) -> str:
+    """Today's book against a historical environment, as a SEPARATE product.
+
+    Everything about this section is arranged so it cannot be mistaken for the
+    replay above it: its own heading, its own evidence chip, a lead sentence
+    that says the word "estimate" before any number, and a per-holding column
+    that marks every row observed or modeled. The two are different claims and
+    a reader who takes one for the other has been misled by the screen rather
+    than by the engine.
+
+    The four exposure figures are shown together and are required to reconcile.
+    Three percentages that nearly add up are the shape a reader cannot audit --
+    33 + 64 + 3 reads as complete whether or not it is -- so the engine carries
+    `reconciles` and this refuses to present the block when it is false.
+    """
+    if not block:
+        return ""
+    status = str(block.get("status") or "")
+    name = esc(str(block.get("scenario_name") or "this window"))
+    start, end = block.get("start"), block.get("end")
+    # Guarded. A registry window with an unreadable or inverted pair of dates
+    # would raise `NotATimeBasis` out of a render and 500 the whole scenarios
+    # page -- for a caption. A caption that cannot be built is an absence.
+    basis = None
+    if start and end:
+        try:
+            basis = provenance.TimeBasis.scenario(
+                label=str(block.get("scenario_name") or "Scenario"),
+                start=start,
+                end=end,
+            )
+        except provenance.NotATimeBasis:
+            basis = None
+    meta = d.provenance(basis) + d.evidence_chip("modeled")
+
+    lead = (
+        "<p><b>This is an estimate, not history.</b> It applies the market move "
+        f"{esc(str(block.get('benchmark_label') or 'the benchmark'))} actually "
+        f"made over {name} to the book as it stands today, carrying that move to "
+        "each holding by the sensitivity Phase 4 measured for it over this "
+        "book's own shared return history. No price is invented for a security "
+        "that did not exist then, and no holding is dropped to make the total "
+        "reach 100%.</p>"
+    )
+
+    if status not in ("available", "partial_coverage"):
+        return d.section(
+            d.callout(
+                lead
+                + f"<p>{esc(str(block.get('note') or 'No estimate could be formed.'))}</p>",
+                tone="warn",
+                icon_name="alert",
+            ),
+            heading="Modeled full-portfolio stress",
+            meta=meta,
+        )
+
+    if not block.get("reconciles"):
+        # Refused rather than rendered. The percentages are the reader's only
+        # handle on how much of the book the figure speaks for, and showing a
+        # set that does not account for the whole book would be worse than
+        # showing none.
+        return d.section(
+            d.callout(
+                lead
+                + "<p>The observed, modeled and unavailable shares of this book "
+                "do not account for all of it, so the estimate is withheld "
+                "rather than presented against figures that cannot be "
+                "reconciled.</p>",
+                tone="warn",
+                icon_name="alert",
+            ),
+            heading="Modeled full-portfolio stress",
+            meta=meta,
+        )
+
+    figures = d.figures(
+        [
+            d.figure(
+                "Modeled impact",
+                f'<span class="figure-v">{d.signed_pct(block.get("impact"))}</span>',
+                tone=fmt.tone_of(block.get("impact")),
+                note="estimated, not observed",
+                lead=True,
+            ),
+            d.figure(
+                "Market move",
+                f'<span class="figure-v">{d.signed_pct(block.get("market_move"))}</span>',
+                tone=fmt.tone_of(block.get("market_move")),
+                note=esc(str(block.get("benchmark_label") or "")) + ", measured",
+            ),
+            d.figure(
+                "Represented exposure",
+                f'<span class="figure-v">{d.pct(block.get("represented_share"))}</span>',
+                note="of gross, observed plus modeled",
+            ),
+        ]
+    )
+
+    shares = d.table(
+        '<tr><th scope="col">Basis</th><th scope="col" class="num">Gross exposure</th>'
+        '<th scope="col">What it means</th></tr>',
+        f'<tr><th scope="row">Direct historical</th>'
+        f'<td class="num u-num">{d.pct(block.get("direct_share"))}</td>'
+        f"<td>Real stored prices over this window.</td></tr>"
+        f'<tr><th scope="row">Modeled</th>'
+        f'<td class="num u-num">{d.pct(block.get("modeled_share"))}</td>'
+        f"<td>Estimated from the holding's own measured sensitivity.</td></tr>"
+        f'<tr><th scope="row">Unavailable</th>'
+        f'<td class="num u-num">{d.pct(block.get("unavailable_share"))}</td>'
+        f"<td>Neither available. Keeps its weight, contributes nothing.</td></tr>"
+        f'<tr><th scope="row">Represented</th>'
+        f'<td class="num u-num">{d.pct(block.get("represented_share"))}</td>'
+        f"<td>What the estimate above speaks for.</td></tr>",
+        caption="How much of the book this estimate covers",
+    )
+
+    rows = "".join(
+        f'<tr><td class="tick">{esc(str(h.get("ticker")))}</td>'
+        f'<td>{_PROVENANCE_WORD.get(str(h.get("provenance")), "—")}</td>'
+        f'<td class="num u-num">{d.pct(h.get("weight"))}</td>'
+        f'<td class="num u-num">{d.signed_pct(h.get("move"))}</td>'
+        f'<td class="num u-num">{d.signed_pct(h.get("contribution"))}</td>'
+        f'<td class="num u-num">{d.ratio(h.get("coefficient"))}</td></tr>'
+        for h in (block.get("holdings") or ())
+    )
+    detail = d.table(
+        '<tr><th scope="col">Ticker</th><th scope="col">Basis</th>'
+        '<th scope="col" class="num">Weight</th>'
+        '<th scope="col" class="num">Move</th>'
+        '<th scope="col" class="num">Contribution</th>'
+        '<th scope="col" class="num">Beta</th></tr>',
+        rows,
+        caption="Every holding, its basis and its modeled move",
+    )
+
+    warnings = "".join(
+        f'<p class="note">{esc(str(w))}</p>' for w in (block.get("warnings") or ())
+    )
+    return d.section(
+        d.callout(lead, icon_name="info")
+        + figures
+        + shares
+        + d.disclosure("Holding by holding", detail)
+        + warnings,
+        heading="Modeled full-portfolio stress",
+        meta=meta,
+        note=(
+            "A single-factor estimate holds each holding's idiosyncratic movement "
+            "at zero, so this says what the book would do ON AVERAGE for a market "
+            "move of this size. A real outcome differs by exactly that "
+            "idiosyncratic part, which is larger in a crisis than in the calm "
+            "sample the sensitivities were measured over. It is a lens, not a "
+            "forecast, and it is not this portfolio's history."
+        ),
+    )
+
+
+#: The three bases as words. A column of raw enum values on a client-facing
+#: screen is the snake-case-in-visible-text defect this codebase already tests
+#: for, and "modeled" has to read as a claim rather than as a status code.
+_PROVENANCE_WORD = {
+    "observed": "Observed",
+    "modeled": "Modeled",
+    "unavailable": "Unavailable",
+}
 
 
 def _replay(payload: dict[str, Any], definition: dict[str, Any]) -> str:
@@ -1303,6 +1473,7 @@ def scenarios_screen(
     from ramos.pipeline.risk import PortfolioNotFound, build_state
     from ramos.db import benchmarks as benchmark_store
     from ramos.pipeline.scenarios import (
+    modeled_stress,
         catalogue,
         replay_comparison,
         run_safely,
@@ -1429,6 +1600,46 @@ def scenarios_screen(
                     )
                 except PortfolioNotFound:
                     return HTMLResponse(_nothing_saved())
+
+            # --- the modeled estimate, for a historical window only.
+            #
+            # A shock has a size and no duration and a stress changes risk and
+            # never return, so neither has a market move to carry to anything.
+            #
+            # Additive, and caught for the same reason the comparison below is:
+            # this is an estimate offered beside the replay, and the replay's own
+            # figures do not depend on it. Losing the estimate must not lose the
+            # refusal it sits under -- which is the more important of the two.
+            if mode == "historical" and definition is not None:
+                try:
+                    payload["modeled_stress"] = modeled_stress(
+                        conn, definition, chosen
+                    ).as_dict()
+                except PortfolioNotFound:
+                    return HTMLResponse(_nothing_saved())
+                except Exception:  # noqa: BLE001 - one section, never the screen
+                    log.exception(
+                        "modeled stress failed for %s over %s",
+                        chosen,
+                        definition.key,
+                    )
+                    # **Said, not swallowed.** Leaving the key unset renders
+                    # nothing at all, and a reader cannot tell a section that
+                    # crashed from one that does not apply to this scenario.
+                    # This codebase draws that distinction everywhere else --
+                    # `ScoreStatus.ERROR` against `RISK_UNAVAILABLE`, a failed
+                    # refresh against an absent one -- and it matters most here,
+                    # where the missing section is the answer to the refusal
+                    # printed directly above it.
+                    payload["modeled_stress"] = {
+                        "status": "error",
+                        "note": (
+                            "The modeled estimate could not be built for this "
+                            "book over this window. This is a failure rather "
+                            "than a finding: it says nothing about how this "
+                            "portfolio would have behaved."
+                        ),
+                    }
 
             # --- the benchmark comparison, for a historical replay only.
             #
@@ -1573,6 +1784,10 @@ def _render(
             )
         if payload.get("replay"):
             body += _replay(payload["replay"], payload.get("definition") or {})
+            # SEPARATE, and below the replay on purpose. The replay is the
+            # stronger claim and is read first; the estimate answers the
+            # question the replay's refusal leaves open.
+            body += _modeled_stress(payload.get("modeled_stress"))
     elif mode == "shock":
         body += _shock_form(portfolio_id, tickers, entered, problems)
         if payload.get("shock"):

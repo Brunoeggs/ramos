@@ -24,6 +24,7 @@ from typing import Any
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import HTMLResponse
 
+from ramos import provenance
 from ramos.api import design as d
 from ramos.api import workspace
 from ramos.api.design import esc
@@ -114,6 +115,17 @@ def _absent_section(heading: str, meta: str = "") -> str:
 # ============================================================ headline
 
 
+def _basis(payload: dict[str, Any]) -> Any:
+    """The window every figure on this screen was estimated over.
+
+    One call, used by the context strip, the headline and each section that
+    quotes a modelled figure, so the screen cannot state two windows.
+    """
+    return provenance.from_risk_state(
+        payload.get("state"), source="Phase 4 risk model"
+    )
+
+
 def _headline(payload: dict[str, Any]) -> str:
     """The four numbers a reader should leave with, and the exposure beneath them."""
     state = payload["state"]
@@ -148,7 +160,13 @@ def _headline(payload: dict[str, Any]) -> str:
             note=f"across {d.count(len(state['tickers']))} holdings",
         ),
     ]
-    return d.figures(cells)
+    # These four were the most-read figures on the screen and none of them said
+    # what period it was estimated over. The context strip above carries the same
+    # window, but a strip of nine pairs is not where a reader looks to qualify
+    # the number they have just read.
+    caption = d.provenance(_basis(payload))
+    band = f'<p class="prov band-when">{caption}</p>' if caption else ""
+    return d.figures(cells) + band
 
 
 def _two_volatilities(payload: dict[str, Any]) -> str:
@@ -833,8 +851,9 @@ def _context(payload: dict[str, Any]) -> str:
     state = payload["state"]
     conventions = payload.get("conventions") or {}
     pairs = [
-        ("window", f"{state.get('window_start')} .. {state.get('window_end')}"),
-        ("sessions", d.count(state.get("observations"))),
+        # One canonical phrase rather than two pairs spelling it by hand. The
+        # session count travels inside it, which is why `sessions` is gone.
+        ("window", d.provenance(_basis(payload), chip=False) or d.DASH),
         ("holdings", d.count(len(state.get("tickers", [])))),
         ("net", d.pct(state.get("net_exposure"))),
         ("gross", d.pct(state.get("gross_exposure"))),
@@ -1075,7 +1094,12 @@ def _render(payload: dict[str, Any], portfolio_id: str, selector: str) -> str:
         + _headline(payload)
         + _warnings(payload)
         + _two_volatilities(payload)
-        + d.section(_contribution_bars(payload), heading="Risk by holding")
+        + d.section(
+            _contribution_bars(payload),
+            heading="Risk by holding",
+            meta=d.provenance(_basis(payload)),
+            note=d.provenance_note(_basis(payload)),
+        )
         + _contributions(payload)
         + _concentration(payload)
         + _factor(payload)

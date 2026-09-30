@@ -33,27 +33,28 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-#: How many holdings get a colour of their own. Eight, because that is how many
-#: the categorical palette validates for -- adjacent-pair CVD separation and the
-#: normal-vision floor both hold across the eight in light and dark, and a ninth
-#: hue would have to be invented rather than chosen.
-SERIES_SLOTS = 8
+from ramos import palette
 
-#: The slot tokens, in order. Declared in `tokens.css` under all three theme
-#: scopes; a slot referenced here and missing there fails
-#: `test_both_themes_define_every_token`, which is the intended guard.
-SERIES_TONES: tuple[str, ...] = tuple(f"var(--series-{i + 1})" for i in range(SERIES_SLOTS))
+#: How many holdings get a colour of their own, and the slot tokens in order.
+#:
+#: Both now come from `ramos.palette`, which is the one place a security is
+#: turned into a colour. Re-exported under their original names because this
+#: module's callers and tests import them from here, and because the allocation
+#: rings genuinely own this eight-hue family -- `palette` keeps it separate from
+#: the ten-hue identity family for exactly that reason.
+SERIES_SLOTS = palette.SERIES_SLOTS
+SERIES_TONES: tuple[str, ...] = palette.SERIES_TONES
 
 #: Cash is not a security and does not take a categorical hue. It reads as the
 #: absence of a holding, which is what a recessive neutral says.
-CASH_TONE = "var(--sunken)"
+CASH_TONE = palette.CASH_TONE
 CASH_KEY = "~cash"
 CASH_LABEL = "Cash"
 
 #: Everything past the eighth, as one recessive slice -- the same treatment the
 #: fund ring already gives its remainder, so the two screens agree about what a
 #: folded slice looks like.
-OTHER_TONE = "color-mix(in oklab, var(--ink-2) 34%, var(--surface))"
+OTHER_TONE = palette.NEUTRAL_TONE
 OTHER_KEY = "~other"
 OTHER_LABEL = "Other"
 
@@ -132,28 +133,17 @@ def named_set(
 ) -> tuple[str, ...]:
     """Which securities get their own colour, decided once for every ring.
 
-    Ranked by the LARGEST weight a holding carries in any of the portfolios, so
-    a security the optimiser moved into is named even though the provided book
-    barely holds it -- and is therefore named on both rings rather than folded
-    on one and drawn on the other.
-
-    Ties break on the key so the answer does not depend on dictionary order.
+    `ramos.palette.named_set`, re-exported. The rule and its reasoning moved
+    there when the diversification diagram and the risk-and-reward scatter
+    needed the same answer; this name stays because the strategies screen and
+    its tests already ask for it here.
     """
-    peak: dict[str, float] = {}
-    for rows in portfolios:
-        for key, weight in rows:
-            if weight > peak.get(key, float("-inf")):
-                peak[key] = weight
-    ranked = sorted(peak, key=lambda k: (-peak[k], k))
-    return tuple(ranked[:limit])
+    return palette.named_set(*portfolios, limit=limit)
 
 
 def tone_for(key: str, named: Sequence[str]) -> str:
     """The colour this security wears, wherever it appears in this report."""
-    try:
-        return SERIES_TONES[named.index(key)]
-    except (ValueError, IndexError):
-        return OTHER_TONE
+    return palette.tone_for(key, named, tones=SERIES_TONES, fallback=OTHER_TONE)
 
 
 def allocate(

@@ -248,7 +248,7 @@ textarea {
    right like every other number on the screen. */
 input[type="number"],
 input.mono-in { font-family: var(--mono); font-size: var(--t-data); }
-input.num-in { font-family: var(--mono); font-size: var(--t-data); text-align: right; }
+input.num-in { font-family: var(--mono); font-size: var(--t-data); text-align: left; }
 
 textarea {
   height: auto;
@@ -503,7 +503,17 @@ thead th.num, thead th.mono, thead th.tick {
   letter-spacing: var(--tr-label);
 }
 
-thead th.num { text-align: right; }
+/* Figures are LEFT aligned across the analytical product, by request of the
+   portfolio managers who read these tables all day. The column is still a
+   column: the mono face and the inherited lining figures keep digits in
+   register, so the decimal points line up without the ragged left edge that
+   right alignment gives a column of mixed-width values.
+
+   The advisor's model sheet is the declared exception and keeps its figures on
+   the right -- it reproduces a spreadsheet the firm already uses, and a
+   spreadsheet right-aligns numbers. That exception is appended at the end of
+   this file so the two rules read together. */
+thead th.num { text-align: left; }
 
 tbody td {
   padding: var(--row-pad) var(--cell-x);
@@ -520,7 +530,7 @@ tbody tr:last-child td { border-bottom: 0; }
 thead th:first-child, tbody td:first-child { padding-left: var(--edge-x); }
 thead th:last-child, tbody td:last-child { padding-right: var(--edge-x); }
 
-.num { text-align: right; font-family: var(--mono); font-size: var(--t-data); }
+.num { text-align: left; font-family: var(--mono); font-size: var(--t-data); }
 .mono { font-family: var(--mono); font-size: var(--t-data); }
 
 .tick {
@@ -1319,4 +1329,56 @@ td.wrap {
   font-weight: 600;
   letter-spacing: var(--tr-label, 0);
   color: var(--ink-2);
+}
+
+
+/* ------------------------------------------------------- figure alignment
+
+   Two consequences of the left-aligned figure rule above.
+
+   A body row header had no alignment rule of its own anywhere in this
+   application, so it fell through to the browser default -- centre -- in every
+   table that was not a key/value pair, an advisor sheet or a strategies
+   comparison. Those three each fixed it locally and the general case stayed
+   broken. One rule, and the local ones become redundant rather than wrong. */
+tbody th { text-align: left; }
+
+/* The advisor's model sheet reproduces the firm's own spreadsheet, so its
+   figures stay where a spreadsheet puts them. Scoped to that one surface: it is
+   a different product for a different role, and the portfolio managers' request
+   was about the analytical screens they read. */
+.advisor-sheet .num,
+.advisor-sheet thead th.num { text-align: right; }
+
+/* ------------------------------------------------------- time provenance
+
+   The caption that says when the figures beneath it were measured. It carries
+   dates and a session count, so it takes the mono face and lining figures like
+   any other data, but it is chrome rather than content and stays muted.
+
+   It wraps below the tablet breakpoint. A window caption is the longest string
+   in a section heading and holding it on one line is what pushes a heading row
+   into a horizontal scroll on a phone. */
+.prov {
+  font-family: var(--mono);
+  font-size: var(--t-micro);
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+@media (max-width: 720px) {
+  .prov { white-space: normal; }
+}
+
+
+/* A provenance caption sitting under a band of figures or inside a figure's own
+   sub-block, rather than in a section heading. Same type as the heading form;
+   only the spacing differs. */
+.band-when {
+  margin: calc(var(--s-3) * -1) 0 var(--s-4) 0;
+}
+
+.figure-when {
+  margin: var(--s-1) 0 0 0;
 }

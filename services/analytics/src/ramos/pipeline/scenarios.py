@@ -75,7 +75,17 @@ from ramos.pipeline.risk import PortfolioNotFound, build_state
 from ramos.portfolio.types import ConstructionMode, Holding, PortfolioDraft
 from ramos.portfolio.view import build_view
 from ramos.scenarios import registry
+from ramos.pipeline.analytics import analyze_version
 from ramos.scenarios.engine import replay_findings, run_shock, run_stress
+from ramos.scenarios.modeled import (
+    OBSERVED_SESSION_FLOOR,
+    ModeledStress,
+    StressProvenance,
+    StressedHolding,
+    provenance_of,
+    summarise,
+)
+from ramos.scenarios.shock import propagate_market_beta
 from ramos.scenarios.types import (
     MINIMUM_GROSS_COVERAGE,
     Coverage,
@@ -731,6 +741,353 @@ def _betas(conn: Any, bundle: Any) -> tuple[dict[str, float | None], str]:
     )
     label = bundle.benchmark.name if bundle.benchmark else "the market"
     return {s.ticker: s.beta for s in split.securities}, label
+
+
+def modeled_stress(
+    conn: Any,
+    definition: ScenarioDefinition,
+    portfolio_id: UUID | str,
+    *,
+    version_no: int | None = None,
+) -> ModeledStress:
+    """Today's book against a historical environment. **Modeled, never observed.**
+
+    See `ramos.scenarios.modeled` for the methodology and for why this is a
+    separate product from `replay` rather than a relaxation of it. Nothing here
+    changes `replay`, its coverage threshold or its refusal.
+
+    **Every input is something this system already measures.**
+
+      - the weights are the ones the book carries today, off the current
+        `RiskState`, and are never rescaled;
+      - the market move is the benchmark's OWN observed total return over the
+        window, through `replay_benchmark` -- the same Phase 2 path as every
+        other benchmark figure;
+      - the betas are Phase 4's own regressions of each security against that
+        same benchmark over its real post-inception history, through `_betas`,
+        which is what the market-beta shock already uses;
+      - a holding with real history over the window keeps it, as an override,
+        so it enters the model observed rather than estimated.
+
+    **The benchmark is `bundle.benchmark` and that is load-bearing.** The betas
+    and the market move have to be against the SAME index or the product
+    `beta * move` is a slope from one regression applied to a different
+    regressor. Taking both from the bundle makes that true by construction
+    rather than by two call sites agreeing.
+    """
+    window = definition.window
+    base = ModeledStress(
+        scenario_key=definition.key,
+        scenario_name=(window.name if window else definition.key),
+        start=window.start if window else None,
+        end=window.end if window else None,
+    )
+    problem = definition.validate()
+    if problem or window is None:
+        return dataclasses.replace(
+            base,
+            status=ScenarioStatus.INVALID_SCENARIO,
+            note=problem or "This scenario has no window.",
+        )
+
+    record = portfolio_store.get_portfolio(conn, portfolio_id, version_no=version_no)
+    if record is None:
+        raise PortfolioNotFound(str(portfolio_id))
+    draft = portfolio_store.as_draft(record)
+    if not draft.holdings:
+        return dataclasses.replace(
+            base,
+            status=ScenarioStatus.INSUFFICIENT_HISTORY,
+            note="This portfolio version has no holdings to stress.",
+        )
+
+    try:
+        bundle = build_state(conn, str(portfolio_id), version_no=version_no)
+    except Exception as exc:  # noqa: BLE001 - one section, never the page
+        log.warning("modeled stress: risk state failed for %s: %s", portfolio_id, exc)
+        return dataclasses.replace(
+            base,
+            status=ScenarioStatus.INSUFFICIENT_HISTORY,
+            note=(
+                "This book's risk model could not be built, so no sensitivity "
+                "could be measured for any holding."
+            ),
+        )
+    state = bundle.state
+    if state is None or not state.tickers:
+        return dataclasses.replace(
+            base,
+            status=ScenarioStatus.INSUFFICIENT_HISTORY,
+            note=(
+                "This book has no usable return history, so no holding's "
+                "sensitivity to the market could be estimated."
+            ),
+        )
+
+    betas, benchmark_label = _betas(conn, bundle)
+    benchmark = getattr(bundle, "benchmark", None)
+    if benchmark is None:
+        return dataclasses.replace(
+            base,
+            status=ScenarioStatus.INSUFFICIENT_HISTORY,
+            note=(
+                "No benchmark is resolved for this book, so there is no measured "
+                "market move to carry to its holdings."
+            ),
+        )
+
+    bench_replay = replay_benchmark(conn, definition, benchmark)
+    market_move = bench_replay.cumulative_return
+    if market_move is None:
+        return dataclasses.replace(
+            base,
+            benchmark_label=benchmark_label,
+            status=ScenarioStatus.INSUFFICIENT_HISTORY,
+            note=(
+                f"{benchmark_label or 'The benchmark'} has no stored history over "
+                f"{window.name}, so there is no measured market move to model "
+                "anything against. Nothing is assumed in its place."
+            ),
+        )
+
+    # --- who has real history over the window, and what did it do?
+    weights: dict[str, float] = {}
+    if draft.construction_mode is ConstructionMode.POSITION_ACTUAL:
+        prices = scenario_store.latest_closes(conn, draft.tickers)
+        for holding in draft.holdings:
+            price = prices.get(holding.ticker)
+            weights[holding.ticker] = (
+                float(holding.signed_quantity or 0.0) * price if price else 0.0
+            )
+    else:
+        for holding in draft.holdings:
+            weights[holding.ticker] = float(holding.signed_weight or 0.0)
+
+    coverage, spine_sessions = _coverage(
+        conn, weights, draft.cash, start=window.start, end=window.end
+    )
+    # **Covered is not the same question as observable, and conflating them was
+    # the worst defect in the first version of this function.**
+    #
+    # `Coverage` marks a holding covered when it has any stored bar inside the
+    # window, which is right for its own purpose -- deciding whether a replay can
+    # speak for the book. It is not enough to call a holding's return OBSERVED
+    # over that window: `analyze_version` intersects the calendars of everything
+    # it is given, so one holding that listed near the window's close drags every
+    # other holding's "observed" return down to those few sessions, and the
+    # result was then summed beside modeled holdings carrying the benchmark's
+    # move over the whole window.
+    #
+    # So a holding joins the observed set only if its OWN history covers the
+    # window, and the pass is checked against the window afterwards as well.
+    expected = max(0, spine_sessions - 1)
+    floor = expected * OBSERVED_SESSION_FLOOR
+    observable = frozenset(
+        h.ticker
+        for h in coverage.holdings
+        if h.covered and expected > 0 and h.sessions >= floor
+    )
+    uncovered = frozenset(
+        h.ticker for h in coverage.holdings if h.ticker not in observable
+    )
+    observed: dict[str, float] = {}
+    observed_window = None
+    if observable:
+        # **`omit` renormalises the subset's weights and that is harmless here.**
+        # The only field read back is `own_return`, which is that security's own
+        # compounded column and reads no weight vector -- the guarantee
+        # `pipeline.export._reduced_risk` already rests on and measures. Without
+        # `omit` the alignment intersects to nothing, because a holding with no
+        # bar inside the window empties the shared calendar.
+        try:
+            reduced = analyze_version(
+                conn,
+                portfolio_id,
+                version_no=version_no,
+                start=window.start,
+                end=window.end,
+                omit=uncovered,
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.warning("modeled stress: observed pass failed: %s", exc)
+            reduced = None
+        if reduced is not None:
+            # The second guard. Even with every contributor covering the window
+            # individually, the intersection can come up short -- a holiday one
+            # of them does not trade, a vendor gap. If what was measured does not
+            # reach the window, the values are not returns over this scenario and
+            # are refused rather than relabelled.
+            measured = getattr(reduced, "window", None)
+            reaches = (
+                measured is not None
+                and measured.observations >= floor
+                and expected > 0
+            )
+            if reaches:
+                observed_window = measured
+                for holding in reduced.holdings:
+                    if holding.own_return is not None:
+                        observed[holding.ticker] = float(holding.own_return)
+            else:
+                log.info(
+                    "modeled stress: observed pass covered %s of %s sessions for "
+                    "%s, so every holding is estimated instead",
+                    getattr(measured, "observations", 0),
+                    expected,
+                    portfolio_id,
+                )
+
+    moves, _diagnostics, status, note = propagate_market_beta(
+        state,
+        market_move,
+        betas,
+        overrides=observed,
+        benchmark_label=benchmark_label,
+    )
+
+    holdings = [
+        StressedHolding(
+            ticker=move.ticker,
+            weight=move.weight,
+            move=move.move,
+            contribution=move.contribution,
+            provenance=provenance_of(move),
+            coefficient=move.coefficient,
+            note=move.note,
+        )
+        for move in moves
+    ]
+
+    # **A holding the risk model dropped is still in the book.**
+    #
+    # `propagate_market_beta` walks `state.tickers`, and a security with too
+    # little history to enter the covariance is not there at all -- so without
+    # this it would vanish from the table AND from the denominator, and the
+    # remaining holdings' shares would silently sum to one over a smaller book.
+    # That is renormalisation by omission, which is the one thing this product
+    # must not do.
+    modeled_tickers = {h.ticker for h in holdings}
+    # **Enumerated from the DRAFT, not from the analysis.**
+    #
+    # The first version read `bundle.analysis.holdings`, which is empty whenever
+    # Phase 2 refused the book -- and a refused book is precisely the case this
+    # product exists for. A holding missing from both that list and the risk
+    # state then vanished from the table AND from the denominator, so the
+    # remaining shares summed to one over a smaller book. That is renormalisation
+    # by omission, which is the one thing this must not do. The draft is the
+    # authority on what the book contains and is always populated.
+    analysis = getattr(bundle, "analysis", None)
+    known = {
+        h.ticker: float(h.target_weight)
+        for h in (getattr(analysis, "holdings", ()) or ())
+        if h.target_weight is not None
+    }
+    for holding_row in sorted(draft.holdings, key=lambda h: h.ticker):
+        ticker = holding_row.ticker
+        if ticker in modeled_tickers:
+            continue
+        weight = known.get(ticker)
+        if weight is None:
+            # No NAV fraction anywhere for it. Its weight is unknown rather than
+            # zero, and a zero here would quietly shrink the denominator -- so
+            # the signed weight the draft carries is used where there is one, and
+            # the holding is still listed either way.
+            weight = float(getattr(holding_row, "signed_weight", 0.0) or 0.0)
+        holdings.append(
+            StressedHolding(
+                ticker=ticker,
+                weight=weight,
+                move=None,
+                contribution=None,
+                provenance=StressProvenance.UNAVAILABLE,
+                note=(
+                    "Too little stored history for this holding to enter the risk "
+                    "model, so no sensitivity could be measured for it."
+                ),
+            )
+        )
+
+    rows = tuple(sorted(holdings, key=lambda h: -abs(h.weight)))
+    impact, direct, modeled_share, unavailable = summarise(rows)
+    warnings: list[str] = []
+    if observable and not observed:
+        # Said out loud. Holdings with real history over this window were found
+        # and then could not be measured, so every one of them is on the beta
+        # path -- which a reader would otherwise read as "this book has no
+        # history here", a different and stronger claim.
+        warnings.append(
+            "Holdings with stored history over this window could not be measured "
+            "over it, so every holding below is estimated rather than observed."
+        )
+    if unavailable > 0.0:
+        warnings.append(
+            f"{unavailable * 100:.1f}% of gross exposure could not be modeled and "
+            "contributes nothing to the figure above. Its weight is kept in the "
+            "denominator rather than being rescaled away."
+        )
+    if bench_replay.status is ScenarioStatus.PARTIAL_COVERAGE:
+        warnings.append(
+            f"{benchmark_label or 'The benchmark'} itself has only partial history "
+            "over this window, so the market move it supplies is measured over "
+            "fewer sessions than the window holds."
+        )
+
+    if status is ScenarioStatus.INSUFFICIENT_HISTORY:
+        return dataclasses.replace(
+            base,
+            benchmark_label=benchmark_label,
+            market_move=market_move,
+            holdings=rows,
+            direct_share=direct,
+            modeled_share=modeled_share,
+            unavailable_share=unavailable,
+            cash_weight=_cash_fraction(state, draft),
+            book_holdings=len(draft.holdings),
+            status=status,
+            note=note,
+            warnings=tuple(warnings),
+        )
+
+    return dataclasses.replace(
+        base,
+        benchmark_label=benchmark_label,
+        market_move=market_move,
+        holdings=rows,
+        impact=impact,
+        direct_share=direct,
+        modeled_share=modeled_share,
+        unavailable_share=unavailable,
+        cash_weight=_cash_fraction(state, draft),
+        book_holdings=len(draft.holdings),
+        observed_start=getattr(observed_window, "start", None),
+        observed_end=getattr(observed_window, "end", None),
+        observed_sessions=getattr(observed_window, "observations", 0),
+        status=(
+            ScenarioStatus.AVAILABLE
+            if not any(
+                h.provenance is StressProvenance.UNAVAILABLE for h in rows
+            )
+            else ScenarioStatus.PARTIAL_COVERAGE
+        ),
+        warnings=tuple(warnings),
+    )
+
+
+def _cash_fraction(state: Any, draft: Any) -> float:
+    """The book's cash as a NAV FRACTION, which is what the field promises.
+
+    `draft.cash` is a currency amount for a share-quantity book, so quoting it
+    as a weight would print a dollar figure under a percentage heading. The risk
+    state carries the signed fraction and is preferred; the draft's value is the
+    fallback only for a weight model, where the two are the same number.
+    """
+    fraction = getattr(state, "cash_weight", None)
+    if isinstance(fraction, (int, float)) and not isinstance(fraction, bool):
+        return float(fraction)
+    mode = getattr(draft, "construction_mode", None)
+    if mode is ConstructionMode.POSITION_ACTUAL:
+        return 0.0
+    return float(getattr(draft, "cash", 0.0) or 0.0)
 
 
 def _sector_members(conn: Any, tickers: Sequence[str], sector: str) -> list[str]:

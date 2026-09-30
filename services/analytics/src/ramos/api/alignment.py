@@ -29,7 +29,9 @@ from typing import Any
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
+from ramos import provenance
 from ramos.api import design as d
+from ramos.deliverables import format as fmt
 from ramos.api import workspace
 from ramos.api.design import esc
 
@@ -119,6 +121,11 @@ def _scorecard(
         + sub,
         flush=True,
     ).replace('class="panel"', 'class="panel scorecard"', 1)
+
+
+def _basis(payload: dict[str, Any]) -> Any:
+    """The window the portfolio half of this assessment was measured over."""
+    return provenance.from_payload(payload.get("time_basis"))
 
 
 def _scores(payload: dict[str, Any]) -> str:
@@ -567,6 +574,49 @@ def _questionnaire(payload: dict[str, Any], portfolio_id: str) -> str:
 # ============================================================ context, methodology
 
 
+def _bases(payload: dict[str, Any]) -> str:
+    """The two scores on this screen do NOT share a time basis, and must say so.
+
+    This is the distinction the whole provenance contract exists for, and this
+    screen is where getting it wrong would be most misleading. The portfolio's
+    risk score is a reading of modelled volatility over a window of sessions.
+    The investor's tolerance is not measured over anything at all -- it is what
+    a person said on the day they answered, and giving it a date range would
+    assert it had been observed over one.
+
+    So one is a WINDOW and the other is POINT_IN_TIME, and the paragraph names
+    both. Neither is stated where the engine cannot support it: with no risk
+    block the portfolio sentence is omitted rather than guessed, and with no
+    saved response the investor sentence is too.
+    """
+    lines: list[str] = []
+    basis = _basis(payload)
+    if basis is not None:
+        lines.append(
+            "The portfolio's risk score is a reading of modelled volatility over "
+            f"{d.provenance(basis, chip=False)}."
+        )
+        note = d.provenance_note(basis)
+        if note:
+            lines.append(esc(note))
+    saved = (payload.get("investor") or {}).get("response_saved_at")
+    if saved:
+        # `long_day` rather than the full phrase: `window_phrase` returns
+        # "As of 14 Aug 2026" with a capital, and lowercasing it to fit
+        # mid-sentence turned the month into "aug".
+        stated = fmt.long_day(str(saved)[:10])
+        if stated and stated != fmt.DASH:
+            lines.append(
+                "The investor's tolerance is not a measurement over a period. It "
+                f"is what they answered, and it is current as of {esc(stated)}."
+            )
+    if not lines:
+        return ""
+    return d.callout(
+        "".join(f"<p>{line}</p>" for line in lines), icon_name="info"
+    )
+
+
 def _context(payload: dict[str, Any]) -> str:
     tolerance = payload.get("tolerance") or {}
     score = payload.get("portfolio_score") or {}
@@ -762,6 +812,7 @@ def _render(payload: dict[str, Any], portfolio_id: str, selector: str) -> str:
             strip=_context(payload),
         )
         + _scores(payload)
+        + _bases(payload)
         + _assessment(payload)
         + _investor_detail(payload)
         + _portfolio_detail(payload)

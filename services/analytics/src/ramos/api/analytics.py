@@ -31,7 +31,9 @@ from fastapi import APIRouter
 from fastapi.responses import HTMLResponse
 
 from ramos.analytics import AnalysisStatus, AnalyticsResult, Metric, Window
+from ramos import provenance
 from ramos.api import design as d
+from ramos.deliverables import format as fmt
 from ramos.api import funds as funds_ui
 from ramos.api import workspace
 from ramos.api.design import esc, icon
@@ -285,6 +287,24 @@ _CONCENTRATION_LABELS = {
 }
 
 
+def _basis(result: AnalyticsResult) -> Any:
+    """The window this whole screen is measured over.
+
+    `AnalyticsResult.window` already carries the start, the end, the session
+    count and -- the part nothing rendered -- `constraining`, the securities
+    whose own histories set the floor. That last field is the only evidence this
+    system holds for WHY a window begins where it does, and it is what lets the
+    screen say "history begins here because EGGQ does" instead of leaving a
+    reader to wonder whether the book is young or the data is missing.
+    """
+    window = result.window
+    return provenance.from_analytics_window(
+        window.as_dict() if window else None,
+        requested_label="Full stored history",
+        source="Phase 2 analytics",
+    )
+
+
 def _headline(result: AnalyticsResult) -> str:
     """The five figures that answer "how did this do" before anything is scrolled."""
     returns, risk = result.returns, result.risk
@@ -324,7 +344,18 @@ def _headline(result: AnalyticsResult) -> str:
             note="after the treasury rate",
         ),
     ]
-    return d.figures(cells)
+    # Only Total return carried a period, in its own `sub`. The other four --
+    # the annualized return, the volatility, the drawdown and the Sharpe -- were
+    # bare numbers, and all five are measured over the same sessions. One
+    # caption under the band governs all of them, which is the hierarchy the
+    # brief asks for rather than five repeated date ranges.
+    basis = _basis(result)
+    caption = d.provenance(basis)
+    band = f'<p class="prov band-when">{caption}</p>' if caption else ""
+    note = d.provenance_note(basis)
+    if note:
+        band += f'<p class="note">{note}</p>'
+    return d.figures(cells) + band
 
 
 def _growth(result: AnalyticsResult, payload: dict[str, Any]) -> str:
@@ -1042,7 +1073,8 @@ def _render(
     body += d.section(
         _metric_rows(result.returns.all(), _RETURN_LABELS),
         heading="Return",
-        meta=f"version {d.count(version)}",
+        meta=d.provenance(_basis(result))
+        + f'<span class="prov"> {fmt.SEPARATOR}version {d.count(version)}</span>',
         note="Compounded from the daily series, never from a start and end price: "
              "the series already carries the rebalance policy, the dividends and "
              "the cash drag.",
@@ -1052,7 +1084,8 @@ def _render(
     body += d.section(
         _metric_rows(result.risk.all(), _RISK_LABELS),
         heading="Risk",
-        meta="annualized where stated",
+        meta=d.provenance(_basis(result))
+        + '<span class="prov"> ' + fmt.SEPARATOR + 'annualized where stated</span>',
         note="Dispersion and tail shape of the same daily series. Value at risk is "
              "the empirical percentile of what actually happened, not a normal "
              "curve fitted to it.",
@@ -1060,7 +1093,9 @@ def _render(
     body += d.section(
         _metric_rows(result.risk_adjusted.all(), _ADJUSTED_LABELS),
         heading="Risk-adjusted",
-        meta="against the stored treasury curve",
+        meta=d.provenance(_basis(result))
+        + '<span class="prov"> ' + fmt.SEPARATOR
+        + 'against the stored treasury curve</span>',
         note="Excess return is measured against the treasury rate in force on each "
              "day, not against zero and not against an average. Where the curve "
              "cannot support a ratio, the ratio is withheld rather than computed "

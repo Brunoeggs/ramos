@@ -51,6 +51,7 @@ from collections.abc import Mapping, Sequence
 from datetime import date
 from typing import Any
 
+from ramos import palette
 from ramos.api import design as d
 from ramos.api.design import esc
 
@@ -571,7 +572,12 @@ RING_MIN_GAP_ARC = 2.5
 #: publishes its top ten constituents and `funds.TOP_HOLDINGS` asks for that
 #: many. An eleventh slice is the remainder and wears a neutral, never a
 #: generated hue -- a palette has as many colours as were validated for it.
-FUND_SLOTS = 10
+#:
+#: The count and the hues themselves now come from `ramos.palette`, which is
+#: where every surface that colours a security reads them from. Nothing about
+#: this ring changed: `palette.SECURITY_TONES[i]` is the same token this module
+#: used to build by hand, and a test compares the two element for element.
+FUND_SLOTS = palette.SECURITY_SLOTS
 
 
 def _ring_point(radius: float, degrees: float) -> tuple[float, float]:
@@ -622,14 +628,14 @@ def _ring_tone(index: int, total: int, is_other: bool) -> str:
     colour follows the entity, never the count of its neighbours.
     """
     if is_other or index >= FUND_SLOTS:
-        # Never a generated hue. `Other` is not the smallest holding, it is a
-        # different kind of thing -- a bag of them -- and a step of the same
+        # Never a generated hue for a FOLDING surface. `Other` is not the
+        # smallest holding, it is a different kind of thing -- a bag of them -- and a step of the same
         # palette would file it as the eleventh constituent. A neutral says it
         # is a remainder. An index past the last declared slot folds here for
         # the same reason rather than cycling: a repeated hue asserts that two
         # unrelated holdings are the same one.
-        return "color-mix(in oklab, var(--ink-2) 34%, var(--surface))"
-    return f"var(--fund-{index + 1})"
+        return palette.NEUTRAL_TONE
+    return palette.SECURITY_TONES[index]
 
 
 def _tone_of(piece: Any, index: int, total: int) -> str:
@@ -751,4 +757,333 @@ def donut_chart(
         f'<div class="ring-body">{svg}{legend}</div>'
         f"{figcaption}"
         "</figure>"
+    )
+
+
+# ============================================================ risk and reward
+#
+# A scatter, built here rather than in `api/cockpit.py` because this is where
+# chart geometry lives and where `_nice_ticks` already is. What it replaced was
+# a 100x40 viewBox with `preserveAspectRatio="none"`, no axes, no ticks, no
+# labels and no legend, drawn in one colour and collapsed inside a `<details>`.
+
+#: A scatter needs vertical room a sparkline does not: the y range is cumulative
+#: return, which on a real book spans from a loss to several hundred percent.
+SCATTER_W = 1000.0
+SCATTER_H = 560.0
+SC_PAD_L = 78.0
+SC_PAD_R = 26.0
+SC_PAD_T = 20.0
+SC_PAD_B = 62.0
+
+#: Bubble radii, in user units, and BOUNDED at both ends.
+#:
+#: The floor is what stops a 0.4% holding becoming a dot too small to hover; the
+#: ceiling is what stops a 40% holding covering the four holdings behind it. An
+#: unbounded radius makes the largest position erase its neighbours, which is
+#: the opposite of what a weight encoding is for.
+SC_MIN_R = 7.0
+SC_MAX_R = 26.0
+
+#: Roughly how many gridlines each axis aims for.
+SC_X_TICKS = 6
+SC_Y_TICKS = 6
+
+#: Below this a label is not drawn beside its bubble. Not a cap on the DATA --
+#: every point is still plotted, still in the table, still in the tooltip -- only
+#: on the text, which collides into illegibility long before the dots do.
+SC_LABEL_MIN_GAP_X = 74.0
+SC_LABEL_MIN_GAP_Y = 15.0
+
+
+#: The step ladder the scatter chooses a gridline interval from.
+#:
+#: Wider at the top than `_STEPS`, which is built for a cumulative-return line
+#: over one window and stops at 500%. A per-security scatter legitimately spans
+#: from a small loss to several hundred percent when one holding has run, and a
+#: ladder that stops short would force the widest book onto two gridlines.
+_SC_STEPS = (
+    0.0005, 0.001, 0.002, 0.0025, 0.005, 0.01, 0.02, 0.025, 0.05,
+    0.10, 0.20, 0.25, 0.50, 1.0, 2.0, 2.5, 5.0, 10.0, 20.0, 25.0, 50.0,
+)
+
+#: How much air to leave past the extreme points, as a share of the span. Enough
+#: that the largest bubble's edge is not cut by the frame.
+SC_MARGIN = 0.06
+
+
+def _sc_axis(
+    low: float, high: float, *, target: int, include_zero: bool
+) -> tuple[float, float, list[float]]:
+    """Axis bounds and gridlines for one scatter axis.
+
+    Returns `(axis_low, axis_high, ticks)`, and the contract that matters is
+    that **the bounds always contain the data**. Nothing is clipped, compressed
+    or winsorized to improve the layout: a holding that returned +906% is drawn
+    at +906% and the axis grows to hold it.
+
+    This is deliberately NOT `_nice_ticks`, and the difference is the reason it
+    exists. That function snaps both ends outward to a multiple of the step,
+    which is right for a line chart whose axis IS its gridlines. On a scatter
+    with one extreme holding the step is necessarily large, and snapping the
+    near end outward by a whole step threw away half the plot -- measured, a
+    book whose worst holding was -6% got an axis floor of -200%, so every
+    ordinary holding was crushed into a band a few pixels tall while the empty
+    space below it was drawn in full.
+
+    So the bounds come from the data plus a margin, and the gridlines are the
+    nice multiples that fall INSIDE those bounds. A reader still gets round
+    numbers to read against; they are just no longer allowed to dictate how much
+    empty chart is drawn.
+
+    `include_zero` widens the range to the origin. True for the return axis,
+    where the zero-return line is the single most important reference on the
+    chart; it costs nothing on the volatility axis, which cannot be negative,
+    but is left to the caller rather than assumed.
+    """
+    if include_zero:
+        low = min(low, 0.0)
+        high = max(high, 0.0)
+    if high - low < 1e-12:
+        pad = max(abs(high), 0.01) * 0.5
+        low, high = low - pad, high + pad
+    span = high - low
+    axis_low = low - span * SC_MARGIN
+    axis_high = high + span * SC_MARGIN
+    if include_zero:
+        # The margin must not push the origin off the chart when the data sits
+        # entirely on one side of it.
+        axis_low = min(axis_low, 0.0)
+        axis_high = max(axis_high, 0.0)
+
+    width = axis_high - axis_low
+    step = _SC_STEPS[-1]
+    for candidate in _SC_STEPS:
+        if width / candidate <= target:
+            step = candidate
+            break
+    first = math.ceil(axis_low / step) * step
+    ticks: list[float] = []
+    value = first
+    # A bounded walk rather than `while value <= axis_high`: a step that somehow
+    # arrived at zero or a non-finite bound would spin here, inside a render.
+    for _ in range(target * 4 + 4):
+        if value > axis_high + step * 1e-9:
+            break
+        rounded = round(value, 10)
+        ticks.append(rounded + 0.0 if rounded else 0.0)
+        value += step
+    if include_zero and 0.0 not in ticks and axis_low <= 0.0 <= axis_high:
+        ticks.append(0.0)
+        ticks.sort()
+    return axis_low, axis_high, ticks
+
+
+def _sc_radius(weight: float | None, heaviest: float) -> float:
+    """Bubble radius for one weight, area-proportional and bounded.
+
+    Area rather than radius, because a reader compares bubbles by the ink in
+    them: doubling the radius quadruples the area and reads as four times the
+    holding. `sqrt` is what makes the area linear in the weight.
+
+    A holding whose weight could not be read gets the floor and is named in the
+    note. Sizing it as if it were the smallest would be a confident claim about
+    a number this system does not have.
+    """
+    if weight is None or heaviest <= 0.0:
+        return SC_MIN_R
+    share = min(1.0, abs(weight) / heaviest)
+    return SC_MIN_R + (SC_MAX_R - SC_MIN_R) * math.sqrt(share)
+
+
+def _sc_labels(placed: Sequence[tuple[float, float, float, str]]) -> set[str]:
+    """Which bubbles get a ticker beside them, largest first.
+
+    Greedy: walk the points in descending weight and keep a label only when it
+    clears every label already kept. The biggest holdings are the ones a reader
+    is looking for, so they win the space, and the result is stable because the
+    order is.
+
+    This hides TEXT and never a point. The accessible reading of this chart is
+    the table underneath, which carries every holding whether or not its label
+    fitted.
+    """
+    keep: set[str] = set()
+    taken: list[tuple[float, float]] = []
+    for x, y, _r, ticker in placed:
+        if any(
+            abs(x - px) < SC_LABEL_MIN_GAP_X and abs(y - py) < SC_LABEL_MIN_GAP_Y
+            for px, py in taken
+        ):
+            continue
+        keep.add(ticker)
+        taken.append((x, y))
+    return keep
+
+
+def scatter_chart(
+    points: Sequence[Mapping[str, Any]],
+    *,
+    id: str,
+    x_label: str,
+    y_label: str,
+    window_text: str = "",
+    caption: str = "",
+    tones: Mapping[str, str] | None = None,
+) -> str:
+    """Risk against reward, one bubble per holding.
+
+    **Nothing is clipped, winsorized or transformed.** The axes come from
+    `_sc_axis`, whose bounds are the data plus a margin, so the range contains
+    every point by construction. A holding that returned +900% is drawn at
+    +900% and the axis grows to hold it. That is a deliberate refusal:
+    compressing a real return to improve the layout would make the chart lie
+    about the one holding a reader most wants to look at.
+
+    (An earlier version of this paragraph named `_nice_ticks`, which is the
+    LINE chart's helper and snaps both ends outward to a multiple of the step.
+    That is right for an axis which IS its gridlines and wrong here -- see
+    `_sc_axis`, which records what the outward snap cost on a book with one
+    extreme holding.)
+
+    Every string the browser shows is formatted here and travels in a `data-`
+    attribute, and `scatter.js` builds its tooltip with `createElement` and
+    `textContent`. No raw value crosses to JavaScript and no markup is ever
+    written there -- this application has already shipped one stored XSS through
+    an attribute read back with `getAttribute` and concatenated into `innerHTML`,
+    and a file that never writes markup cannot reintroduce it.
+
+    The SVG is `aria-hidden` and the table beside it is the accessible reading,
+    which is the same arrangement `line_chart` and `donut_chart` use. The table
+    is not a fallback: it carries every holding, every figure and the window,
+    including for the holdings whose label would not fit.
+    """
+    rows = [p for p in points if p.get("risk") is not None and p.get("reward") is not None]
+    if len(rows) < 2:
+        return ""
+
+    risks = [float(p["risk"]) for p in rows]
+    rewards = [float(p["reward"]) for p in rows]
+    # Volatility cannot be negative, so its axis starts at the origin; the
+    # return axis is widened to the origin because the zero-return line is the
+    # reference the whole chart is read against.
+    x_lo, x_hi, x_ticks = _sc_axis(
+        min(risks), max(risks), target=SC_X_TICKS, include_zero=True
+    )
+    y_lo, y_hi, y_ticks = _sc_axis(
+        min(rewards), max(rewards), target=SC_Y_TICKS, include_zero=True
+    )
+    if x_hi - x_lo < 1e-12 or y_hi - y_lo < 1e-12:
+        return ""
+
+    plot_w = SCATTER_W - SC_PAD_L - SC_PAD_R
+    plot_h = SCATTER_H - SC_PAD_T - SC_PAD_B
+
+    def px(value: float) -> float:
+        return SC_PAD_L + (value - x_lo) / (x_hi - x_lo) * plot_w
+
+    def py(value: float) -> float:
+        return SC_PAD_T + (1.0 - (value - y_lo) / (y_hi - y_lo)) * plot_h
+
+    weights = [abs(float(p["weight"])) for p in rows if p.get("weight") is not None]
+    heaviest = max(weights) if weights else 0.0
+
+    grid = []
+    for value in y_ticks:
+        y = py(value)
+        zero = value == 0.0
+        cls = "sc-zero" if zero else "sc-grid"
+        grid.append(
+            f'<line class="{cls}" x1="{SC_PAD_L:.1f}" y1="{y:.2f}" '
+            f'x2="{SCATTER_W - SC_PAD_R:.1f}" y2="{y:.2f}"></line>'
+        )
+        grid.append(
+            f'<text class="sc-tick sc-tick-y" x="{SC_PAD_L - 10:.1f}" y="{y:.2f}" '
+            f'text-anchor="end" dominant-baseline="middle">'
+            f"{esc(d.signed_pct(value, 0))}</text>"
+        )
+    for value in x_ticks:
+        x = px(value)
+        grid.append(
+            f'<line class="sc-grid" x1="{x:.2f}" y1="{SC_PAD_T:.1f}" '
+            f'x2="{x:.2f}" y2="{SCATTER_H - SC_PAD_B:.1f}"></line>'
+        )
+        grid.append(
+            f'<text class="sc-tick sc-tick-x" x="{x:.2f}" '
+            f'y="{SCATTER_H - SC_PAD_B + 20:.1f}" text-anchor="middle">'
+            f"{esc(d.pct(value, 0))}</text>"
+        )
+
+    ordered = sorted(
+        rows,
+        key=lambda p: -(abs(float(p["weight"])) if p.get("weight") is not None else 0.0),
+    )
+    placed = [
+        (
+            px(float(p["risk"])),
+            py(float(p["reward"])),
+            _sc_radius(
+                float(p["weight"]) if p.get("weight") is not None else None, heaviest
+            ),
+            str(p.get("ticker") or ""),
+        )
+        for p in ordered
+    ]
+    labelled = _sc_labels(placed)
+
+    dots = []
+    labels = []
+    # Largest first in the DOM so the smallest are painted LAST and stay
+    # clickable. SVG has no z-index; paint order is the only control there is.
+    for point, (x, y, r, ticker) in zip(ordered, placed):
+        tone = (tones or {}).get(ticker, "")
+        style = f' style="--sc-tone:{tone}"' if tone else ""
+        weight_text = (
+            d.pct(point["weight"]) if point.get("weight") is not None else d.DASH
+        )
+        dots.append(
+            f'<circle class="sc-dot" cx="{x:.2f}" cy="{y:.2f}" r="{r:.2f}"{style}'
+            f' data-k="{esc(ticker)}"'
+            f' data-ticker="{esc(ticker)}"'
+            f' data-return="{esc(d.signed_pct(point["reward"], 1))}"'
+            f' data-vol="{esc(d.pct(point["risk"], 1))}"'
+            f' data-weight="{esc(weight_text)}"'
+            f' data-window="{esc(window_text)}"></circle>'
+        )
+        if ticker in labelled:
+            labels.append(
+                # No tone here on purpose: a label is TEXT and has to clear
+                # the contrast floor against the surface, which a mark's fill is
+                # not required to do. It is drawn in ink with a surface halo.
+                f'<text class="sc-label" x="{x + r + 5:.2f}" y="{y:.2f}"'
+                f' dominant-baseline="middle">{esc(ticker)}</text>'
+            )
+
+    axes = (
+        f'<text class="sc-axis sc-axis-x" x="{SC_PAD_L + plot_w / 2:.1f}" '
+        f'y="{SCATTER_H - 8:.1f}" text-anchor="middle">{esc(x_label)}</text>'
+        f'<text class="sc-axis sc-axis-y" x="{-(SC_PAD_T + plot_h / 2):.1f}" '
+        f'y="16" text-anchor="middle" transform="rotate(-90)">{esc(y_label)}</text>'
+    )
+    frame = (
+        f'<line class="sc-axis-line" x1="{SC_PAD_L:.1f}" y1="{SC_PAD_T:.1f}" '
+        f'x2="{SC_PAD_L:.1f}" y2="{SCATTER_H - SC_PAD_B:.1f}"></line>'
+        f'<line class="sc-axis-line" x1="{SC_PAD_L:.1f}" '
+        f'y1="{SCATTER_H - SC_PAD_B:.1f}" x2="{SCATTER_W - SC_PAD_R:.1f}" '
+        f'y2="{SCATTER_H - SC_PAD_B:.1f}"></line>'
+    )
+    cap = f"<figcaption>{esc(caption)}</figcaption>" if caption else ""
+    return (
+        f'<figure class="sc-figure" id="{esc(id)}" data-scatter>'
+        # `aria-hidden` without `role="img"`: the two together are
+        # contradictory, and the accessible reading of this chart is the table
+        # beside it rather than a name on the graphic.
+        f'<svg class="sc-svg" viewBox="0 0 {SCATTER_W:.0f} {SCATTER_H:.0f}" '
+        f'aria-hidden="true" focusable="false">'
+        f'{"".join(grid)}{frame}{axes}'
+        f'<g class="sc-dots">{"".join(dots)}</g>'
+        f'<g class="sc-labels">{"".join(labels)}</g>'
+        "</svg>"
+        '<div class="sc-tip" hidden></div>'
+        f"{cap}</figure>"
     )

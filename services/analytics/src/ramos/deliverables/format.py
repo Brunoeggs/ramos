@@ -16,6 +16,12 @@ from __future__ import annotations
 import math
 from datetime import date, datetime
 
+#: The separator between the parts of one caption -- a window phrase, a
+#: provenance line, a scrubber readout. Declared once because the screens had
+#: three spellings of it and a caption assembled from two of them reads as two
+#: captions.
+SEPARATOR = " \u00b7 "
+
 #: An em dash, the absence marker used everywhere a value could not be formed.
 #: A blank cell reads as a zero that failed to render; a dash reads as a gap.
 #: `api.design` re-exports this rather than declaring its own — the first draft of
@@ -253,6 +259,71 @@ def span_years(start: object, end: object) -> str:
     except ValueError:
         return DASH
     return f"{(b - a).days / 365.25:.1f}y"
+
+
+def window_phrase(
+    *,
+    label: str = "",
+    start: object = None,
+    end: object = None,
+    observations: object = 0,
+    as_of: object = None,
+) -> str:
+    """The one sentence this application uses to say when a figure was measured.
+
+    `1Y to 30 Sep 2026` is not enough and `2025-09-30 to 2026-09-30` is not for a
+    person, so the canonical form carries all three facts a reader needs and
+    nothing else::
+
+        1Y - 30 Sep 2025 to 30 Sep 2026 - 252 sessions
+
+    For a state rather than a measurement it is `As of 30 Sep 2026`, which is a
+    different sentence on purpose: a current weight was not measured over
+    anything, and giving it a range is the specific error `ramos.provenance`
+    refuses structurally.
+
+    It lives here for the reason the module docstring gives. `api.design` renders
+    the markup and `deliverables.report` renders the print view; if each built
+    its own phrase, the screen and the report quoting one stored snapshot would
+    eventually disagree about how to spell the window it was taken over.
+
+    Every part is optional and an absent part is omitted rather than dashed --
+    a phrase is a caption, and `1Y - ... to ... - ... sessions` full of em dashes
+    reads as broken rather than as partial. With nothing known it returns the
+    empty string, and a caller renders no caption at all.
+    """
+    if as_of is not None:
+        day = long_day(as_of)
+        return f"As of {day}" if day != DASH else ""
+
+    parts: list[str] = []
+    if label:
+        parts.append(str(label))
+    first, last = long_day(start), long_day(end)
+    if first != DASH and last != DASH:
+        parts.append(f"{first} to {last}")
+    elif last != DASH:
+        parts.append(f"to {last}")
+    sessions = number(observations)
+    if sessions is not None and sessions > 0:
+        word = "session" if int(sessions) == 1 else "sessions"
+        parts.append(f"{count(int(sessions))} {word}")
+    return SEPARATOR.join(parts)
+
+
+def requested_phrase(*, label: str, requested_start: object) -> str:
+    """What the reader asked for, when it differs from what could be measured.
+
+    Rendered beside `window_phrase`, never instead of it. The pair is the
+    disclosure: a 5Y tab over eighteen months of history has to show both
+    figures or it is simply mislabelled.
+    """
+    day = long_day(requested_start)
+    if not label and day == DASH:
+        return ""
+    if day == DASH:
+        return str(label)
+    return f"{label} from {day}" if label else f"from {day}"
 
 
 def tone_of(value: object, *, invert: bool = False) -> str:

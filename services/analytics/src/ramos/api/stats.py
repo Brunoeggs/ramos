@@ -34,6 +34,7 @@ from urllib.parse import urlencode
 
 from ramos.api import charts
 from ramos.api import cockpit as ck
+from ramos import palette
 from ramos.api import design as d
 from ramos.api import workspace
 from ramos.api.design import esc
@@ -527,7 +528,35 @@ def _comparison(stats: Stats) -> str:
 # ============================================================ diversification
 
 
-def _chord_svg(chord: Chord, focus: str) -> str:
+def _segment_tones(stats: Stats, chord: Chord) -> dict[str, str]:
+    """Each holding's own colour on the diagram, resolved once.
+
+    A pure function of `chord.segments`, so `_chord_svg` and `_chord_legend` can
+    each call it and cannot disagree -- a swatch beside a ticker that does not
+    match that ticker's arc is worse than no swatch at all.
+
+    Ranked by `palette.rank`, which orders by MAGNITUDE and breaks ties on the
+    ticker. Magnitude because a hedge is not the least important line in a book
+    and ordering by signed weight would hand it the tail of the palette; ties on
+    the ticker so the answer never depends on dictionary order. The consequence
+    that matters is stability: adding a small holding does not repaint the large
+    ones, so a reader who looked at this diagram yesterday is not relearning it.
+    """
+    # **Ranked from the WHOLE book, not from the segments.**
+    #
+    # `palette`'s docstring promises the chord and the scatter agree about a
+    # holding's colour without either knowing about the other. That is only true
+    # if both rank the same set: the chord caps at thirty segments and the
+    # scatter drops what it cannot place, so ranking each surface's own list put
+    # the same ticker at different positions and gave it two colours on one
+    # screen. The cockpit's weight map is the one both surfaces have.
+    weights = dict(getattr(stats.cockpit, "weights", {}) or {})
+    if not weights:
+        weights = {s.ticker: s.weight for s in chord.segments}
+    return palette.security_tones(palette.rank(weights))
+
+
+def _chord_svg(stats: Stats, chord: Chord, focus: str) -> str:
     """The ribbon diagram.
 
     `aria-hidden`, with the accessible reading in the table below. The focus state
@@ -545,11 +574,20 @@ def _chord_svg(chord: Chord, focus: str) -> str:
             f'data-a="{esc(r.a)}" data-b="{esc(r.b)}"'
             f'{" data-on" if on else ""}></path>'
         )
+    # Node colour is the security's identity; ribbon appearance stays the
+    # relationship. Those are two different questions and the diagram answers
+    # them on two different channels, which is why the ribbons below were left
+    # monochrome rather than tinted from one of their endpoints -- a ribbon
+    # painted the colour of one end asserts a direction the correlation has not
+    # got.
+    tones = _segment_tones(stats, chord)
     segments = []
     for s in chord.segments:
         on = focus and focus == s.ticker
+        tone = tones.get(s.ticker, "")
+        style = f' style="--seg-tone:{tone}"' if tone else ""
         segments.append(
-            f'<path class="ch-seg {esc(s.tone)}" d="{s.path}" '
+            f'<path class="ch-seg {esc(s.tone)}" d="{s.path}"{style} '
             f'data-t="{esc(s.ticker)}"{" data-on" if on else ""}></path>'  # noqa: E501
         )
     # Built outside the f-string. A backslash inside an f-string *expression* is
@@ -564,6 +602,19 @@ def _chord_svg(chord: Chord, focus: str) -> str:
     )
 
 
+def _swatch_style(tones: dict[str, str], ticker: str) -> str:
+    """The legend swatch's own colour, from the same map the arc used.
+
+    Built outside the f-string it lands in. The surrounding literal is
+    single-quoted and this value is wrapped in double quotes, and reusing the
+    outer quote character inside an f-string expression is 3.12 syntax while
+    this project targets 3.11 -- the same trap `_chord_svg` already carries a
+    comment about.
+    """
+    tone = tones.get(ticker, "")
+    return f' style="--seg-tone:{tone}"' if tone else ""
+
+
 def _chord_legend(stats: Stats, chord: Chord) -> str:
     """The label layer, and the interaction targets.
 
@@ -572,6 +623,7 @@ def _chord_legend(stats: Stats, chord: Chord) -> str:
     labels legibly at any holding count, and each entry is a link that focuses its
     holding — which is how the whole interaction works without scripting.
     """
+    tones = _segment_tones(stats, chord)
     rows = []
     for s in chord.segments:
         active = stats.focus == s.ticker
@@ -588,7 +640,8 @@ def _chord_legend(stats: Stats, chord: Chord) -> str:
         current = ' aria-current="true"' if active else ""
         rows.append(
             f'<a class="ch-leg{" on" if active else ""}" href="{href}"{current}>'
-            f'<span class="ch-swatch {esc(s.tone)}" aria-hidden="true"></span>'
+            f'<span class="ch-swatch {esc(s.tone)}" aria-hidden="true"'
+            f'{_swatch_style(tones, s.ticker)}></span>'
             f'<span class="ch-t mono">{esc(s.ticker)}</span>'
             f'<span class="ch-w num">{d.pct(s.weight)}</span>'
             f'<span class="ch-n">{detail}</span></a>'
@@ -1241,7 +1294,7 @@ def _diversification(stats: Stats) -> str:
     )
     figure = (
         '<figure class="ch-figure">'
-        f"{_chord_svg(chord, stats.focus)}"
+        f"{_chord_svg(stats, chord, stats.focus)}"
         f"<figcaption>Each arc is a holding, its length the holding's gross "
         f"weight. Each curve is a pair: its width is how much of the book the pair "
         f"is, its shading how strongly the two move, and a dashed curve means "
@@ -1542,6 +1595,18 @@ def _intersection(stats: Stats) -> str:
 
 
 def _riskreward(stats: Stats) -> str:
+    """The same plot the cockpit draws, under the same window.
+
+    **The note here used to contradict the cockpit's note about this very
+    plot.** This one said the two axes were "measured over different windows";
+    the cockpit's said the y axis was the full stored window. Both described the
+    same figures, so at least one was wrong on every render, and a reader who
+    opened the two screens side by side got two accounts of one chart.
+
+    There is one window now and `scatter_plot` states it, so neither screen
+    writes a sentence about the window at all -- the provenance caption on the
+    section does it, from the basis the engine actually measured over.
+    """
     return _anchor_section(
         "riskreward",
         # `wrapped=False`: this section already opened one, with its own heading
@@ -1549,12 +1614,8 @@ def _riskreward(stats: Stats) -> str:
         # the frame; nesting both produced two identical headings.
         ck.scatter_plot(stats.cockpit, wrapped=False),
         heading="Risk and reward",
-        note=(
-            "Standalone annualized volatility against the security's own "
-            "cumulative return over the shared window. No ratio is formed from the "
-            "two axes: they are measured over different windows and dividing them "
-            "would produce a number no engine here publishes."
-        ),
+        meta=d.provenance(stats.cockpit.scatter_basis),
+        note=d.provenance_note(stats.cockpit.scatter_basis),
     )
 
 
@@ -2001,5 +2062,5 @@ def render(stats: Stats, ws: workspace.Workspace, *, trading_days: int = 252) ->
         # tooltip, the scrubber readout and the legend emphasis were inert on this
         # screen while working on Scenarios, which does name both. The chart still
         # rendered -- it is server-drawn -- so nothing looked broken.
-        scripts=("js/stats.js", "js/chart.js"),
+        scripts=("js/stats.js", "js/chart.js", "js/scatter.js"),
     )

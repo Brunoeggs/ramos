@@ -50,7 +50,9 @@ from typing import Any, Mapping, Sequence
 
 from ramos.alignment import modelrisk as alignment_modelrisk
 from ramos.alignment.portfolio import ScoreStatus, score_portfolio
+from ramos import provenance
 from ramos.analytics.engine import analyze
+from ramos.analytics.stats import compound
 from ramos.analytics.types import AnalysisStatus
 # Imported for `MAX_SECURITIES` alone. `pipeline.refresh` imports no cockpit
 # module, so this direction carries no cycle.
@@ -68,6 +70,7 @@ from ramos.db import risk as risk_store
 from ramos.pipeline import analytics as analytics_pipeline
 from ramos.risk.lookthrough import concentration_shift, expand
 from ramos.db.engine import DatabaseNotConfigured
+from ramos.deliverables import format as fmt
 from ramos.deliverables.types import sanitize
 from ramos.pipeline.analytics import (
     analyze_version,
@@ -233,6 +236,13 @@ class Cockpit:
     scatter: tuple[dict[str, Any], ...] = ()
     #: Holdings the plot could not place, by ticker. Shown rather than dropped.
     scatter_excluded: tuple[str, ...] = ()
+    #: The ONE window both scatter axes were measured over, as a `TimeBasis`.
+    #:
+    #: Singular deliberately. The plot used to read its x from Phase 4's lookback
+    #: and its y from Phase 2's full history, and disclosed it in a note that
+    #: contradicted the Stats screen's note about the same plot. One field means
+    #: a second window has nowhere to be stored.
+    scatter_basis: Any = None
 
     #: Per-security figures recovered after a portfolio-level refusal, by ticker.
     #:
@@ -283,6 +293,13 @@ class Cockpit:
     risk_window: str = ""
     risk_observations: int | None = None
     as_of: str = ""
+    #: The same two windows as `TimeBasis` objects, for the section captions.
+    #:
+    #: The strings above are per-figure disclosure and stay; these are what a
+    #: section heading states once for the block under it. Both are built from
+    #: the same payloads, so a caption and a figure cannot disagree about dates.
+    analytics_basis: Any = None
+    risk_basis: Any = None
     risk_config_hash: str = ""
     analytics_config_hash: str = ""
     compute_ms: float = 0.0
@@ -327,6 +344,9 @@ class Cockpit:
                 "quality": [r.as_dict() for r in self.quality],
                 "scatter": list(self.scatter),
                 "scatter_excluded": list(self.scatter_excluded),
+                "scatter_basis": (
+                    self.scatter_basis.as_dict() if self.scatter_basis else None
+                ),
                 "score": {
                     "band": self.score_band,
                     "band_label": self.score_band_label,
@@ -340,6 +360,12 @@ class Cockpit:
                 "windows": {
                     "analytics": self.analytics_window,
                     "risk": self.risk_window,
+                    "analytics_basis": (
+                        self.analytics_basis.as_dict() if self.analytics_basis else None
+                    ),
+                    "risk_basis": (
+                        self.risk_basis.as_dict() if self.risk_basis else None
+                    ),
                     "risk_observations": self.risk_observations,
                     "as_of": self.as_of,
                 },
@@ -377,11 +403,33 @@ def _metric(payload: Mapping[str, Any] | None, family: str, key: str) -> tuple[f
 
 
 def _window_text(block: Mapping[str, Any] | None) -> str:
+    """One window as a sentence, for every `Reading` that carries one.
+
+    This used to return `2025-09-30 to 2026-09-30` -- two ISO dates and nothing
+    else. ISO is right for a sorted column and wrong for a caption, and the
+    session count was missing entirely, so a figure measured over eleven
+    sessions and one measured over eleven hundred read identically.
+
+    It now goes through `ramos.provenance` and `format.window_phrase`, which is
+    the one phrase builder this application has. The consequence worth stating:
+    every `Reading.window` on the cockpit changes wording at once, which is the
+    point -- they were all being built here already, so there is still exactly
+    one place that decides how a window is spelled.
+
+    Accepts either spelling of the block because Phase 2 says `start` and Phase
+    4 says `window_start`, which is the divergence `provenance`'s adapters
+    exist to absorb.
+    """
     if not block:
         return ""
-    start = str(block.get("start") or block.get("window_start") or "")
-    end = str(block.get("end") or block.get("window_end") or "")
-    return f"{start} to {end}" if start and end else ""
+    basis = provenance.from_analytics_window(block) or provenance.from_risk_state(
+        block
+    )
+    if basis is None:
+        return ""
+    return fmt.window_phrase(
+        start=basis.start, end=basis.end, observations=basis.observations
+    )
 
 
 def _fraction(value: Any) -> float | None:
@@ -796,54 +844,163 @@ def _mix(analytics: Mapping[str, Any] | None, key: str) -> tuple[tuple[str, floa
     return tuple(pairs)
 
 
-def _scatter(
-    analytics: Mapping[str, Any] | None,
-    risk: Mapping[str, Any] | None,
-    recovery: Mapping[str, "PerSecurity"] | None = None,
-) -> tuple[tuple[dict[str, Any], ...], tuple[str, ...]]:
-    """Risk against reward, per holding: two existing numbers on two axes.
+def _risk_basis(state: Any, assumption: Any) -> Any:
+    """The window a `RiskState` was measured over, as a `TimeBasis`.
 
-    The x axis is Phase 4's standalone annualized volatility and the y axis is
-    Phase 2's own return over the shared window. No ratio is formed, because no
-    engine produces one and dividing them here would be the invented metric
-    `columns.py` refuses.
+    Built from the state object rather than from its payload because the payload
+    drops `constraining` -- and that field is the only evidence this system holds
+    for WHY a window starts where it does, so losing it would reduce the
+    disclosure to "it is short" with no way to say what makes it short.
     """
-    holdings = list((analytics or {}).get("holdings") or [])
-    if not holdings:
+    days = getattr(state, "days", ()) or ()
+    if not days:
+        return None
+    conventions = getattr(state, "conventions", None)
+    spec = str(getattr(conventions, "window_spec", "") or "")
+    lookback = getattr(assumption, "lookback", None)
+    realized = getattr(assumption, "basis", None)
+    is_realized = getattr(realized, "value", realized) == "realized"
+
+    # **`constraining` describes the FULL shared history, not this window.**
+    #
+    # It is stamped from `analysis.window.constraining`, which names the
+    # securities whose own histories set the floor of the shared calendar. When
+    # a lookback binds, the window starts where the lookback put it and that set
+    # says nothing about it -- so carrying it would have the screen explain a
+    # 1Y window by naming a holding that listed three years ago, which is a true
+    # fact about a different window and a false explanation of this one.
+    binding = spec == "lookback"
+    constraining = (
+        () if binding else tuple(getattr(conventions, "constraining", ()) or ())
+    )
+
+    # **The label has to name the window that was COMPUTED.**
+    #
+    # `build` only passes the lookback through for a REALIZED assumption; an
+    # implied one leaves `lookback=None`, so the state is the full realized
+    # history. Labelling that "Options-implied" put a methodology name over a
+    # plot computed by a different method.
+    key = (getattr(assumption, "key", "") or "") if is_realized else ""
+    label = (
+        (getattr(assumption, "label", "") or "")
+        if is_realized
+        else "Full stored history"
+    )
+
+    if not is_realized or lookback is None or getattr(assumption, "is_default", False):
+        # Nothing narrower was requested, so there is no requested start for an
+        # effective one to disagree with.
+        return provenance.TimeBasis.since_inception(
+            start=days[0],
+            end=days[-1],
+            observations=len(days),
+            constraining=constraining,
+            requested_label=label,
+            requested_key=key,
+            source="Phase 4 risk model",
+        )
+    # An assumption asks for a COUNT of sessions rather than a date, so a
+    # shortfall is not a late start -- it is the whole stored history being
+    # shorter than the request. That is what `fell_back` says, and without it a
+    # "Trailing 5 years" tab over eighteen months of data read as five years.
+    return provenance.TimeBasis.window(
+        start=days[0],
+        end=days[-1],
+        observations=len(days),
+        requested_key=key,
+        requested_label=label,
+        constraining=constraining,
+        fell_back=len(days) < int(lookback),
+        source="Phase 4 risk model",
+    )
+
+
+def _scatter(
+    state: Any,
+    vols: Mapping[str, float],
+    weights: Mapping[str, float],
+    names: Mapping[str, str],
+    basis: Any,
+) -> tuple[tuple[dict[str, Any], ...], tuple[str, ...]]:
+    """Risk against reward, per holding, over ONE window.
+
+    **This function used to compare two different windows, and the screen said
+    so in a note nobody could act on.** The x axis was Phase 4's standalone
+    annualized volatility over the assumption's lookback; the y axis was Phase
+    2's `own_return` over the whole stored history. Two figures measured over
+    different periods, plotted against each other as though a reader could draw
+    a line through them. The two explanatory notes that disclosed it did not even
+    agree with each other -- the cockpit's said the y axis was "the full stored
+    window" and the Stats screen's said "the shared window" -- so on every render
+    one of them was wrong.
+
+    Both axes now come off the SAME `RiskState`. The volatility is the diagonal
+    of the covariance matrix that state carries; the return is
+    `compound(state.columns[ticker])`, which is the canonical Phase 2 primitive
+    applied to the very return column the covariance was estimated from. They
+    cannot disagree about the window because there is only one window: a test
+    requires every point to carry the state's own session count and asserts the
+    two axes are read from one object.
+
+    No second return engine. `compound` is the function
+    `analytics.metrics.contribution` already uses to produce `own_return`; what
+    changed is the series it is applied to, not the arithmetic.
+
+    A holding the risk model does not carry is EXCLUDED AND NAMED, never plotted
+    at zero on either axis. A security with no covariance row has no volatility,
+    and a zero there would put it on the y axis looking like the safest thing in
+    the book.
+    """
+    if state is None or basis is None:
         return (), ()
-    vols = {
-        str(c.get("ticker")): _fraction(c.get("standalone_volatility"))
-        for c in ((risk or {}).get("decomposition") or {}).get("contributions") or []
-    }
+    columns = getattr(state, "columns", None) or {}
     points: list[dict[str, Any]] = []
-    # Named, not counted. A section that quietly loses three holdings and then
-    # disappears entirely is worse than a dash, because there is nothing left on
-    # the screen to notice.
     excluded: list[str] = []
-    for holding in holdings:
-        ticker = str(holding.get("ticker") or "")
-        risk_value = vols.get(ticker)
-        reward = _fraction(holding.get("own_return"))
-        # A portfolio-level refusal wipes both of these for *every* holding, so
-        # without the fallback a book with one quarantined security plots nothing
-        # and names all twelve as unplaceable -- including the eleven whose own
-        # price histories are perfectly good.
-        recovered = (recovery or {}).get(ticker)
-        if recovered is not None:
-            if risk_value is None:
-                risk_value = recovered.volatility
-            if reward is None:
-                reward = recovered.own_return
-        if risk_value is None or reward is None:
+    # **The union, not the weight vector.**
+    #
+    # Iterating `weights` alone silently lost two kinds of holding: one the
+    # analytics payload had no `target_weight` for, and one the risk model
+    # carries that the payload does not mention. Neither was plotted and neither
+    # was NAMED, so the section quietly shrank -- which is the failure this
+    # function's own note about losing three holdings was written about.
+    for ticker in sorted(set(weights) | set(columns) | set(vols)):
+        column = columns.get(ticker)
+        risk_value = _fraction(vols.get(ticker))
+        # Two observations is the floor for a return to exist at all. Below it
+        # `compound` returns a number and it is not a measurement.
+        if risk_value is None or not column or len(column) < 2:
+            excluded.append(ticker)
+            continue
+        # **A security that never moved is not the safest holding in the book.**
+        #
+        # `decomposition` writes `finite(sigma) or 0.0`, so an untraded or
+        # constant column arrives as a volatility of exactly zero, and its
+        # compounded return is exactly zero too. Plotted, that is a bubble at
+        # the origin -- the best risk-adjusted holding on the chart, by
+        # construction, for a security nobody can price. CLAUDE.md records the
+        # same trap for the chord diagram, where `pairs.measurable` is the
+        # detector; this is that detector for this surface.
+        if len(set(column)) <= 1:
+            excluded.append(ticker)
+            continue
+        reward = _fraction(compound(column))
+        if reward is None:
             excluded.append(ticker)
             continue
         points.append(
             {
                 "ticker": ticker,
-                "name": str(holding.get("name") or ""),
+                "name": str(names.get(ticker) or ""),
                 "risk": risk_value,
                 "reward": reward,
-                "weight": _fraction(holding.get("target_weight")),
+                # `None` where the book has no readable weight. The bubble then
+                # takes the floor radius and the table prints a dash -- the
+                # holding stays visible, which a zero would not make it.
+                "weight": _fraction(weights.get(ticker)),
+                # Per point, so the claim is checkable rather than asserted once
+                # at the top of the section. A test requires every point to agree
+                # with every other and with the section's own basis.
+                "observations": len(column),
             }
         )
     return tuple(points), tuple(excluded)
@@ -1141,7 +1298,7 @@ def _recover_per_security(
     *,
     version_no: int | None,
     lookback: int | None,
-) -> dict[str, PerSecurity]:
+) -> tuple[dict[str, PerSecurity], Any]:
     """One security's own figures for the holdings a refusal did not name.
 
     A portfolio-level refusal is a true statement about the portfolio. It is not a
@@ -1159,11 +1316,22 @@ def _recover_per_security(
     the same way, and `tests/test_stats_partial.py` proves both by requiring the
     unreduced payloads to still report the refusal.
 
+    **The reduced `RiskState` is returned as well, and that is not a widening of
+    the guarantee above.** A `RiskState` is per-security by construction -- a
+    calendar, a return column each, and a covariance -- and the caller uses it
+    for exactly one thing: reading each security's own return column so the
+    Risk and Reward plot can put both of its axes on one window. The reduced
+    PAYLOAD, which is where the portfolio-level figures live, still never leaves.
+    Without this the recovery path plotted a volatility from the reduced risk
+    window against a return from the reduced analytics window, which is the same
+    two-window defect the main path had.
+
     Empty on any failure, and on an empty `blamed` -- which is every healthy book,
     so this costs a dictionary lookup and changes nothing for them.
     """
     if not blamed:
-        return {}
+        return {}, None
+    reduced_state: Any = None
     out: dict[str, PerSecurity] = {}
     own: dict[str, float] = {}
     vols: dict[str, float] = {}
@@ -1184,6 +1352,7 @@ def _recover_per_security(
             conn, str(model_id), lookback=lookback, version_no=version_no, omit=blamed
         )
         payload = risk_payload(conn, bundle, cells=False, series=False)
+        reduced_state = bundle.state
     except Exception as exc:  # noqa: BLE001 - a few columns, never the page
         log.warning("cockpit: reduced risk failed for %s: %s", model_id, exc)
         payload = {}
@@ -1216,7 +1385,7 @@ def _recover_per_security(
             beta=float(beta) if isinstance(beta, (int, float)) else None,
             r_squared=float(r2) if isinstance(r2, (int, float)) else None,
         )
-    return out
+    return out, reduced_state
 
 
 def _lookthrough_from_weights(
@@ -1411,6 +1580,9 @@ def build(
     # -- Phase 4, on the selected assumption's window.
     risk: dict[str, Any] | None = None
     risk_failed = False
+    # Bound before the try. `bundle` is only assigned inside it, so every later
+    # reader of the state needed a name that exists whether or not it ran.
+    risk_state: Any = None
     try:
         bundle = build_state(
             conn,
@@ -1424,6 +1596,7 @@ def build(
         # a matrix, and on for Stats, which draws one. Off by default so the
         # cheaper page stays the cheaper page.
         risk = risk_payload(conn, bundle, cells=matrix_cells, series=False)
+        risk_state = bundle.state
     except DatabaseNotConfigured:
         raise
     except Exception:
@@ -1434,6 +1607,16 @@ def build(
     state = (risk or {}).get("state") or {}
     cockpit.analytics_window = _window_text((analytics or {}).get("window"))
     cockpit.risk_window = _window_text(state)
+    # Phase 2 runs on the full shared history and nothing narrower is ever asked
+    # of it here, so its basis is SINCE_INCEPTION rather than a window that
+    # happens to have no requested start -- those are different statements and
+    # the type keeps them apart.
+    cockpit.analytics_basis = provenance.from_analytics_window(
+        (analytics or {}).get("window"),
+        requested_label="Full stored history",
+        source="Phase 2 analytics",
+    )
+    cockpit.risk_basis = _risk_basis(risk_state, assumption)
     observations = state.get("observations")
     cockpit.risk_observations = int(observations) if isinstance(observations, int) else None
     cockpit.as_of = str(state.get("window_end") or "") or str(
@@ -1631,8 +1814,11 @@ def build(
     # immediately, and every figure below is what it always was.
     blamed = analytics_pipeline.blamed_securities(analytics)
     cockpit.blocked_by = tuple(sorted(blamed))
+    # Bound before the branch: the recovery only runs for a refused book, and
+    # the scatter below reads this name on every book.
+    recovered_state: Any = None
     if blamed:
-        cockpit.per_security = _recover_per_security(
+        cockpit.per_security, recovered_state = _recover_per_security(
             conn,
             str(model_id),
             blamed,
@@ -1672,8 +1858,47 @@ def build(
         if full_weights:
             cockpit.lookthrough_only = _lookthrough_from_weights(conn, full_weights)
 
+    # ONE source for both axes, chosen here rather than per holding.
+    #
+    # The healthy book uses the main risk state. A book Phase 2 refused has no
+    # usable main state at all -- that is what the refusal means -- so it uses
+    # the reduced one, and every point on the plot then comes from that single
+    # reduced window. What is deliberately impossible is taking some points from
+    # one and some from the other: two sources means two calendars, and a reader
+    # comparing two dots would be comparing different periods with nothing on
+    # the screen to say so.
+    scatter_state = risk_state
+    scatter_vols: dict[str, float] = {
+        str(row.get("ticker")): float(row["standalone_volatility"])
+        for row in ((risk or {}).get("decomposition") or {}).get("contributions") or ()
+        if isinstance(row, Mapping)
+        and row.get("ticker")
+        and isinstance(row.get("standalone_volatility"), (int, float))
+    }
+    if not scatter_vols and recovered_state is not None:
+        scatter_state = recovered_state
+        scatter_vols = {
+            ticker: float(row.volatility)
+            for ticker, row in cockpit.per_security.items()
+            if row.volatility is not None
+        }
+    scatter_weights = {
+        str(h.get("ticker")): float(h["target_weight"])
+        for h in ((analytics or {}).get("holdings") or ())
+        if h.get("ticker") and h.get("target_weight") is not None
+    }
+    scatter_names = {
+        str(h.get("ticker")): str(h.get("name") or "")
+        for h in ((analytics or {}).get("holdings") or ())
+        if h.get("ticker")
+    }
+    cockpit.scatter_basis = _risk_basis(scatter_state, assumption)
     cockpit.scatter, cockpit.scatter_excluded = _scatter(
-        analytics, risk, cockpit.per_security
+        scatter_state,
+        scatter_vols,
+        scatter_weights,
+        scatter_names,
+        cockpit.scatter_basis,
     )
     cockpit.anchors = scale.axis()
 

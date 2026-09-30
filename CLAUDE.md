@@ -5243,6 +5243,203 @@ ticker-blind again.
 Testing: `... pytest services/analytics/tests/test_pm_classifications.py -q`
 (~3 s, no DB).
 
+## When a number was measured (RC16 Part 2.5)
+
+Not a phase. It adds no engine, no objective and no migration -- head stays at
+**018** -- and no route or permission changed. It answers one question the
+application could not: *what period is this number measuring?*
+
+| Concern | File |
+|---|---|
+| **The time basis of every figure** | `ramos/provenance.py` |
+| The one window sentence | `ramos/deliverables/format.py` -- `window_phrase` |
+| The one renderer | `ramos/api/design.py` -- `provenance`, `provenance_note`, `limiter_sentence` |
+| **The one place a security becomes a colour** | `ramos/palette.py` |
+| The rebuilt risk-and-reward scatter | `ramos/api/charts.py` -- `scatter_chart`, `_sc_axis` |
+| Both scatter axes, off one state | `ramos/pipeline/cockpit.py` -- `_scatter`, `_risk_basis` |
+| **Modeled full-portfolio stress** | `ramos/scenarios/modeled.py` · `pipeline/scenarios.py` -- `modeled_stress` |
+
+### The window was computed correctly four times and spelled four ways
+
+Nothing here measures a window. `analytics.engine.Window`, `AnalyticsConventions`,
+`RiskConventions` and `ComparisonConventions` each already carried a start, an
+end and an observation count, and `marketdata.calendar.align_series` already
+recorded **which securities set the floor**. What they did not share was a
+spelling -- `start` against `window_start` against `effective_start` -- so a
+figure quoting one could not be checked against a figure quoting another, and
+two of those names meant subtly different things.
+
+`TimeBasis` is one type and three adapters over what exists. Its four kinds are
+the distinction the screens kept losing:
+
+    WINDOW           measured over a requested span -- a volatility, a beta
+    SINCE_INCEPTION  the whole shared history, nothing requested
+    POINT_IN_TIME    a state -- today's weights, a price
+    SCENARIO         a named event with dates of its own
+
+**A state cannot carry a span, structurally.** `__post_init__` refuses a
+`POINT_IN_TIME` with a start, an end, a requested start or an observation count,
+which is the same refusal `cockpit.Reading` uses to stop a figure that cannot
+name its source. A current portfolio weight is what the book IS, not what it
+DID, and labelling one "over 1Y" is the specific error this exists to prevent.
+
+**Requested is not effective.** A 5Y tab over eighteen months of shared history
+reports both figures and a `shorter than requested` chip -- a word, never only a
+colour.
+
+**And the cause is only ever stated from evidence.** `constraining` comes from
+the alignment, which knows exactly which securities' histories set the floor, so
+the screen can say *"Shared history begins 18 Mar 2025 because EGGQ has no
+earlier stored observations"* and check it. Where the set is empty nothing is
+claimed; where it holds four names none is singled out. There is no inference
+from listing dates, because a plausible wrong name sends an operator to fix the
+wrong holding -- the lesson `ExclusionReason` already records about T-Mobile.
+
+One consequence worth stating: `_risk_basis` attaches `constraining` **only when
+the lookback did not bind**. That field describes the full shared calendar, so
+carrying it onto a 1Y window would explain that window by naming a holding which
+listed three years before it -- a true fact about a different window and a false
+explanation of this one.
+
+### Risk and Reward compared two different windows, and said so twice, differently
+
+The x axis was Phase 4's standalone volatility over the assumption's lookback.
+The y axis was Phase 2's `own_return` over the whole stored history. Two periods,
+plotted against each other. It was disclosed in a note -- and the note on the
+cockpit said the y axis was "the full stored window" while the note on Stats,
+under the same plot, said "the shared window". **One of them was wrong on every
+render.**
+
+Both axes now come off one `RiskState`: the volatility is the diagonal of the
+covariance that state carries, and the return is `compound(state.columns[t])` --
+the canonical Phase 2 primitive applied to the very column the covariance was
+estimated from. There is no second return engine and no coordination to get
+wrong, because there is one window. Every point carries the session count and a
+test requires them all to equal the basis.
+
+The recovery path had the same defect one layer down and is fixed the same way:
+`_recover_per_security` now returns its reduced state, and the source is chosen
+**once** rather than per holding, so a plot can never mix two calendars.
+
+**Nothing is clipped.** `_sc_axis` bounds are the data plus a margin, so a
+holding that returned +906% is drawn at +906% and the axis grows. It is
+deliberately *not* `_nice_ticks`: that snaps both ends outward to a multiple of
+the step, which is right for a line chart whose axis is its gridlines and which
+here threw away half the plot -- measured, a book whose worst holding was -6%
+got an axis floor of -200%.
+
+**A security that never moved is excluded and named.** `decomposition` writes
+`finite(sigma) or 0.0`, so an untraded column arrives as a volatility of exactly
+zero with a compounded return of exactly zero -- a bubble at the origin, the
+best risk-adjusted holding on the chart, for a security nobody can price. That
+is the trap `pairs.measurable` already guards on the chord diagram.
+
+The chart itself replaced a 100x40 box with `preserveAspectRatio="none"`, no
+axes, no ticks, no labels and one colour, collapsed inside a `<details>`.
+
+### Colour follows the entity, and the diagram had none
+
+`optimize/allocation.py` already had the rule right -- a named set decided once
+from a stable ranking, so filtering or optimising cannot repaint the survivors.
+It moved to `ramos/palette.py` unchanged and the diversification diagram, which
+drew every holding in the same blue, now consumes it.
+
+**Both identity surfaces rank from the whole book.** The chord caps at thirty
+segments and the scatter drops what it cannot place, so ranking each surface's
+own list gave one ticker two colours on one screen. They rank `cockpit.weights`.
+
+**Node colour is identity; edge appearance is the relationship.** A ribbon is
+still neutral, because a ribbon painted the colour of one end asserts a
+direction the correlation has not got. Short-ness keeps the width channel.
+
+Past ten holdings the validated hues repeat and the screen says so. A ninth hue
+is never generated -- but a chord cannot fold into an `Other`, so cycling and
+disclosing is the honest answer where folding is not available.
+
+### Historical Replay is untouched. The estimate is a second product
+
+`MINIMUM_GROSS_COVERAGE` is still 0.80, `replay` has zero diff, and a book with
+28% coverage is still refused by name. What was missing is that the refusal
+answers nothing for a PM holding securities that did not exist in 2008.
+
+`modeled_stress` estimates today's book against that environment:
+
+  1. the market move is the **benchmark's own observed return** over the window,
+     through `replay_benchmark` -- measured, not taken from the registry's
+     rationale text, which records a close-to-close index move and is a
+     different quantity;
+  2. a holding with real history over the window keeps it, OBSERVED;
+  3. one without is `beta * market_move`, where beta is Phase 4's regression of
+     that security against the same benchmark over the book's shared history;
+  4. one whose beta cannot be estimated is UNAVAILABLE -- never zero, which
+     would assert it is uncorrelated with the market.
+
+Everything is reused: `propagate_market_beta`, `_betas`, `replay_benchmark`,
+`analyze_version`. The benchmark comes from `bundle.benchmark` for both the
+betas and the move, so they cannot be against different indices.
+
+**Current weights are preserved and nothing is renormalized.** An unavailable
+holding keeps its weight and contributes nothing, which is what makes
+`represented_share` a real number. Measured on MODEL 1 over the GFC: replay
+refused at 28% gross; the estimate represents 100% (28% observed, 72% modeled),
+impact -31.4%, weights summing to exactly 1.0.
+
+**Covered is not the same question as observable, and conflating them was the
+worst defect this pass shipped into review.** `Coverage` marks a holding covered
+with one stored bar inside the window -- right for deciding whether a replay can
+speak for the book. It is not enough to call a return OBSERVED over that window,
+because `analyze_version` intersects the calendars of everything it is given: a
+fund listing two months before the close would drag every other holding's
+"observed" return down to those two months, and the result was summed beside
+modeled holdings carrying the benchmark's move over the whole window and
+labelled *real stored prices over this window*. Three reviewers found it
+independently. A holding now joins the observed set only if its own history
+reaches `OBSERVED_SESSION_FLOOR` of the window, the finished pass is checked
+against the window again, and the window it actually covers is carried and
+disclosed.
+
+**The reconciliation guard could not fail, which is worse than not having one.**
+`reconciles` compared three shares all computed from one tuple by dividing by
+that tuple's own total -- so they summed to one for any input, including a book
+half of whose holdings had been dropped before arriving. It now also requires
+the holdings accounted for to be as many as the book has, counted from the
+draft. And the draft, not `bundle.analysis`, is what the unavailable holdings
+are enumerated from: that list is empty exactly when Phase 2 refused the book,
+which is the case this product exists for, so reading it there made holdings
+vanish from the table AND the denominator.
+
+The two products cannot be confused: different types, `ModeledStress` has
+nowhere to put a drawdown or a wealth path, the section leads with *"This is an
+estimate, not history"* before any number, every row is marked Observed or
+Modeled or Unavailable, and the payload stamps `evidence: modeled` so an API
+consumer cannot read it as history either. A failure renders as a failure --
+leaving the key unset drew nothing, and a reader cannot tell a section that
+crashed from one that does not apply.
+
+### Figures are left aligned
+
+There was never a centring rule in this application. Figures were right-aligned
+by one class, `.num`, and body row headers fell through to the browser default,
+which IS centre, in every table that was not a key/value pair, an advisor sheet
+or a strategies comparison -- three local fixes and a broken general case. The
+whole change is two declarations and two exceptions. The advisor's model sheet
+keeps its figures on the right: it reproduces a spreadsheet the firm already
+uses, and that is a different product for a different role.
+
+Lining figures stay, or left alignment would give a ragged decimal column, which
+is what right alignment was there for.
+
+### What mutation testing found in this pass's own tests
+
+Two guards that could not fail, both caught by reintroducing the defect:
+`reconciles` above, and a provenance test that iterated every `MoveSource` and
+asserted each answer was one of three -- which passes for ANY mapping, including
+one that calls a modeled move observed. The mapping's **totality** is what had
+to be asserted. Fifteen mutations, all caught.
+
+Testing: `... pytest services/analytics/tests/test_time_provenance.py
+tests/test_modeled_stress.py -q` (~4 s, no DB).
+
 ---
 
 The roadmap is complete through Phase 9, and the cockpit, Stats and the client

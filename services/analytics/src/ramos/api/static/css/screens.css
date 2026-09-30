@@ -554,7 +554,7 @@ tr[data-filtered] { display: none; }
 
 .corr {
   position: relative;
-  text-align: right;
+  text-align: left;
   isolation: isolate;
 }
 .corr-fill {
@@ -2132,24 +2132,15 @@ tr.sub > td {
   font-size: var(--t-data);
 }
 
-/* ----------------------------------------------------------- risk and reward */
+/* The risk-and-reward rules that used to live here are gone with the markup
+   they styled: a 9rem box with no axes, whose bubble rule gave the rebuilt
+   bubble a second, conflicting definition further down this file. The
+   replacement is the scatter block at the end of the sheet.
 
-.scatter { margin: 0 0 var(--s-3); }
-
-.scatter svg {
-  display: block;
-  width: 100%;
-  height: 9rem;
-  overflow: visible;
-}
-
-.sc-dot { fill: var(--accent); fill-opacity: 0.62; }
-
-.scatter figcaption {
-  margin-top: var(--s-2);
-  color: var(--faint);
-  font-size: var(--t-micro);
-}
+   No selector is spelled out in this comment on purpose. Several tests in this
+   project locate a scope with a plain substring search over the sheet, so a
+   comment that merely QUOTES a selector moves that index into the wrong block
+   and can empty a whole scope -- which has happened in this repository before. */
 
 /* ------------------------------------------------------------ reduced motion
    The sweep is the only animation this screen adds, and it carries meaning
@@ -2449,19 +2440,31 @@ tr.sub > td {
   overflow: visible;
 }
 
+/* An arc is a SECURITY, so it wears that security's own colour, set inline per
+   segment from the one resolver in `ramos.palette` and falling back to the old
+   single hue if a segment ever arrives without one.
+
+   This diagram used to draw every holding in the same blue, which made the one
+   thing it is for -- following a named holding's relationships out of the
+   bundle -- possible only by hovering. Identity is now carried by hue, and the
+   relationship channels below are untouched: a ribbon is still the pair's
+   correlation, drawn in a neutral so that it belongs to neither end. */
 .ch-seg {
   fill: none;
-  stroke: var(--accent-line);
+  stroke: var(--seg-tone, var(--accent-line));
   stroke-width: 13;
   stroke-linecap: butt;
   transition: stroke var(--d-fast) ease, opacity var(--d-fast) ease;
 }
 
-/* A short leg is drawn hollow rather than in a different hue. A second colour
-   here would collide with the two the ribbons already use for correlation sign,
-   and the reader would have four meanings on one drawing. */
+/* A short leg keeps its own colour and is drawn THIN. An earlier note here said
+   a short could not take a hue because a second colour would collide with the
+   correlation-sign channel; that reasoning held while the arcs were monochrome
+   and the ribbons carried two hues, and neither is true now. The ribbons encode
+   sign by dash pattern, the arcs encode identity by hue, and short-ness has the
+   width channel to itself -- three meanings on three channels, and none of them
+   is colour alone. */
 .ch-seg.short {
-  stroke: var(--rule-2);
   stroke-width: 7;
 }
 
@@ -2489,7 +2492,11 @@ tr.sub > td {
 .chord[data-focus] .ch-rib { opacity: 0.06; }
 .chord[data-focus] .ch-rib[data-on] { opacity: calc(0.35 + 0.6 * var(--s, 0.5)); }
 .chord[data-focus] .ch-seg { opacity: 0.25; }
-.chord[data-focus] .ch-seg[data-on] { opacity: 1; stroke: var(--accent); }
+/* Focusing a holding must not repaint it: the arc that lights up has to be
+   recognisably the same arc the reader was already looking at, and swapping its
+   hue for the accent threw away the identity the selection was made on. Opacity
+   alone now, which is the channel the ribbons already use for the same job. */
+.chord[data-focus] .ch-seg[data-on] { opacity: 1; }
 
 .ch-figure figcaption {
   margin-top: var(--s-3);
@@ -2570,15 +2577,23 @@ tr.sub > td {
    `--ground` and measures comfortably above. */
 .ch-leg.on .ch-n { color: var(--ink-2); }
 
+/* The same inline colour the arc took, so a legend row and its arc cannot
+   disagree. Both read it from one map built once per render. */
 .ch-swatch {
   grid-area: swatch;
   width: 10px;
   height: 10px;
   border-radius: 2px;
-  background: var(--accent-line);
+  background: var(--seg-tone, var(--accent-line));
 }
 
-.ch-swatch.short { background: transparent; border: var(--hair) solid var(--rule-2); }
+/* A short's swatch stays hollow. It is the legend's echo of the thin arc, and
+   it keeps short-ness readable without depending on the hue -- which now says
+   which holding this is rather than which side of the book it sits on. */
+.ch-swatch.short {
+  background: transparent;
+  border: var(--hair) solid var(--seg-tone, var(--rule-2));
+}
 
 /* Reduced motion already drops the transitions further down; the dash pattern is
    static and needs no gate. */
@@ -3892,3 +3907,178 @@ a.chip:focus-visible {
 @media (max-width: 720px) {
   .alloc-pair { grid-template-columns: 1fr; }
 }
+
+
+/* ===================================================== risk and reward
+
+   A real scatter, replacing a 100x40 box that stretched to its container and
+   carried no axes at all. The SVG keeps its aspect ratio and scales with the
+   column, so every tick label stays the size it was drawn at. */
+.sc-figure {
+  position: relative;
+  margin: 0;
+}
+
+.sc-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  overflow: visible;
+}
+
+/* Recessive by design: the grid is a reading aid and the bubbles are the
+   content. A gridline as strong as a mark competes with it. */
+.sc-grid {
+  stroke: var(--rule);
+  stroke-width: 1;
+}
+
+/* The zero-return reference. Stronger than a gridline because crossing back
+   through zero is the one comparison every reader of this chart makes, and it
+   is a solid line rather than a colour so it survives any theme. */
+.sc-zero {
+  stroke: var(--rule-2);
+  stroke-width: 1.5;
+}
+
+.sc-axis-line {
+  stroke: var(--rule-2);
+  stroke-width: 1;
+}
+
+/* Sized in USER UNITS against a 1000-unit viewBox, so the rendered size is
+   whatever the column width divides it down to. Review measured 15u at a
+   450px column -- the width this chart actually gets beside the rail between
+   about 720px and 1000px -- and it renders at under 7px. These are the sizes
+   that clear a legible floor at that width, and the breakpoints below raise
+   them further as the column narrows. */
+.sc-tick {
+  fill: var(--muted);
+  font-family: var(--mono);
+  font-size: 19px;
+  font-variant-numeric: tabular-nums;
+}
+
+.sc-axis {
+  fill: var(--ink-2);
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: var(--tr-label, 0);
+}
+
+/* One holding. The hue is the security's identity, set inline from the one
+   resolver, and the stroke is the surface rather than a colour so overlapping
+   bubbles read as separate marks instead of merging into a blob. */
+/* `fill-opacity` is 0.88 rather than the 0.72 this shipped with first.
+   Review measured the blended result and it was the problem: a hue documented
+   at 2.3:1 against the surface lands near 1.85:1 once it is 72% opaque, and the
+   published contrast figures for these tokens are for SOLID fills. 0.88 keeps
+   almost all of the declared contrast while leaving just enough transparency
+   that two overlapping holdings are both visible -- which is why this is not
+   simply 1.
+
+   None of it is load-bearing for identity. Every bubble is also labelled where
+   the label fits, and every holding is in the table with its ticker, both
+   figures and its weight. */
+.sc-dot {
+  fill: var(--sc-tone, var(--accent));
+  fill-opacity: 0.88;
+  stroke: var(--surface);
+  stroke-width: 2;
+  transition: fill-opacity var(--d-fast) ease;
+}
+
+.sc-figure[data-focus] .sc-dot { fill-opacity: 0.22; }
+.sc-figure[data-focus] .sc-dot[data-on] { fill-opacity: 0.95; }
+
+/* The ticker beside its bubble. Drawn in the ink colour, not the bubble's hue:
+   a label is text and has to clear the contrast floor against the surface,
+   which a mark's fill is not required to do. */
+.sc-label {
+  fill: var(--ink-2);
+  font-family: var(--mono);
+  font-size: 19px;
+  font-weight: 600;
+  paint-order: stroke;
+  stroke: var(--surface);
+  stroke-width: 3;
+}
+
+/* The legend dot in the table, so a row and its bubble share a colour. */
+.sc-key {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  margin-right: var(--s-2);
+  border-radius: 50%;
+  background: var(--sc-tone, var(--accent));
+}
+
+.sc-tip {
+  position: absolute;
+  z-index: var(--z-sticky);
+  transform: translate(-50%, calc(-100% - 10px));
+  min-width: 11rem;
+  padding: var(--s-2) var(--s-3);
+  border: var(--hair) solid var(--rule-2);
+  border-radius: var(--r-2);
+  background: var(--raised);
+  font-size: var(--t-micro);
+  pointer-events: none;
+}
+
+.sc-tip[hidden] { display: none; }
+
+.sc-tip-head {
+  margin-bottom: var(--s-2);
+  font-family: var(--mono);
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.sc-tip-row {
+  display: flex;
+  gap: var(--s-3);
+  justify-content: space-between;
+}
+
+.sc-tip-k { color: var(--muted); }
+
+.sc-tip-v {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-2);
+}
+
+/* On a phone the tick and label type would be drawn at a size that renders
+   below the legible floor once the SVG is scaled to a narrow column, so they
+   grow in user units to compensate. The chart is still the same chart; the
+   table below carries every figure either way. */
+/* Two steps rather than one. The single 720px breakpoint left the 721-1000px
+   range -- where the rail takes most of the width and the plot column is
+   narrowest relative to the viewport -- at the unscaled size, which is the one
+   band review found illegible. */
+@media (max-width: 1000px) {
+  .sc-tick { font-size: 23px; }
+  .sc-axis { font-size: 24px; }
+  .sc-label { font-size: 23px; }
+}
+
+@media (max-width: 720px) {
+  .sc-tick { font-size: 27px; }
+  .sc-axis { font-size: 28px; }
+  .sc-label { font-size: 27px; }
+}
+
+/* The dim-others emphasis is a transition on `fill-opacity`. It carries no
+   information a reader would lose without it -- the tooltip carries the
+   figures -- so it is dropped outright rather than shortened. */
+@media (prefers-reduced-motion: reduce) {
+  .sc-dot { transition: none; }
+}
+
+/* The tooltip is clamped inside the figure by the script, but a bubble at the
+   very top would still put it over the section above. Keeping it inside the
+   figure's own box is enough, and the figure is never the first thing on the
+   screen. */
+.sc-tip { max-width: min(18rem, 90vw); }

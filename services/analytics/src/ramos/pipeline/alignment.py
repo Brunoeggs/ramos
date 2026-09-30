@@ -40,6 +40,7 @@ from ramos.alignment.questionnaire import QUESTIONNAIRE_VERSION
 from ramos.db import alignment as profile_store
 from ramos.db import portfolios as portfolio_store
 from ramos.pipeline.analytics import analyze_version, result_payload
+from ramos import provenance
 from ramos.pipeline.risk import PortfolioNotFound, build_state, risk_payload
 
 log = logging.getLogger(__name__)
@@ -334,6 +335,21 @@ def alignment_payload(
         "compute_ms": bundle.compute_ms,
         **assessment.as_dict(),
     }
+    # The window the PORTFOLIO half of this assessment was measured over.
+    #
+    # The screen called `alignment_payload(bundle)` without `include_risk`, so
+    # it had no access to the risk block at all and rendered a portfolio risk
+    # score, a base score, an adjustment total and a signed gap with no window,
+    # no session count and no as-of anywhere on the page. The score is a reading
+    # of Phase 4's modelled volatility and therefore has a period; saying so
+    # costs one small block and does not hand the screen the risk payload it
+    # deliberately does not get.
+    if bundle.risk is not None:
+        basis = provenance.from_risk_state(
+            (bundle.risk or {}).get("state"), source="Phase 4 risk model"
+        )
+        if basis is not None:
+            payload["time_basis"] = basis.as_dict()
     if include_risk and bundle.risk is not None:
         payload["risk"] = bundle.risk
     return _serializable(payload)

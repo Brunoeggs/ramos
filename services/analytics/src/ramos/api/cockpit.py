@@ -40,7 +40,10 @@ from typing import Sequence
 
 from ramos.alignment import modelscale
 from ramos.alignment.portfolio import ScoreStatus
+from ramos import palette
+from ramos.api import charts
 from ramos.api import design as d
+from ramos.deliverables import format as fmt
 from ramos.api import workspace
 from ramos.api.design import esc, icon
 from ramos.cockpit import columns as column_catalogue
@@ -133,6 +136,22 @@ def _reading_figure(reading: Reading, *, lead: bool = False) -> str:
     sub = d.evidence_chip(reading.evidence.value)
     if reading.coverage is not None:
         sub += d.coverage(reading.coverage)
+    # The figure's own time basis, under the figure.
+    #
+    # `Reading` has carried `window` and `as_of` since the cockpit was built and
+    # no screen rendered either, so every quick stat on this page was a number
+    # with no discoverable period. The band around them says nothing about time
+    # either, which is how "Realized volatility 18.7%" came to sit on a screen
+    # with no answer to "over what?".
+    #
+    # A window if the figure has one, otherwise its as-of. Never both: a figure
+    # measured over a span already says when it ends, and printing a second date
+    # beside it invites a reader to treat the span as something else.
+    stated = reading.window or (
+        fmt.window_phrase(as_of=reading.as_of) if reading.as_of else ""
+    )
+    if stated:
+        sub += f'<p class="figure-when prov">{esc(stated)}</p>'
     return d.figure(
         reading.label,
         _format(reading),
@@ -645,16 +664,40 @@ def _section(wrapped: bool):
     return wrap
 
 
-def _scatter(cockpit: Cockpit, *, wrapped: bool = True) -> str:
-    """Risk against reward per holding: two existing numbers, two axes, no ratio.
+def _tone_style(tones: dict[str, str], ticker: str) -> str:
+    """One swatch's inline colour, or nothing at all.
 
-    Drawn as inline SVG in the same idiom as the app's other charts, with a table
-    underneath carrying the same numbers. The table is not a fallback for the
-    chart, it is the accessible reading of it, and it is why the chart itself can
-    be `aria-hidden` rather than needing a description that restates every point.
+    Built outside the f-string it lands in, and omitted entirely when there is
+    no tone -- `style="--sc-tone:"` is valid CSS that declares nothing, so it
+    reads to anyone auditing the markup as a colour that failed rather than as a
+    holding that was never given one.
+    """
+    tone = tones.get(ticker, "")
+    return f' style="--sc-tone:{tone}"' if tone else ""
+
+
+def _scatter(cockpit: Cockpit, *, wrapped: bool = True) -> str:
+    """Risk against reward per holding: two figures, ONE window, two real axes.
+
+    **What this replaced, and why it had to be rebuilt rather than restyled.**
+    The old plot took its x from Phase 4's standalone volatility over the
+    assumption's lookback and its y from Phase 2's own return over the whole
+    stored history -- two different periods, plotted against each other. It
+    disclosed that in a note, and the note on this screen and the note on the
+    Stats screen describing the same plot did not agree about what the y axis
+    even was, so on every render one of them was wrong. It was also drawn in a
+    100x40 box with `preserveAspectRatio="none"`, which stretches, with no axes,
+    no ticks, no labels and no legend, in a single colour, collapsed by default.
+
+    Both axes now come off one `RiskState` -- `pipeline.cockpit._scatter` reads
+    the volatility from the covariance that state carries and the return from
+    the very column that covariance was estimated from -- so there is one window
+    and `cockpit.scatter_basis` is it. The note that used to apologise for two
+    windows is gone, because there are not two.
     """
     points = list(cockpit.scatter)
     dropped = list(cockpit.scatter_excluded)
+    basis = cockpit.scatter_basis
     if len(points) < 2:
         if not dropped:
             return ""
@@ -669,80 +712,90 @@ def _scatter(cockpit: Cockpit, *, wrapped: bool = True) -> str:
                 icon_name="info",
             ),
             heading="Risk and reward",
+            meta=d.provenance(basis),
         )
 
-    risks = [p["risk"] for p in points]
-    rewards = [p["reward"] for p in points]
-    r_lo, r_hi = 0.0, max(risks) * 1.08
-    w_lo, w_hi = min(min(rewards), 0.0), max(rewards) * 1.08
-    if r_hi <= r_lo or w_hi <= w_lo:
-        return ""
-
-    def x(value: float) -> float:
-        return (value - r_lo) / (r_hi - r_lo) * 100.0
-
-    def y(value: float) -> float:
-        return 40.0 - (value - w_lo) / (w_hi - w_lo) * 40.0
-
-    # A holding whose weight is unreadable gets the minimum radius and is named
-            # in the note, rather than being sized as if it were the smallest.
-    weights = [abs(p["weight"]) for p in points if p["weight"] is not None]
-    heaviest = max(weights) if weights else 1.0
-
-    dots = []
-    for point in points:
-        weight = point["weight"]
-        share = (abs(weight) / heaviest) if weight is not None else 0.0
-        radius = 0.9 + 2.1 * share
-        dots.append(
-            f'<circle class="sc-dot" cx="{x(point["risk"]):.2f}" '
-            f'cy="{y(point["reward"]):.2f}" r="{radius:.2f}"></circle>'
-        )
-    zero = ""
-    if w_lo < 0.0 < w_hi:
-        zero = f'<line class="base" x1="0" y1="{y(0.0):.2f}" x2="100" y2="{y(0.0):.2f}"></line>'
-
-    chart = (
-        '<figure class="scatter"><svg viewBox="0 0 100 40" preserveAspectRatio="none" '
-        f'aria-hidden="true" focusable="false">{zero}{"".join(dots)}</svg>'
-        '<figcaption>Higher is better return; further right is more volatile. '
-        "Dot size is weight.</figcaption></figure>"
+    # Ranked from the whole book so this plot and the diversification diagram
+    # give one holding one colour. Ranking the plotted points alone put a
+    # holding at a different position on each surface -- see `_segment_tones`.
+    book = dict(getattr(cockpit, "weights", {}) or {})
+    if not book:
+        book = {
+            str(p["ticker"]): float(p["weight"])
+            for p in points
+            if p.get("weight") is not None
+        }
+    tones = palette.security_tones(palette.rank(book))
+    window_text = fmt.window_phrase(
+        label=getattr(basis, "requested_label", "") if basis else "",
+        start=getattr(basis, "start", None) if basis else None,
+        end=getattr(basis, "end", None) if basis else None,
+        observations=getattr(basis, "observations", 0) if basis else 0,
+    )
+    chart = charts.scatter_chart(
+        points,
+        id="risk-reward",
+        x_label="Annualized volatility",
+        y_label="Cumulative total return",
+        window_text=window_text,
+        caption=(
+            "Each bubble is one holding. Further right is more volatile, higher "
+            "is more return, and the bubble's area is its weight in the book."
+        ),
+        tones=tones,
     )
 
     rows = "".join(
-        f'<tr><td class="tick">{esc(p["ticker"])}</td>'
+        f'<tr><td class="tick"><span class="sc-key" aria-hidden="true"'
+        f'{_tone_style(tones, str(p["ticker"]))}></span>'
+        f'{esc(str(p["ticker"]))}</td>'
         f'<td class="num u-num">{d.pct(p["risk"], 1)}</td>'
         f'<td class="num u-num">{d.signed_pct(p["reward"], 1)}</td>'
-        f'<td class="num u-num">{d.pct(p["weight"]) if p["weight"] is not None else d.DASH}</td></tr>'
+        f'<td class="num u-num">'
+        f'{d.pct(p["weight"]) if p["weight"] is not None else d.DASH}</td></tr>'
         for p in sorted(points, key=lambda p: -p["risk"])
     )
     table = d.table(
         '<tr><th scope="col">Ticker</th><th scope="col" class="num">Volatility</th>'
-        '<th scope="col" class="num">Return over the window</th>'
+        '<th scope="col" class="num">Total return</th>'
         '<th scope="col" class="num">Weight</th></tr>',
         rows,
         caption="Risk and reward per holding",
     )
     missing = (
         f'<p class="note">Not shown: {esc(", ".join(dropped))}. Each is missing '
-        "either a modelled volatility or a return over the window, and a holding "
-        "with one axis and not the other cannot be placed.</p>"
+        "either a modelled volatility or a return over this window, and a "
+        "holding with one axis and not the other cannot be placed. It is named "
+        "here rather than drawn at zero, which would put it on the axis looking "
+        "like the safest thing in the book.</p>"
         if dropped
+        else ""
+    )
+    repeated = (
+        '<p class="note">More holdings than the palette has validated colours, '
+        "so a hue repeats. Every bubble is labelled and every holding is in the "
+        "table, which is what identifies them.</p>"
+        if palette.repeats(len(points))
         else ""
     )
     note = (
         '<p class="note">Volatility is Phase 4 standalone annualized volatility '
-        "over the assumption's window; return is each security's own cumulative "
-        "total return over the full stored window. No ratio is formed between "
-        "them, because no engine here produces one and dividing two figures "
-        "measured over different windows would be the invented metric this screen "
-        "exists to avoid.</p>"
+        "and return is each holding's own compounded total return. Both are "
+        "measured over the same sessions -- the window stated above -- because "
+        "both are read from the one return series the covariance was estimated "
+        "from. No ratio is formed between them: no engine here publishes one, "
+        "and a risk-adjusted figure invented in a screen is the thing this "
+        "section exists to avoid.</p>"
     )
     return _section(wrapped)(
-        d.disclosure(
-            "Risk and reward, holding by holding", chart + table + note + missing
-        ),
+        chart
+        + d.disclosure("The same holdings as a table", table)
+        + note
+        + missing
+        + repeated,
         heading="Risk and reward",
+        meta=d.provenance(basis),
+        note=d.provenance_note(basis),
     )
 
 
@@ -989,6 +1042,12 @@ def render(cockpit: Cockpit, ws: workspace.Workspace, *, trading_days: int = 252
             if reading is not None
         ]
     )
+    # The band's own caption. Every figure in it also states its own window --
+    # they do not all share one, because a realized return is Phase 2's and a
+    # modelled volatility is Phase 4's -- so this names the analysis the page is
+    # built on and the figures qualify themselves where they differ.
+    band_meta = d.provenance(cockpit.analytics_basis)
+    band_note = d.provenance_note(cockpit.analytics_basis)
 
     left = _holdings(cockpit)
     right = _allocation(cockpit) + _quality(cockpit) + _scatter(cockpit)
@@ -1021,7 +1080,7 @@ def render(cockpit: Cockpit, ws: workspace.Workspace, *, trading_days: int = 252
         # the assumption behind the headline figure required scrolling past every
         # other panel to reach the control and then scrolling back to see it.
         + _assumption_bar(cockpit, trading_days=trading_days)
-        + d.section(band, heading="Quick stats")
+        + d.section(band, heading="Quick stats", meta=band_meta, note=band_note)
         + f'<div class="split">{left}<div class="stack">{right}</div></div>'
         + _stress(cockpit)
         + _deeper(cockpit)
@@ -1031,6 +1090,10 @@ def render(cockpit: Cockpit, ws: workspace.Workspace, *, trading_days: int = 252
         title=f"{cockpit.name} — Ramos",
         section="models",
         crumb=d.workspace_crumb(),
+        # The scatter's tooltip. Progressive enhancement only: the chart is
+        # server-drawn SVG and the table beneath it carries every figure, so
+        # nothing on this screen depends on the script arriving.
+        scripts=("js/scatter.js",),
     )
 
 

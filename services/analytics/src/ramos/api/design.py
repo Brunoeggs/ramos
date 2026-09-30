@@ -38,6 +38,7 @@ from pathlib import Path
 from typing import Iterable, NamedTuple
 
 from ramos.api import workspace
+from ramos import provenance as prov
 from ramos.deliverables import classification
 from ramos.deliverables import format as fmt
 
@@ -871,6 +872,119 @@ def panel(
     inner = body if flush else f'<div class="panel-body">{body}</div>'
     tailer = f'<div class="panel-foot">{foot}</div>' if foot else ""
     return f'<section class="panel">{head}{inner}{tailer}</section>'
+
+
+# ======================================================== time provenance
+#
+# One renderer, consuming `ramos.provenance.TimeBasis`. The markup is built here
+# and the words are built by `deliverables.format`, which is the same division
+# every number on these screens already follows.
+
+
+def provenance(basis: object, *, chip: bool = True) -> str:
+    """The caption that says when a figure was measured.
+
+    Goes in `section(meta=...)`, in a `state_strip` pair, or beside a figure --
+    the slots the screens already have, rather than a new band of chrome. The
+    PM's requirement is that the time basis of every number be unambiguous, not
+    that every cell repeat a date, so one caption governs the block beneath it.
+
+    `None` renders nothing at all. A caption that cannot be built is an absence,
+    and a placeholder like `window unknown` in a meta slot reads as a measured
+    fact about an unknown window rather than as missing plumbing.
+    """
+    if basis is None:
+        return ""
+    kind = getattr(basis, "kind", None)
+    if kind is prov.Basis.POINT_IN_TIME:
+        text = fmt.window_phrase(as_of=basis.as_of)
+    elif kind is prov.Basis.SCENARIO:
+        text = fmt.window_phrase(
+            label=basis.label,
+            start=basis.start,
+            end=basis.end,
+            observations=basis.observations,
+        )
+    else:
+        text = fmt.window_phrase(
+            label=basis.requested_label,
+            start=basis.start,
+            end=basis.end,
+            observations=basis.observations,
+        )
+    if not text:
+        return ""
+    out = f'<span class="prov">{esc(text)}</span>'
+    # The chip carries a WORD, never only a colour -- a reader who cannot
+    # distinguish the tone still reads "shortened".
+    if chip and getattr(basis, "fell_back", False):
+        out += ' <span class="chip warn">fell back to full history</span>'
+    elif chip and getattr(basis, "shortened", False):
+        out += ' <span class="chip warn">shorter than requested</span>'
+    return out
+
+
+def provenance_note(basis: object) -> str:
+    """Why the measured window is not the requested one, when it is not.
+
+    Returns plain sentences for `section(note=...)`. Empty whenever the window
+    delivered what was asked for, because a note that appears every time teaches
+    a reader to stop reading it.
+
+    The cause is only ever stated from evidence. `TimeBasis.constraining` comes
+    from `marketdata.calendar.align_series`, which knows exactly which
+    securities' own histories set the floor; where that set is empty this says
+    the window was short and does not guess why.
+    """
+    if basis is None or not getattr(basis, "is_span", False):
+        return ""
+    if basis.kind is prov.Basis.SCENARIO:
+        return ""
+
+    asked = basis.requested_label or "The selected window"
+    if basis.fell_back:
+        lead = (
+            f"{asked} could not be measured over this book's shared history, so "
+            "the whole shared history was measured instead and the figures below "
+            "are for that longer window."
+        )
+    elif basis.shortened:
+        wanted = fmt.long_day(basis.requested_start)
+        lead = (
+            f"Requested {asked} from {wanted}. Measured from "
+            f"{fmt.long_day(basis.start)}, because that is where every holding's "
+            "history overlaps."
+        )
+    else:
+        return ""
+    return " ".join(part for part in (lead, limiter_sentence(basis)) if part)
+
+
+def limiter_sentence(basis: object) -> str:
+    """Which securities set the window floor, when the engine can prove it.
+
+    Separate from `provenance_note` so a screen can state it once at page level
+    instead of under every section. Empty when nothing constrains the window or
+    when the alignment did not record a constraint -- there is deliberately no
+    fallback that infers a limiter from listing dates, because a plausible wrong
+    name sends a reader to fix the wrong security.
+    """
+    names = tuple(getattr(basis, "constraining", ()) or ())
+    if not names or getattr(basis, "start", None) is None:
+        return ""
+    shown = ", ".join(esc(str(n)) for n in names[:8])
+    if len(names) > 8:
+        shown += f" and {len(names) - 8} more"
+    began = fmt.long_day(basis.start)
+    if len(names) == 1:
+        return (
+            f"Shared history begins {began} because {shown} has no earlier "
+            "stored observations."
+        )
+    return (
+        f"Shared history begins {began} because {shown} have no earlier stored "
+        "observations."
+    )
 
 
 def section(body: str, *, heading: str, meta: str = "", actions: str = "", note: str = "") -> str:
