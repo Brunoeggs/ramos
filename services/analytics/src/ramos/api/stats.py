@@ -1370,10 +1370,19 @@ def _classification(stats: Stats) -> str:
     )
     if unclassified > 0:
         note += (
-            f" {d.pct(unclassified)} of this book is unclassified by sector because "
-            "a fund carries no sector of its own — the sector of what it holds is "
-            "under Stock intersection below. Folding that weight into the named "
-            "sectors would make five percentages read as the whole book."
+            # THE REASON HAS TO BE TRUE. This said the weight is unclassified
+            # "because a fund carries no sector of its own" -- which stopped
+            # being the whole story once the firm's own classification of its
+            # funds began resolving before this aggregate was built. What is
+            # left here is whatever nothing has classified, which may be a
+            # fund nobody has named or an ordinary security the vendor failed
+            # on, and a sentence naming only the first would send a reader to
+            # look through funds that are not the cause.
+            f" {d.pct(unclassified)} of this book is not classified by sector: "
+            "nothing the application holds names a sector for it. Where that is "
+            "a fund, the sector of what it holds is under Stock intersection "
+            "below. Folding the weight into the named sectors would make those "
+            "percentages read as the whole book."
         )
     link = (
         f'<a class="btn ghost" href="{workspace.href(stats.model_id, "/risk")}">'

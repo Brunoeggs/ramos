@@ -52,6 +52,7 @@ from ramos.comparison.types import (
 )
 from ramos.comparison.verdict import Verdict, active_contribution_table, build_verdict
 from ramos.rates.riskfree import RiskFreeCurve
+from ramos.deliverables import classification
 
 log = logging.getLogger(__name__)
 
@@ -172,12 +173,67 @@ def _sector_map(subjects: Sequence[Subject]) -> dict[str, str]:
     One map rather than one per subject: a ticker held by both a portfolio and a
     benchmark must land in the same sector on both sides, or the allocation effect
     would measure a disagreement about taxonomy rather than about weight.
+
+    **The firm's own classification of a fund takes the key**, resolved here --
+    which is the only place it CAN be resolved. `brinson_fachler` partitions by
+    whatever map it is handed and computes per-bucket weights and returns on
+    both sides; a finished `SectorEffect` cannot be split afterwards, so a
+    bucket decided wrongly here is decided wrongly for good.
+
+    WHAT THIS DOES AND DOES NOT CHANGE. It refines the partition and nothing
+    else. No weight, no return and no holding moves; the Brinson-Fachler
+    identity holds for ANY partition whose bucket weights total one on each
+    side, and cash is still its own bucket, so `sum(effects) == R_p - R_b`
+    exactly as before. What changes is that the shared `Unclassified` bucket
+    splits: a fund the firm has named gets its own row instead of being
+    commingled with securities the taxonomy simply failed on -- which is more
+    truthful about a table whose whole job is to say WHERE a difference came
+    from, not less.
+
+    THE PER-BUCKET SPLIT DOES MOVE, and an earlier draft of this docstring
+    said it did not. That claim was wrong and review caught it. A benchmark is
+    a portfolio holding ONE ETF line -- `BenchmarkDefinition.as_draft()` -- and
+    a fund has no issuer, so the benchmark's entire weight sits in
+    `Unclassified`. `attribution.py` already detects that and says so when a
+    single bucket holds more than half the benchmark. So before this change a
+    named fund shared a bucket with the whole benchmark, and its effect came
+    out as SELECTION and INTERACTION against the benchmark's own return; now
+    it has a bucket the benchmark has none of, so `usable_b` is false and the
+    whole effect is ALLOCATION.
+
+    Measured on a book holding 12% NVDY against SPY, over three sessions::
+
+        before   alloc  0.000000   sel -0.010204   inter  0.008980   tot -0.001224
+        after    alloc -0.001224   sel  0.000000   inter  0.000000   tot -0.001224
+
+    The bucket's total, the active return and the reconciliation are identical;
+    the attribution of it changes. That direction is the correct one: the
+    benchmark's `Unclassified` bucket IS the whole benchmark, so "selection
+    within Unclassified" was an allocation decision wearing the wrong name, and
+    off-benchmark allocation is exactly what Brinson-Fachler says about a
+    holding the benchmark does not contain. A reader who wants the old split
+    is reading a commingling artefact.
+
+    And `unattributed` can move for a related reason: a sector's return is
+    refused when its net weight is small against its gross, so splitting one
+    bucket re-asks that per bucket. It is computed as the residual, so the
+    identity holds however it moves.
+
+    THE MAP STAYS ONE KEY PER TICKER, pooled across every subject, so the
+    invariant this function exists for is untouched: a ticker held by a
+    portfolio and by a benchmark still lands in the same bucket on both sides.
     """
     out: dict[str, str] = {}
     for subject in subjects:
         for holding in subject.result.holdings:
-            if holding.sector:
-                out.setdefault(holding.ticker, holding.sector)
+            # Not `bucket_for`: an absent key is how a caller signals "nothing
+            # classified this", and `attribution.py` supplies its own
+            # `UNCLASSIFIED` for it. Writing the sentinel in here would be a
+            # second spelling of that decision, in the module that does not own
+            # it.
+            label = classification.classification_for(holding.ticker)
+            if label or holding.sector:
+                out.setdefault(holding.ticker, label or holding.sector)
     return out
 
 

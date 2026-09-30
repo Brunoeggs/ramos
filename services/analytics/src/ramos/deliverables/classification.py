@@ -57,6 +57,7 @@ from ramos.marketdata.sectors import Sector
 __all__ = [
     "CLASSIFICATIONS",
     "UNCLASSIFIED_SECTOR",
+    "bucket_for",
     "classification_for",
     "has_vendor_sector",
 ]
@@ -122,6 +123,44 @@ def classification_for(ticker: str | None) -> str | None:
     if not ticker:
         return None
     return CLASSIFICATIONS.get(ticker.strip().upper())
+
+
+def bucket_for(ticker: str | None, sector: str | None) -> str:
+    """The bucket one security is GROUPED UNDER, resolved BEFORE aggregation.
+
+        the firm's own classification
+          -> the vendor sector, where there is a real one
+          -> `Unclassified`
+
+    **Never `None`.** A per-security CELL may render an absence, because a
+    reader is looking at one security and the gap is the answer. A BUCKET
+    cannot: every holding's weight has to land somewhere or the breakdown stops
+    totalling the portfolio, which is the rule `portfolio.view.exposure_by` has
+    carried since Phase 1 and the reason `Unclassified` exists as a bucket at
+    all.
+
+    **Before, not after, and that is the whole of it.** Relabelling a finished
+    `Unclassified` bucket would move a genuinely unclassified security's weight
+    under a fund's name; leaving it alone shows a named fund as a gap. Only
+    resolving each holding first splits the bucket correctly -- a book holding
+    12% NVDY and 3% of something nothing has classified reports 12% and 3%
+    under two names, never 15% under either.
+
+    **It changes no weight.** This decides a key and touches no arithmetic:
+    every holding contributes the identical figure it did before, to a bucket
+    that may now have a different name. A test requires the totals to match the
+    vendor-keyed aggregate exactly.
+
+    This is the `resolve()` that was written, found dead by two reviewers and
+    removed one commit ago -- back because aggregation gave it three real call
+    sites, and with the return contract it needed all along. That one answered
+    `None` for an absence, which is right for a cell and unusable for a key;
+    this one answers the bucket name. The removal was correct then and the
+    revival is not a reversal of it.
+    """
+    return classification_for(ticker) or (
+        sector if has_vendor_sector(sector) else UNCLASSIFIED_SECTOR
+    )
 
 
 def has_vendor_sector(sector: str | None) -> bool:

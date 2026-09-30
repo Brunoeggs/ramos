@@ -5037,17 +5037,22 @@ The five, as the product owner supplied them: **EGGY** High Yield Fund,
 **EGGQ** High Growth Equity, **EGGS** Moderate Growth Fund, **NVDY** NVDA
 Option Income ETF, **CLIP** Ultra-Short Treasury ETF.
 
-**These are not sectors, and the override reaches no aggregate.** Nothing here
-is written into `security.sector_canonical`, into the enrichment store, into
-any Bloomberg column or into any vendor-derived field, and nothing claims a
-vendor supplied it. `marketdata/sectors.py` remains the only sector taxonomy.
-The separation is a SIGNATURE rather than a convention: `sector_cell`'s
-`ticker` parameter is optional, and the callers that pass none are exactly the
-aggregates -- the Brinson attribution table and the two sector-breakdown bars,
-whose rows are sectors summed over several holdings. A product label summed as
-an industry is the confusion `classification_cell` was written to prevent, and
+**These are not sectors, and nothing is written into the data.** Nothing here
+reaches `security.sector_canonical`, the enrichment store, any Bloomberg column
+or any vendor-derived field, and nothing claims a vendor supplied it.
+`marketdata/sectors.py` remains the only sector taxonomy, and
 `test_pm_classifications.py` asserts none of the five is a value
 `normalize_sector` recognises.
+
+**This paragraph used to say "the override reaches no aggregate", and that was
+superseded** -- see *A bucket is chosen before the sum* below. The product
+owner's requirement is literal: one of these funds must not be shown as
+`Unclassified` anywhere, and a breakdown is where a reader sees it most. What
+survives unchanged is the MECHANISM: an aggregate hands `sector_cell` a bucket
+NAME and no ticker, because by then the bucket has already been resolved per
+holding. A renderer that resolved a second time would be a second definition
+of one rule, and one that could resolve from a bucket name could not tell a
+fund's label from a sector.
 
 **Global by ticker, and that too is the signature.** `classification_for`
 takes a ticker and nothing else. A test that passed two model ids and compared
@@ -5091,6 +5096,100 @@ One duplication removed on the way: `design.UNCLASSIFIED_SECTOR` was a second
 spelling of `marketdata.sectors.Sector.UNCLASSIFIED`, and two spellings of one
 sentinel is how two screens come to disagree about whether a security has a
 sector at all. It is derived now.
+
+### A bucket is chosen before the sum
+
+Three surfaces group holdings rather than listing them, and each groups in a
+pure engine: `portfolio.view.exposure_by` (the builder's and Holdings' sector
+bars), `analytics.engine._exposure` (the Analytics bars, and through them the
+cockpit's sector mix and the Stats *By sector* block, both of which read that
+one payload) and `comparison.engine._sector_map` (the Brinson partition). All
+three now resolve through `classification.bucket_for`.
+
+**Before, and there is no version of this that works afterwards.** A finished
+`Unclassified` bucket holds every unclassified security at once. Rename it and
+a genuine gap is filed under a fund's name; leave it and a named fund reads as
+a gap. A book holding 12% NVDY, 3% of something nothing has classified and 85%
+AAPL must report three rows -- `12 / 3 / 85` -- and never `15` under either
+name. That counterexample is the fixture the tests are built on, because it is
+the one case that tells a correct implementation from both wrong ones.
+
+**`bucket_for` is the `resolve()` that was deleted one commit earlier, and
+that is not a reversal.** The deleted one answered `None` for an absence --
+right for a CELL, where the gap is the answer a reader wants, and unusable for
+a KEY, where every weight must land somewhere or the breakdown stops totalling
+the portfolio. It also had no callers, which is why it went. This one can never
+be `None` and has three.
+
+**It decides a key and touches no arithmetic.** No weight moves, nothing is
+counted twice, signed weights stay signed so a short still reduces its bucket,
+and a book holding none of the five groups exactly as it always did -- asserted
+key for key against the vendor-keyed aggregate. `asset_type` is deliberately
+left alone: that dimension answers what an instrument IS, which no product
+label speaks to.
+
+**The Brinson decision, and what it costs.** `brinson_fachler` partitions by an
+injected ticker-to-bucket map; the grouping is not hardcoded to a taxonomy, and
+`_sector_map`'s own contract is one key per ticker pooled across every subject
+so a name held by a portfolio and a benchmark lands identically on both sides.
+That invariant is untouched. The identity `Σ effects + unattributed =
+R_p - R_b` holds for ANY partition whose bucket weights total one on each side,
+and cash is still its own bucket -- so the reconciliation is exactly as exact
+as it was, measured rather than argued by a test that runs both partitions over
+one book. Two consequences are stated rather than discovered: a named fund is
+measured against a benchmark bucket of zero weight, which is the ordinary
+Brinson-Fachler treatment of a holding the benchmark does not contain and was
+already true under `Unclassified`; and `unattributed` can move, because a
+sector's return is refused when its net weight is small against its gross and
+splitting one bucket re-asks that per bucket. Both are properties of the
+partition, not of the arithmetic.
+
+**`AnalyticsResult.exposure` is persisted**, through `result_payload` into
+`AnalysisSnapshot`. So a report built today shows resolved buckets and one
+reprinted from an older snapshot shows what was true when it was taken --
+which means **a report taken before this change is the one surface where a PM
+fund can still read `Unclassified`.** Raised in review, accepted rather than
+repaired, and pinned by a test so nobody repairs it later without reading why.
+
+A read-time relabel is not a smaller fix, it is a wrong one: the stored bucket
+is a single `Unclassified` number that may hold a named fund AND a genuine gap,
+so renaming it files the gap under the fund's name -- the exact failure
+resolve-before-group exists to avoid, reintroduced at the one layer that can no
+longer tell them apart. And Phase 7's guarantee is that a figure quoted in
+March still reads the same in September; rewriting it to today's taxonomy
+breaks that to fix a label. `deliverables/report.py` quotes the stored bucket
+and imports nothing from `classification`, asserted.
+
+One related caveat, stated rather than left: `config_hash` covers the method's
+configuration and not this application's version, so two snapshots of identical
+inputs taken either side of this change carry the same hash and different
+bucket NAMES. No weight differs. That is the same limit Phase 5 already records
+about a same-window price revision.
+
+**Three pure engines now import `deliverables.classification`.** A first: no
+engine imported `deliverables` before. It is admissible because that package is
+pure and I/O-free, the module reaches only `marketdata.sectors`, and
+`test_domain_isolation` forbids the *enrichment* store rather than a
+vocabulary. The alternative was to re-sum in `api/`, which would have put
+arithmetic in the presentation layer and created a second definition of every
+breakdown -- and could not have served Brinson at all, whose effects cannot be
+split once computed.
+
+**Two explanatory notes were corrected, not left to drift.** The Stats and
+cockpit sentences said the unclassified weight sits in "funds, which carry no
+sector of their own". That stopped being the whole story the moment a named
+fund left the bucket: what remains is whatever nothing classified, which may
+be an ordinary security. A note that sends a reader to look through funds that
+are not the cause is the *absence-states-the-wrong-reason* defect this codebase
+keeps finding, so both now say what is true.
+
+**The gap mutation testing found in this pass's own tests.** Every fixture gave
+the five funds a NULL vendor sector, because that is their real state -- and
+that made the PRECEDENCE untestable: with nothing on the other side,
+`firm or vendor` and `vendor or firm` return the same answer, and inverting
+them passed the entire file. A vendor that does classify an option-income ETF
+is not hypothetical, so the case is now covered at both the rule and the
+aggregate. Eight mutation proofs, all caught.
 
 ### What review found, after all of it passed its own tests
 

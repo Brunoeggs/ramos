@@ -21,6 +21,7 @@ from ramos.portfolio.types import (
 )
 from ramos.portfolio.validation import MIN_HISTORY_DAYS, validate
 from ramos.portfolio.weights import portfolio_value, resolve_weights
+from ramos.deliverables import classification
 
 
 def build_view(
@@ -80,6 +81,18 @@ def exposure_by(view: PortfolioView, dimension: str) -> dict[str, float]:
     Unmapped values are bucketed under "Unclassified" rather than dropped, so the
     percentages still total the portfolio's net exposure and a gap in the sector
     taxonomy stays visible instead of silently shrinking the chart.
+
+    **The sector bucket is resolved PER HOLDING, before the sum**, through
+    `deliverables.classification.bucket_for` -- so a fund the firm has its own
+    name for is grouped under that name rather than joining the taxonomy's gap.
+    Resolving afterwards is not an option and not a shortcut: a finished
+    `Unclassified` bucket holds every unclassified security at once, so
+    renaming it would file a genuinely unclassified holding under a fund's
+    name. Only `asset_type` is left alone -- that dimension answers what an
+    instrument IS, which no product label speaks to.
+
+    No weight moves. This chooses a key; the arithmetic is the one it always
+    was.
     """
     field = {"sector": "sector", "asset_type": "asset_type"}.get(dimension)
     if field is None:
@@ -87,7 +100,12 @@ def exposure_by(view: PortfolioView, dimension: str) -> dict[str, float]:
 
     out: dict[str, float] = {}
     for h in view.holdings:
-        key = getattr(h.facts, field, None) or "Unclassified"
+        value = getattr(h.facts, field, None)
+        key = (
+            classification.bucket_for(h.ticker, value)
+            if field == "sector"
+            else (value or classification.UNCLASSIFIED_SECTOR)
+        )
         out[key] = out.get(key, 0.0) + h.weight
     return dict(sorted(out.items(), key=lambda kv: -abs(kv[1])))
 

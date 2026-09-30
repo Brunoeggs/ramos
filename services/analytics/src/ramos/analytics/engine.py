@@ -64,6 +64,7 @@ from ramos.marketdata.calendar import align_series
 from ramos.marketdata.types import ReturnSeries
 from ramos.portfolio.types import ConstructionMode, PortfolioView, RebalancePolicy
 from ramos.rates.riskfree import RiskFreeCurve
+from ramos.deliverables import classification
 
 log = logging.getLogger(__name__)
 
@@ -689,6 +690,21 @@ def _exposure(view: PortfolioView, weights: Mapping[str, float]) -> dict[str, di
     Direct holdings only. An ETF contributes its own weight at the ETF level and
     is not decomposed: look-through is Phase 4, and approximating it here would
     change concentration and overlap numbers in a way nobody could audit.
+
+    **The sector bucket is resolved PER SECURITY, before the sum**, through
+    `deliverables.classification.bucket_for`, so a fund the firm has named is
+    grouped under that name instead of joining the taxonomy's gap. It has to
+    happen here rather than at the screen: a finished `Unclassified` bucket
+    holds every unclassified security at once, and no amount of relabelling
+    afterwards can separate a named fund's weight from a genuine gap's.
+    `asset_type` is untouched -- that answers what an instrument IS.
+
+    THIS PAYLOAD IS PERSISTED. `pipeline.analytics.result_payload` carries
+    `exposure` into `AnalysisSnapshot`, so a report built from today's snapshot
+    shows the resolved buckets and one built from an older snapshot shows what
+    was true when it was taken. That is Phase 7 working as designed -- a
+    snapshot records the reading of its own moment and is never rewritten --
+    and no stored weight changes in either.
     """
     facts = {h.ticker: h.facts for h in view.holdings}
     out: dict[str, dict[str, float]] = {"sector": {}, "asset_type": {}}
@@ -696,7 +712,12 @@ def _exposure(view: PortfolioView, weights: Mapping[str, float]) -> dict[str, di
         bucket: dict[str, float] = {}
         for ticker, weight in weights.items():
             fact = facts.get(ticker)
-            key = (getattr(fact, attribute, None) if fact else None) or "Unclassified"
+            value = getattr(fact, attribute, None) if fact else None
+            key = (
+                classification.bucket_for(ticker, value)
+                if dimension == "sector"
+                else (value or classification.UNCLASSIFIED_SECTOR)
+            )
             bucket[key] = bucket.get(key, 0.0) + weight
         out[dimension] = dict(sorted(bucket.items(), key=lambda kv: -abs(kv[1])))
     return out

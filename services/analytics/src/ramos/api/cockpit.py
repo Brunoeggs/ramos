@@ -562,11 +562,14 @@ def _allocation(cockpit: Cockpit) -> str:
     caveat = ""
     if unclassified > 0.0:
         caveat = (
-            f'<p class="note">{esc(d.pct(unclassified, 1))} of this book sits in '
-            "funds, which carry no sector of their own. Their sectors are their "
-            "holdings' sectors, and resolving that is what the look-through table "
-            "on the Risk screen does. It is left unresolved here rather than "
-            "spread across the sectors a fund happens to disclose.</p>"
+            # Narrowed for the same reason as the Stats note beside it: a
+            # fund the firm has classified no longer lands here, so naming
+            # funds as THE cause would describe a bucket this one may not be.
+            f'<p class="note">{esc(d.pct(unclassified, 1))} of this book has no '
+            "sector on record. Where that is a fund, its sector is the sector of "
+            "what it holds, and resolving that is what the look-through table on "
+            "the Risk screen does; it is left unresolved here rather than spread "
+            "across the sectors a fund happens to disclose.</p>"
         )
 
     deeper = (

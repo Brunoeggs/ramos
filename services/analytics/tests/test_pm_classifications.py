@@ -18,6 +18,7 @@ five strings to appear in none of them.
 from __future__ import annotations
 
 import ast
+from datetime import date
 import inspect
 import re
 from types import SimpleNamespace
@@ -65,19 +66,40 @@ def test_the_table_holds_exactly_these_five_and_nothing_else():
     assert dict(classification.CLASSIFICATIONS) == EXPECTED
 
 
-def test_no_unused_resolver_survives_beside_the_lookup():
-    """A `resolve()` wrapper was written, found DEAD by two reviewers and
-    removed. Its three would-be callers do not share a second step -- one has
-    to know whether the override fired, one falls through to a stored tenant
-    role this module cannot see, and one must keep passing the literal
-    `Unclassified` into the workbook. A fourth definition none of them could
-    use is worse than the duplication it was added to correct, which is the
-    standard `master_readable` was removed under."""
+def test_the_surface_is_exactly_the_two_rules_and_their_vocabulary():
+    """`resolve()` stays deleted; `bucket_for` is not it wearing a new name.
+
+    The wrapper removed one commit ago answered `None` for an absence, which
+    is right for a CELL and unusable for a KEY, and it had no callers. This
+    one answers a bucket name, can never be `None`, and has three -- the
+    builder's bars, the Analytics bars and the Brinson partition. The test
+    that asserted the earlier removal is kept as this, rather than deleted,
+    so the distinction is recorded where somebody would look for it.
+    """
     assert not hasattr(classification, "resolve")
     assert set(classification.__all__) == {
         "CLASSIFICATIONS", "UNCLASSIFIED_SECTOR",
-        "classification_for", "has_vendor_sector",
+        "bucket_for", "classification_for", "has_vendor_sector",
     }
+    # Never None, for any input, including the ones a cell renders as a gap.
+    for args in (("XYZ", None), ("XYZ", ""), ("XYZ", "Unclassified"), (None, None)):
+        assert classification.bucket_for(*args) == "Unclassified"
+    assert set(inspect.signature(classification.bucket_for).parameters) == {
+        "ticker", "sector"
+    }
+
+
+def test_the_bucket_rule_has_real_call_sites():
+    """The defect `resolve()` was removed for: machinery nothing calls. Each
+    aggregate resolves through THIS function rather than repeating the rule."""
+    import pathlib
+
+    from ramos.analytics import engine as analytics_engine
+    from ramos.portfolio import view as portfolio_view
+
+    for module in (analytics_engine, portfolio_view):
+        text = pathlib.Path(module.__file__).read_text(encoding="utf-8")
+        assert "classification.bucket_for(" in text, module.__name__
 
 
 def test_the_table_cannot_be_rewritten_at_runtime():
@@ -330,10 +352,22 @@ def test_every_sector_cell_call_site_is_on_the_correct_side_of_the_line():
     assert found == SECTOR_CELL_CALL_SITES
 
 
-def test_a_sector_aggregate_is_never_given_a_product_label():
-    """`High Growth Equity` is not an industry, and a column that sometimes
-    holds one and sometimes the other is how a marketing decision comes to be
-    aggregated as a sector. `sector_cell` cannot invent a ticker."""
+def test_the_cell_renderer_still_cannot_invent_a_ticker():
+    """SUPERSEDES `test_a_sector_aggregate_is_never_given_a_product_label`.
+
+    That test asserted the firm's labels reach no aggregate. The product owner
+    has since required the opposite and for a reason that survives scrutiny: a
+    fund the firm has named must not be shown to a client as `Unclassified`
+    merely because a vendor taxonomy has no sector for it, and a breakdown is
+    the surface where that is most visible.
+
+    What did NOT change is the mechanism. An aggregate still hands
+    `sector_cell` a bucket NAME and no ticker, because by the time a bar is
+    drawn the bucket has already been resolved -- per holding, before the sum,
+    by `classification.bucket_for`. A renderer that resolved a second time
+    would be a second definition of the same rule, and a renderer that could
+    resolve from a bucket name could not tell a fund's label from a sector.
+    """
     assert (
         set(inspect.signature(d.sector_cell).parameters) == {"sector", "ticker"}
     )
@@ -562,3 +596,441 @@ def test_the_five_labels_live_in_exactly_one_module_in_the_package():
         if hits:
             offenders[str(path.relative_to(root))] = hits
     assert offenders == {}, offenders
+
+
+# ============================================================ THE AGGREGATES
+#
+# The rule: resolve each holding's bucket BEFORE grouping. Relabelling a
+# finished `Unclassified` bucket would move a genuinely unclassified
+# security's weight under a fund's name, and leaving it alone shows a named
+# fund as a gap. Only resolving first is correct, and the fixture below is
+# what tells the three apart.
+
+
+#: The product owner's own counterexample, and the one that proves the
+#: implementation resolves before aggregation rather than renaming afterwards.
+#: A test that grouped first and relabelled would report 15% under one name;
+#: one that did nothing would report 15% under the other.
+COUNTEREXAMPLE = (
+    # ticker, vendor sector, weight
+    ("NVDY", None, 0.12),
+    ("XYZ", None, 0.03),
+    ("AAPL", "Information Technology", 0.85),
+)
+
+EXPECTED_BUCKETS = {
+    "NVDA Option Income ETF": 0.12,
+    "Unclassified": 0.03,
+    "Information Technology": 0.85,
+}
+
+
+def _view(rows=COUNTEREXAMPLE):
+    """The smallest thing `portfolio.view.exposure_by` reads."""
+    return SimpleNamespace(
+        holdings=tuple(
+            SimpleNamespace(
+                ticker=t,
+                weight=w,
+                facts=SimpleNamespace(sector=sec, asset_type="etf"),
+            )
+            for t, sec, w in rows
+        )
+    )
+
+
+def _engine_exposure(rows=COUNTEREXAMPLE):
+    from ramos.analytics import engine as analytics_engine
+
+    weights = {t: w for t, _, w in rows}
+    return analytics_engine._exposure(_view(rows), weights)["sector"]
+
+
+AGGREGATES = {
+    "builder sector bars": lambda rows: _exposure_by(rows),
+    "analytics sector bars": _engine_exposure,
+}
+
+
+def _exposure_by(rows):
+    from ramos.portfolio.view import exposure_by
+
+    return exposure_by(_view(rows), "sector")
+
+
+@pytest.mark.parametrize("aggregate", sorted(AGGREGATES))
+def test_the_counterexample_distinguishes_all_three(aggregate):
+    """THE PRODUCT OWNER'S OWN CASE, on every aggregate that has one.
+
+    12% named, 3% genuinely unclassified, 85% ordinary equity -- three rows,
+    not two. `15%` under either name is the failure this exists to catch.
+    """
+    assert AGGREGATES[aggregate](COUNTEREXAMPLE) == pytest.approx(
+        EXPECTED_BUCKETS
+    )
+
+
+@pytest.mark.parametrize("aggregate", sorted(AGGREGATES))
+@pytest.mark.parametrize("ticker,expected", sorted(EXPECTED.items()))
+def test_every_pm_fund_gets_its_own_bucket(aggregate, ticker, expected):
+    """All five, each beside a genuine gap so the split is what is measured."""
+    rows = ((ticker, None, 0.4), ("XYZ", None, 0.1), ("AAPL", "Energy", 0.5))
+    buckets = AGGREGATES[aggregate](rows)
+    assert buckets[expected] == pytest.approx(0.4)
+    assert buckets["Unclassified"] == pytest.approx(0.1)
+    assert buckets["Energy"] == pytest.approx(0.5)
+    assert expected not in ("Unclassified", "Energy")
+
+
+@pytest.mark.parametrize("aggregate", sorted(AGGREGATES))
+@pytest.mark.parametrize("ticker,expected", sorted(EXPECTED.items()))
+def test_the_firms_word_outranks_a_vendor_sector_that_does_exist(
+    aggregate, ticker, expected
+):
+    """THE PRECEDENCE, where it is actually observable.
+
+    Every other fixture here gives the five a NULL vendor sector, because
+    that is their real state -- and that made the ordering untestable: with
+    nothing on the other side, `firm or vendor` and `vendor or firm` return
+    the same answer. Mutation testing is what surfaced that; inverting the
+    two inside `bucket_for` passed the whole file.
+
+    Not hypothetical, either. A vendor that does classify an option-income
+    ETF would put one of these five under an equity sector, and the product
+    owner's rule is explicit that the firm's own word comes first.
+    """
+    rows = ((ticker, "Financials", 0.4), ("AAPL", "Financials", 0.6))
+    buckets = AGGREGATES[aggregate](rows)
+    assert buckets[expected] == pytest.approx(0.4)
+    assert buckets["Financials"] == pytest.approx(0.6)
+
+
+def test_the_bucket_rule_itself_puts_the_firm_first():
+    """The same ordering one layer down, on values rather than through a sum."""
+    for ticker, expected in EXPECTED.items():
+        assert classification.bucket_for(ticker, "Financials") == expected
+        assert classification.bucket_for(ticker, None) == expected
+    assert classification.bucket_for("AAPL", "Financials") == "Financials"
+
+
+@pytest.mark.parametrize("aggregate", sorted(AGGREGATES))
+def test_no_weight_moves_and_nothing_is_double_counted(aggregate):
+    """A classification decides a KEY. It touches no arithmetic.
+
+    Both halves matter: the total has to be preserved (nothing dropped) and
+    the bucket count has to be preserved (nothing counted twice). A naive
+    'add the fund to its own bucket and leave it in Unclassified too' passes
+    a total check on neither.
+    """
+    rows = COUNTEREXAMPLE
+    buckets = AGGREGATES[aggregate](rows)
+    assert sum(buckets.values()) == pytest.approx(sum(w for _, _, w in rows))
+    assert len(buckets) == 3
+    assert all(v > 0 for v in buckets.values())
+
+
+@pytest.mark.parametrize("aggregate", sorted(AGGREGATES))
+def test_a_book_with_no_pm_fund_groups_exactly_as_it_always_did(aggregate):
+    """The regression guard. For every OTHER portfolio in the system, the
+    resolved grouping must be the vendor-keyed grouping, key for key."""
+    rows = (
+        ("AAPL", "Information Technology", 0.5),
+        ("MSFT", "Information Technology", 0.2),
+        ("XOM", "Energy", 0.2),
+        ("XYZ", None, 0.1),
+    )
+    assert AGGREGATES[aggregate](rows) == pytest.approx(
+        {"Information Technology": 0.7, "Energy": 0.2, "Unclassified": 0.1}
+    )
+
+
+@pytest.mark.parametrize("aggregate", sorted(AGGREGATES))
+def test_a_short_still_reduces_its_bucket(aggregate):
+    """Signed weights, unchanged. Taking a magnitude here would report a hedge
+    as a second long position -- the rule `exposure_by` has carried since
+    Phase 1, and a new grouping key must not quietly revisit it."""
+    rows = (("NVDY", None, -0.10), ("AAPL", "Energy", 0.60))
+    buckets = AGGREGATES[aggregate](rows)
+    assert buckets["NVDA Option Income ETF"] == pytest.approx(-0.10)
+
+
+def test_asset_type_is_not_given_a_product_label():
+    """`asset_type` answers what an instrument IS, which no product label
+    speaks to. Only the sector dimension resolves."""
+    from ramos.analytics import engine as analytics_engine
+    from ramos.portfolio.view import exposure_by
+
+    by_type = exposure_by(_view(), "asset_type")
+    assert set(by_type) == {"etf"}
+    engine_types = analytics_engine._exposure(
+        _view(), {t: w for t, _, w in COUNTEREXAMPLE}
+    )["asset_type"]
+    assert set(engine_types) == {"etf"}
+
+
+# ------------------------------------------------------- Brinson attribution
+
+
+def _subject(*rows):
+    return SimpleNamespace(
+        result=SimpleNamespace(
+            holdings=tuple(
+                SimpleNamespace(ticker=t, sector=sec, target_weight=w)
+                for t, sec, w in rows
+            )
+        )
+    )
+
+
+def test_brinson_partitions_a_named_fund_away_from_the_genuine_gap():
+    """The map `brinson_fachler` partitions by, resolved at the ONE place it
+    can be: a finished `SectorEffect` cannot be split afterwards."""
+    from ramos.comparison.engine import _sector_map
+
+    mapping = _sector_map([_subject(*COUNTEREXAMPLE)])
+    assert mapping["NVDY"] == "NVDA Option Income ETF"
+    assert mapping["AAPL"] == "Information Technology"
+    # Absent, NOT the sentinel: `attribution.py` supplies its own UNCLASSIFIED,
+    # and writing it here would be a second spelling of that decision in the
+    # module that does not own it.
+    assert "XYZ" not in mapping
+
+
+def test_brinson_keeps_one_key_per_ticker_across_both_sides():
+    """The invariant `_sector_map` exists for. A ticker held by a portfolio
+    and by a benchmark must land in the same bucket on both, or the allocation
+    effect measures a disagreement about taxonomy rather than about weight."""
+    from ramos.comparison.engine import _sector_map
+
+    portfolio = _subject(("NVDY", None, 0.2), ("AAPL", "Information Technology", 0.8))
+    benchmark = _subject(("NVDY", "Financials", 0.01), ("AAPL", "Information Technology", 0.99))
+    mapping = _sector_map([portfolio, benchmark])
+    assert mapping["NVDY"] == "NVDA Option Income ETF"
+    assert len([k for k in mapping if k == "NVDY"]) == 1
+
+
+def test_the_brinson_identity_survives_the_refined_partition():
+    """THE FINANCIAL CLAIM, measured rather than argued.
+
+    Brinson-Fachler reconciles for ANY partition whose bucket weights total
+    one on each side. Splitting `Unclassified` into a named fund and a real
+    gap is a refinement of the partition, so `sum(effects) == R_p - R_b` must
+    hold exactly as it did before -- and every weight and every return must be
+    untouched.
+    """
+    from ramos.comparison import attribution as attr
+
+    days = [date(2026, 1, 5), date(2026, 1, 6), date(2026, 1, 7)]
+    returns = {
+        "NVDY": [0.01, -0.02, 0.03],
+        "XYZ": [0.00, 0.01, -0.01],
+        "AAPL": [0.02, 0.01, 0.00],
+    }
+    weights = {"NVDY": 0.12, "XYZ": 0.03, "AAPL": 0.85}
+    bench_weights = {"AAPL": 1.0}
+
+    def series(w):
+        return _series(days, returns, w)
+
+    vendor = {"AAPL": "Information Technology"}
+    resolved = {"AAPL": "Information Technology", "NVDY": "NVDA Option Income ETF"}
+
+    out = {}
+    for name, mapping in (("vendor", vendor), ("resolved", resolved)):
+        result = attr.brinson_fachler(series(weights), series(bench_weights), mapping)
+        out[name] = result
+        active = result.active_return
+        total = sum(e.total for e in result.effects) + result.unattributed
+        assert total == pytest.approx(active, abs=1e-12), name
+
+    # The partition refined; the active return it decomposes did not move.
+    assert out["vendor"].active_return == pytest.approx(
+        out["resolved"].active_return, abs=1e-15
+    )
+    names = {e.sector for e in out["resolved"].effects}
+    assert "NVDA Option Income ETF" in names
+    assert "NVDA Option Income ETF" not in {e.sector for e in out["vendor"].effects}
+
+
+def _series(days, returns, weights):
+    """A `PortfolioSeries` carrying exactly what `sector_panel` reads.
+
+    Weights are held constant across the window, so every per-day figure is
+    the same arithmetic on both sides and the only thing the two runs below
+    differ by is the PARTITION.
+    """
+    from ramos.analytics.types import PortfolioSeries
+
+    tickers = tuple(weights)
+    n = len(days)
+    port = tuple(
+        sum(weights[t] * returns[t][i] for t in tickers) for i in range(n)
+    )
+    return PortfolioSeries(
+        days=tuple(days),
+        returns=port,
+        tickers=tickers,
+        weights={t: tuple(weights[t] for _ in range(n)) for t in tickers},
+        contributions={
+            t: tuple(weights[t] * returns[t][i] for i in range(n)) for t in tickers
+        },
+        asset_returns={t: tuple(returns[t][:n]) for t in tickers},
+        cash_weights=tuple(0.0 for _ in range(n)),
+        target_weights=dict(weights),
+    )
+
+
+def test_the_partition_change_is_observable_end_to_end_against_an_index_benchmark():
+    """THE CASE THE FIRST VERSION OF THIS FILE NEVER REACHED.
+
+    `test_the_brinson_identity_survives_the_refined_partition` asserts the
+    reconciliation, which holds for ANY partition -- so it would have passed on
+    a wrong one, and it built its mapping by hand. Review said so and was
+    right. This goes through `_sector_map` itself, against a benchmark held as
+    ONE ETF line, which is what a benchmark actually is: `as_draft()` builds a
+    portfolio of one holding, a fund has no issuer sector, so the WHOLE
+    benchmark sits in `Unclassified`.
+
+    That is the case where the numbers move, and it is asserted in both
+    directions: the totals are preserved exactly, and the allocation/selection
+    split is required to DIFFER -- because a test that permitted them to be
+    equal would pass on an implementation that changed nothing.
+    """
+    from ramos.comparison import attribution as attr
+    from ramos.comparison.engine import _sector_map
+
+    days = [date(2026, 1, 5), date(2026, 1, 6), date(2026, 1, 7)]
+    rets = {
+        "NVDY": [0.01, -0.02, 0.03],
+        "AAPL": [0.02, 0.01, 0.00],
+        "SPY": [0.015, 0.005, 0.01],
+    }
+    book = _series(days, rets, {"NVDY": 0.12, "AAPL": 0.88})
+    bench = _series(days, rets, {"SPY": 1.0})
+
+    # What `_sector_map` builds from the real holdings, resolved.
+    resolved = _sector_map([
+        _subject(("NVDY", None, 0.12), ("AAPL", "Information Technology", 0.88)),
+        _subject(("SPY", None, 1.0)),
+    ])
+    assert resolved == {"NVDY": "NVDA Option Income ETF",
+                        "AAPL": "Information Technology"}
+    # The benchmark's own line is absent, so it lands in `Unclassified` -- the
+    # pre-existing degeneracy this change reduces rather than creates.
+    assert "SPY" not in resolved
+
+    vendor = {"AAPL": "Information Technology"}
+    before = attr.brinson_fachler(book, bench, vendor)
+    after = attr.brinson_fachler(book, bench, resolved)
+
+    def effect(result, name):
+        return next((e for e in result.effects if e.sector == name), None)
+
+    # 1. Every total is preserved, exactly.
+    assert after.active_return == pytest.approx(before.active_return, abs=1e-15)
+    for result in (before, after):
+        assert sum(e.total for e in result.effects) + result.unattributed == (
+            pytest.approx(result.active_return, abs=1e-12)
+        )
+
+    # 2. The fund's own contribution is the same number under a different name.
+    commingled = effect(before, "Unclassified")
+    named = effect(after, "NVDA Option Income ETF")
+    assert named is not None
+    assert named.total == pytest.approx(commingled.total, abs=1e-12)
+    assert named.subject_weight == pytest.approx(0.12)
+
+    # 3. And the SPLIT genuinely moves: selection/interaction against the
+    #    benchmark's own return become off-benchmark allocation.
+    assert commingled.selection != pytest.approx(0.0, abs=1e-9)
+    assert named.selection == pytest.approx(0.0, abs=1e-12)
+    assert named.interaction == pytest.approx(0.0, abs=1e-12)
+    assert named.allocation == pytest.approx(commingled.total, abs=1e-12)
+
+    # 4. The benchmark keeps its own bucket; nothing was taken from it.
+    still = effect(after, "Unclassified")
+    assert still is not None
+    assert still.benchmark_weight == pytest.approx(1.0)
+    assert still.subject_weight == pytest.approx(0.0)
+
+    # 5. An untouched bucket is untouched.
+    assert effect(after, "Information Technology").total == pytest.approx(
+        effect(before, "Information Technology").total, abs=1e-15
+    )
+
+
+def test_the_classification_module_stays_importable_from_a_pure_engine():
+    """THE FRAGILITY REVIEW NAMED, pinned rather than left to a comment.
+
+    Three engine packages import `deliverables.classification`, which is a
+    first: no engine imported `deliverables` before. It is safe only because
+    that package's `__init__` reaches `deliverables.types` and nothing else,
+    and this module reaches `marketdata.sectors` and nothing else. The day
+    `deliverables/__init__.py` or `types.py` imports an engine, that becomes a
+    cycle -- and the failure would be an ImportError at startup, which is loud,
+    but it would arrive as a mystery. This says what it is.
+    """
+    import ast
+    import pathlib
+
+    import ramos
+
+    root = pathlib.Path(ramos.__file__).parent
+    engines = ("analytics", "portfolio", "comparison", "risk", "alignment",
+               "scenarios", "cockpit", "marketdata", "optimize")
+    for name in ("deliverables/__init__.py", "deliverables/types.py",
+                 "deliverables/classification.py"):
+        tree = ast.parse((root / name).read_text(encoding="utf-8"))
+        reached = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module:
+                reached.add(node.module)
+            elif isinstance(node, ast.Import):
+                reached.update(a.name for a in node.names)
+        for module in reached:
+            parts = module.split(".")
+            if len(parts) >= 2 and parts[0] == "ramos" and parts[1] in engines:
+                # `classification` is allowed exactly one: the taxonomy it
+                # derives the `Unclassified` sentinel from.
+                assert name.endswith("classification.py") and module == (
+                    "ramos.marketdata.sectors"
+                ), f"{name} imports {module}, which closes a cycle on an engine"
+
+
+def test_a_stored_snapshot_is_quoted_as_taken_and_never_relabelled_on_read():
+    """THE ONE PLACE A PM FUND CAN STILL READ `Unclassified`, and the decision.
+
+    `exposure` is persisted into `AnalysisSnapshot`, so a report built BEFORE
+    this change carries the buckets that were true then and reprints them
+    unchanged today. Review raised it; it is accepted rather than repaired,
+    and this test is what stops somebody repairing it later without reading
+    why.
+
+    A read-time relabel is not a smaller fix, it is a WRONG one. The stored
+    bucket is a single `Unclassified` number that may hold a named fund AND a
+    genuine gap, and renaming it files the gap under the fund's name --
+    precisely the failure the whole resolve-before-group design exists to
+    avoid, reintroduced at the one layer that can no longer tell them apart.
+    Phase 7's guarantee is that a figure quoted in March still reads the same
+    in September; rewriting it to today's taxonomy would break that to fix a
+    label.
+
+    So: new snapshots carry resolved buckets, old ones carry what was true
+    when they were taken, and the renderer is a quotation either way.
+    """
+    import inspect
+
+    from ramos.deliverables import report as report_mod
+
+    source = inspect.getsource(report_mod)
+    assert "classification" not in source, (
+        "the report renderer must quote the stored bucket, not re-resolve it"
+    )
+
+    # And it is a quotation: a stored payload round-trips its own keys.
+    blocks = report_mod._analytics_blocks(
+        {"exposure": {"sector": {"Unclassified": 0.15, "Energy": 0.85}}}
+    ) if hasattr(report_mod, "_analytics_blocks") else None
+    if blocks is not None:
+        table = next(b for b in blocks if getattr(b, "heading", "") == "By sector")
+        assert {row[0] for row in table.cells} == {"Unclassified", "Energy"}
