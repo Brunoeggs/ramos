@@ -38,6 +38,7 @@ from pathlib import Path
 from typing import Iterable, NamedTuple
 
 from ramos.api import workspace
+from ramos.deliverables import classification
 from ramos.deliverables import format as fmt
 
 #: Real files on disk, mounted by `app.py` at `/static`. Resolved from this
@@ -637,17 +638,29 @@ def years(start: object, end: object) -> str:
 
 #: What the vendor writes when it did not classify a security. A literal in
 #: two places is how two screens come to disagree about whether a security has
-#: a sector, so `has_sector` is the only test and this is the only spelling.
-UNCLASSIFIED_SECTOR = "Unclassified"
+#: a sector, so `has_sector` is the only test and this is the only spelling --
+#: and the spelling is now DERIVED from `marketdata.sectors.Sector` rather than
+#: retyped here, through the one module that owns the question.
+UNCLASSIFIED_SECTOR = classification.UNCLASSIFIED_SECTOR
 
 
 def has_sector(sector: str | None) -> bool:
     """Whether the vendor actually classified this security."""
-    return bool(sector) and sector != UNCLASSIFIED_SECTOR
+    return classification.has_vendor_sector(sector)
 
 
-def sector_word(sector: str | None) -> str:
+def sector_word(sector: str | None, ticker: str | None) -> str:
     """The word a sector cell SHOWS, escaped -- without the gap machinery.
+
+    **`ticker` is REQUIRED, with no default, and that is the whole of the
+    fix.** This is the second sector-rendering primitive in this module and it
+    was the ticker-blind one: `sector_cell` consults the firm's own
+    classification and this did not, so a future per-security caller reaching
+    for it would have silently printed a vendor sector -- or the word
+    `unclassified` -- for a fund the firm has its own name for, past every
+    test in `test_pm_classifications.py`, because none of them would have been
+    looking here. A parameter that cannot be omitted is how that stops being
+    possible; a comment asking the next author to remember would not be.
 
     `sector_cell` wraps an absent sector in `absent()`, which emits a `title`,
     an `aria-describedby` and a visually-hidden sentence. That is right for a
@@ -659,12 +672,25 @@ def sector_word(sector: str | None) -> str:
     return esc(sector) if has_sector(sector) else "unclassified"
 
 
-def sector_cell(sector: str | None) -> str:
+def sector_cell(sector: str | None, ticker: str | None = None) -> str:
     """A sector, or a marked gap where the vendor taxonomy has none.
 
     "Unclassified" is not a sector — it is the vendor failing to classify ETFs —
     and rendering it like a real one lets a data gap read as a finding.
+
+    **`ticker` is how the firm's own classification reaches a cell**, and it is
+    optional for one reason: a caller that has no ticker in scope is an
+    AGGREGATE. The sector-breakdown bars and the Brinson attribution table pass
+    none, because each of their rows is a sector summed over several holdings,
+    and a product label has no business being one of those keys. A per-security
+    row passes it and gets the firm's word where there is one.
+
+    The label is rendered as the same `tag role` chip `classification_cell`
+    uses, so the two surfaces are visibly one claim rather than two.
     """
+    label = classification.classification_for(ticker)
+    if label:
+        return f'<span class="tag role">{esc(label)}</span>'
     if not has_sector(sector):
         return absent(
             "No canonical sector for this security. A fund carries no vendor "

@@ -474,10 +474,19 @@ def test_the_ticker_cell_is_never_the_link_any_more():
 def test_a_fund_with_no_vendor_sector_says_fund_rather_than_unclassified():
     """A fund's `sector_canonical` is `Unclassified` almost by definition --
     the taxonomy classifies issuers and a fund has none. `Fund` names what the
-    security is AND where the link goes; `unclassified` named neither."""
+    security is AND where the link goes; `unclassified` named neither.
+
+    THE SUBJECT IS A FUND THE FIRM HAS NO NAME FOR, and it used to be one it
+    does. `deliverables/classification.py` now resolves the firm's own word
+    ahead of the vendor sector, so a fund in that table correctly reads that
+    word rather than `Fund` -- which made this test's own fixture, not its
+    contract, the thing that had changed. `test_pm_classifications.py` owns
+    the labelled case; this one owns the unlabelled default, and it now uses a
+    subject the table says nothing about so the two cannot be confused.
+    """
     markup = advisor_ui._table(
-        _sheet_with([_full("EGGQ", sector="Unclassified")],
-                    funds=("EGGQ",), linkable=("EGGQ",), asset_types={"EGGQ": "etf"})
+        _sheet_with([_full("ZZFN", sector="Unclassified")],
+                    funds=("ZZFN",), linkable=("ZZFN",), asset_types={"ZZFN": "etf"})
     )
     cell = _sector_cell(markup)
     assert ">Fund</a>" in cell

@@ -32,7 +32,7 @@ router = APIRouter(tags=["screens"])
 def _results(rows: list[dict]) -> str:
     out = []
     for r in rows:
-        sector = d.sector_cell(r.get("sector"))
+        sector = d.sector_cell(r.get("sector"), r.get("ticker"))
         out.append(
             f'<a class="link-row" href="/securities/{esc(r["ticker"])}">'
             f'<span class="link-main">'

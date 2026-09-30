@@ -334,7 +334,7 @@ def _sector(row: modelsheet.Row, model_id: str) -> str:
         )
     except Exception:  # noqa: BLE001
         log.exception("advisor: sector cell failed for %s", row.ticker)
-        return d.sector_cell(row.sector)
+        return d.sector_cell(row.sector, row.ticker)
 
 
 _NUMERIC = frozenset(

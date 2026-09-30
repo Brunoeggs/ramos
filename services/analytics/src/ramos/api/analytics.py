@@ -457,7 +457,7 @@ def _contribution(result: AnalyticsResult) -> str:
     rows = "".join(
         "<tr>"
         f'<td class="tick">{esc(entry.ticker)}</td>'
-        f"<td>{d.sector_cell(sectors.get(entry.ticker))}</td>"
+        f"<td>{d.sector_cell(sectors.get(entry.ticker), entry.ticker)}</td>"
         f'<td class="num">{d.pct(entry.average_weight)}</td>'
         f'<td class="num">{d.pct(entry.own_return)}</td>'
         f'<td class="num {"u-pos" if entry.contribution > 0 else "u-neg"}">'

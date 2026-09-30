@@ -369,7 +369,7 @@ def _classification(facts: Any, linkable: frozenset[str]) -> str:
         # margin that made it safe has to be restored explicitly rather than
         # inferred from today's type contracts.
         log.exception("holdings: classification cell failed for %s", facts.ticker)
-        return d.sector_cell(facts.sector)
+        return d.sector_cell(facts.sector, facts.ticker)
 
 
 def _holdings_editor(
@@ -1170,7 +1170,7 @@ def _preview_table(view: PortfolioView) -> str:
         "<tr>"
         f'<td class="tick">{esc(h.ticker)}</td>'
         f'<td class="name">{esc(h.facts.name or d.DASH)}</td>'
-        f'<td>{d.sector_cell(h.facts.sector) if h.facts.known else d.DASH}</td>'
+        f'<td>{d.sector_cell(h.facts.sector, h.ticker) if h.facts.known else d.DASH}</td>'
         f'<td class="mono">{esc(h.holding.side.value)}</td>'
         f'<td class="num mono">{_pct(h.weight)}</td>'
         f'<td>{"" if h.facts.known else _NOT_STORED}</td>'

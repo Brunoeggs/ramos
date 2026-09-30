@@ -33,6 +33,7 @@ from fastapi.responses import HTMLResponse
 from ramos.api import charts
 from ramos.api import design as d
 from ramos.db.engine import session
+from ramos.deliverables import classification
 from ramos.enrichment.etf import Exposure, is_confirmed_fund
 from ramos.pipeline.funds import fund_detail
 
@@ -106,6 +107,15 @@ def classification_cell(
     what authorizes it. With no model there is no destination, and a href
     nobody can follow is worse than plain text.
     """
+    # THE FIRM'S OWN CLASSIFICATION OUTRANKS THE STORED ROLE, and the order
+    # is the whole point. `security_portfolio_role` is tenant-scoped and set by
+    # an operator job, so a workspace that has never had that job run carries
+    # nothing and a workspace that had an older run carries an older word --
+    # and this screen and the Analytics screen next door would then print two
+    # different names for one fund, which is exactly the inconsistency the
+    # product owner asked to be removed. The stored role keeps its place as the
+    # fallback below, is read and never written, and nothing about it changed.
+    role = classification.classification_for(ticker) or role
     if role and model_id is not None:
         # The same visually-hidden prefix the unlabelled branch below uses.
         # Without it every "High Growth" holding is a link called "High
@@ -136,7 +146,7 @@ def classification_cell(
         # security IS, it is the vocabulary the role branch above already uses,
         # and it names where the link goes. Nothing is invented: no sector is
         # claimed for EGGQ, and `sector_canonical` is untouched.
-        word = d.sector_word(sector) if d.has_sector(sector) else "Fund"
+        word = d.sector_word(sector, ticker) if d.has_sector(sector) else "Fund"
         return (
             f'<a href="{d.esc(href(model_id, ticker))}">'
             f'<span class="u-sr">Fund detail for {d.esc(ticker.upper())}: </span>'
@@ -207,7 +217,12 @@ def _render(model_id: UUID, ticker: str, as_of: date | None) -> str:
 
 
 def _subtitle(detail: dict[str, Any]) -> str:
-    role = detail.get("portfolio_role")
+    # Same precedence as the holdings cell, for the same reason: a reader who
+    # follows the link from a row showing the firm's own name for a fund must
+    # not land on a page calling that same fund something else.
+    role = classification.classification_for(detail.get("ticker")) or detail.get(
+        "portfolio_role"
+    )
     if role:
         return (
             f'<span class="tag role">{d.esc(role)}</span> '
@@ -285,7 +300,21 @@ def _constituent_sector(holding: dict) -> str:
 
     Neither: an explicit gap. A constituent Bloomberg classified nowhere is a
     real state and has to read as one rather than vanish.
+
+    **AND THE FIRM'S OWN NAME OUTRANKS BOTH**, which is the one addition. A
+    fund can be a constituent of another fund, and when it is, this cell is a
+    per-security classification like any other -- so a security the firm has
+    named must not read `unclassified` here while reading the firm's word
+    everywhere else. It does not weaken the taxonomy labelling below it:
+    Bloomberg's GICS and BICS values are untouched and still say which of them
+    answered, and `Constituent.sector` -- the field the look-through actually
+    AGGREGATES -- is a different field this function does not write and still
+    refuses to fall through to BICS.
     """
+    label = classification.classification_for(holding.get("ticker"))
+    if label:
+        return f'<span class="tag role">{d.esc(label)}</span>'
+
     def _word(key: str) -> str:
         # `str()` before `.strip()`. Every real path funnels through
         # `etf._clean`, which yields `str | None` -- but this renders vendor

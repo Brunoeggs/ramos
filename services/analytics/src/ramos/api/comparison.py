@@ -495,7 +495,7 @@ def _overlap_panel(overlap: dict[str, Any], subject: str, benchmark: str) -> str
     rows = "".join(
         "<tr>"
         f'<td class="tick">{esc(e["ticker"])}</td>'
-        f"<td>{d.sector_cell(e['sector'])}</td>"
+        f"<td>{d.sector_cell(e['sector'], e['ticker'])}</td>"
         f'<td class="num">{d.pct(e["subject_weight"]) if e["subject_weight"] else d.DASH}</td>'
         f'<td class="num">{d.pct(e["benchmark_weight"]) if e["benchmark_weight"] else d.DASH}</td>'
         + (

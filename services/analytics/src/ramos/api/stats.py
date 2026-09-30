@@ -1414,7 +1414,7 @@ def _intersection_rows(rows: Sequence[Intersection]) -> str:
             "<tr>"
             f'<td class="mono">{esc(row.ticker)}</td>'
             f"<td>{esc(row.name)}</td>"
-            f"<td>{d.sector_cell(row.sector)}</td>"
+            f"<td>{d.sector_cell(row.sector, row.ticker)}</td>"
             f'<td class="num">{direct}</td>'
             f'<td class="num">{d.pct(row.indirect)}</td>'
             f'<td class="num"><b>{d.pct(row.effective)}</b></td>'
@@ -1629,7 +1629,7 @@ def _holdings(stats: Stats) -> str:
         rows.append(
             "<tr>"
             f'<td class="mono" data-sort="text">{esc(holding.ticker)}</td>'
-            f"<td>{d.sector_cell(holding.sector)}</td>"
+            f"<td>{d.sector_cell(holding.sector, holding.ticker)}</td>"
             + "".join(cells)
             + "</tr>"
         )

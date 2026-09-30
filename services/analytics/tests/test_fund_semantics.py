@@ -271,10 +271,19 @@ def test_the_gap_explanation_does_not_leak_into_the_links_name():
 
 
 def test_the_visible_word_is_still_the_truth():
-    """A destination was added. No classification was changed."""
-    assert d.sector_word("Unclassified") == "unclassified"
-    assert d.sector_word(None) == "unclassified"
-    assert d.sector_word("Financials") == "Financials"
+    """A destination was added. No classification was changed.
+
+    `sector_word` now REQUIRES a ticker, with no default. It is the sector
+    primitive for a word inside a link, and it was the one that did not
+    consult the firm's own classification -- so a future per-security caller
+    reaching for it would have printed the vendor word for a fund the firm has
+    named. A parameter that cannot be omitted is what stops that; the subject
+    here is a ticker `deliverables/classification.py` says nothing about, so
+    every assertion below means exactly what it meant before.
+    """
+    assert d.sector_word("Unclassified", "ZZFUND") == "unclassified"
+    assert d.sector_word(None, "ZZFUND") == "unclassified"
+    assert d.sector_word("Financials", "ZZFUND") == "Financials"
     assert d.has_sector("Financials") and not d.has_sector("Unclassified")
 
 

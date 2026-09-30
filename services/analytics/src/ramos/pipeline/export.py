@@ -105,6 +105,7 @@ from typing import Any
 
 from ramos.db import deliverables as dstore
 from ramos.deliverables.types import ActivityEvent, ActivityKind
+from ramos.deliverables import classification
 from ramos.deliverables import format as fmt
 from ramos.export import model as cells
 from ramos.export import sheets as authored
@@ -1712,7 +1713,18 @@ def read(
         cells.Holding(
             ticker=ticker,
             name=facts.get(ticker, {}).get("name"),
-            sector=facts.get(ticker, {}).get("sector"),
+            # Column E, and the advisor sheet's own classification cell, which
+            # quote one `Reading`. `_SECTOR_SCHEME` already records that this
+            # column is Ramos's canonical sector rather than GICS -- the
+            # template's heading has never matched its source -- and the reason
+            # given there is that it is "what Ramos shows for that security on
+            # every other screen". This keeps that true: where the firm has its
+            # own name for a fund, every screen now shows it, so the workbook
+            # does too. Nothing Bloomberg supplied is touched, no GICS value is
+            # fabricated, and a security the table says nothing about keeps its
+            # vendor sector exactly as before.
+            sector=classification.classification_for(ticker)
+            or facts.get(ticker, {}).get("sector"),
             price=prices.get(ticker),
             weight=weights[ticker],
             # Eleven columns, one rule, read off `BLOOMBERG_BACKED` rather than

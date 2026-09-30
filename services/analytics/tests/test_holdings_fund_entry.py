@@ -75,7 +75,17 @@ def test_a_confirmed_fund_with_an_unclassified_sector_is_clickable(asset_type):
 
 
 def test_the_cell_says_what_the_security_is_rather_than_unclassified():
-    cell = _cell(ticker="EGGQ", sector="Unclassified", asset_type="etf")
+    """A confirmed fund with no vendor sector names what it IS, not the gap.
+
+    THE SUBJECT IS A FUND THE FIRM HAS NO NAME FOR, and it used to be one it
+    does. `deliverables/classification.py` resolves the firm's own word ahead
+    of the vendor sector, so a fund in that table correctly reads that word
+    rather than `Fund` -- which made this test's FIXTURE, not its contract,
+    the thing that had changed. `test_pm_classifications.py` owns the
+    labelled case; this module owns the unlabelled default, and its subject is
+    now one the table says nothing about so the two cannot be confused.
+    """
+    cell = _cell(ticker="ZZFUND", sector="Unclassified", asset_type="etf")
     assert ">Fund</a>" in cell
     assert "unclassified" not in cell.lower()
 
@@ -87,8 +97,9 @@ def test_the_link_resolves_to_the_fund_detail_route():
 
 
 def test_the_link_is_named_by_its_destination():
-    cell = _cell(ticker="EGGQ", sector="Unclassified", asset_type="etf")
-    assert _text(cell) == "Fund detail for EGGQ: Fund"
+    """Same subject and the same reason as above: the unlabelled default."""
+    cell = _cell(ticker="ZZFUND", sector="Unclassified", asset_type="etf")
+    assert _text(cell) == "Fund detail for ZZFUND: Fund"
 
 
 def test_a_fund_that_does_carry_a_vendor_sector_still_shows_it():
@@ -205,10 +216,12 @@ def test_a_typed_but_unsaved_etf_is_not_clickable(in_workspace):
     A cell that knowingly links to a 404 is worse than plain text: the reader
     cannot tell a missing destination from a broken one.
     """
-    cell = views_ui._classification(_facts("EGGQ"), frozenset())
+    cell = views_ui._classification(_facts("ZZFUND"), frozenset())
     assert "<a " not in cell, cell
     assert "/funds/" not in cell
-    # It still says what it can: the security's own sector cell.
+    # It still says what it can: the security's own sector cell. The subject
+    # is a fund the firm has no name for, so that cell is the marked gap --
+    # see the note on `test_the_cell_says_what_the_security_is_...` above.
     assert "unclassified" in cell.lower()
 
 

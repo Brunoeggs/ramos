@@ -5006,6 +5006,144 @@ and treating the flag as a fallback is that rule applied.
 Testing: `... pytest services/analytics/tests/test_distribution_status.py -q`
 (~2 s, no DB).
 
+## The firm's own name for a fund (RC16 pre-deployment correction)
+
+Not a phase. No engine, formula, hash, window, convention or methodology
+moved, migration head stays at **018** and no 019 exists, no route or
+permission changed, and nothing was written to production. It settles one
+question five funds could be asked on six screens and answered differently on
+each.
+
+| Concern | File |
+|---|---|
+| **The mapping, the lookup, the precedence** | `ramos/deliverables/classification.py` |
+| The per-security cell, and the aggregate that must not get one | `ramos/api/design.py` — `sector_cell` |
+| The cell that also opens a fund | `ramos/api/funds.py` — `classification_cell`, `_subtitle` |
+| The client workbook's column E | `ramos/pipeline/export.py` — `Holding.sector` |
+
+### The rule that matters here
+
+**One lookup answers for every surface.** The portfolio manager's Holdings
+tab, the Analytics screen, the advisor's model sheet, the fund drill-down and
+its subtitle, the securities list, the security detail, Discovery, the two
+Stats tables, the comparison overlap table and the client Excel workbook all
+ask *what do we call this security?* -- and they now all ask
+`classification_for`. That is the same argument `deliverables/format.py`
+carries for numbers one module over, and it is why this lives beside it rather
+than in `api/`: a second copy in the presentation layer is how a label on a
+screen and the same label on a deliverable come to disagree.
+
+The five, as the product owner supplied them: **EGGY** High Yield Fund,
+**EGGQ** High Growth Equity, **EGGS** Moderate Growth Fund, **NVDY** NVDA
+Option Income ETF, **CLIP** Ultra-Short Treasury ETF.
+
+**These are not sectors, and the override reaches no aggregate.** Nothing here
+is written into `security.sector_canonical`, into the enrichment store, into
+any Bloomberg column or into any vendor-derived field, and nothing claims a
+vendor supplied it. `marketdata/sectors.py` remains the only sector taxonomy.
+The separation is a SIGNATURE rather than a convention: `sector_cell`'s
+`ticker` parameter is optional, and the callers that pass none are exactly the
+aggregates -- the Brinson attribution table and the two sector-breakdown bars,
+whose rows are sectors summed over several holdings. A product label summed as
+an industry is the confusion `classification_cell` was written to prevent, and
+`test_pm_classifications.py` asserts none of the five is a value
+`normalize_sector` recognises.
+
+**Global by ticker, and that too is the signature.** `classification_for`
+takes a ticker and nothing else. A test that passed two model ids and compared
+the answers would pass on an implementation that read the model from a
+`ContextVar`; a function with no parameter for one cannot vary by it.
+
+**It outranks the stored tenant role, and the order is the point.**
+`security_portfolio_role` is tenant-scoped and set by the
+`jobs.portfolio_roles` operator job, so a workspace that never had that job run
+carries nothing and one with an older run carries an older word -- and the
+Analytics screen, which passes those roles, would then print a different name
+for the same fund than the Holdings tab beside it. The stored role keeps its
+place as the FALLBACK, is read and never written, and no production row moved.
+
+**Why configuration and not a row.** A row requires an operator action per
+workspace to become true; a declared mapping is true on deploy. These five are
+the firm's global classification of its own funds, they must read identically
+in every workspace and in every model, and they must be correct on a
+deployment nobody has run a job against. Hence no migration, no schema change,
+no production write -- and a table frozen with `MappingProxyType`, on
+`enrichment/profiles.py`'s own grounds: a module-level dict exported by name is
+writable by anything that imports it, and a classification a request could edit
+is one it could edit for every other reader of that worker.
+
+**Changing the label did not cost the destination.** The firm's word is
+rendered through the branch that has always drawn the fund link, so an
+`/models/{id}/funds/{ticker}` cell still links, still carries the
+visually-hidden `Fund detail for ...` prefix that keeps five identically
+labelled links apart in a screen reader's list, and is still **clickable iff
+resolvable** -- `model_id` is passed only where the destination authorizes.
+A fund the table says nothing about still reads `Fund` and still links, which
+is RC15's behaviour unchanged.
+
+**The workbook says the same word as the screen**, because column E's own
+recorded reason is that it is "what Ramos shows for that security on every
+other screen" -- `_SECTOR_SCHEME` has always declared it Ramos's canonical
+sector rather than GICS. A security the table says nothing about keeps its
+vendor sector exactly as before, and no formula reads that column.
+
+One duplication removed on the way: `design.UNCLASSIFIED_SECTOR` was a second
+spelling of `marketdata.sectors.Sector.UNCLASSIFIED`, and two spellings of one
+sentinel is how two screens come to disagree about whether a security has a
+sector at all. It is derived now.
+
+### What review found, after all of it passed its own tests
+
+**A second sector renderer that was ticker-blind.** `design.sector_word` sits
+beside `sector_cell` and is the primitive for a sector inside a LINK -- and it
+had no `ticker` parameter, so a future per-security caller reaching for it
+would have printed the vendor word for a fund the firm has named, past every
+test here, because none of them would have been looking at it. Unreachable
+today, and fixed structurally rather than with a comment: the parameter has no
+default, so omitting it is a `TypeError` rather than a wrong cell.
+
+**A fund inside another fund.** `funds._constituent_sector` renders a
+constituent's Bloomberg GICS-or-BICS classification, and a fund can be a
+constituent. That cell is a per-security classification like any other and was
+the one display path left unwired. The taxonomy labelling below it is
+untouched -- GICS still wins, BICS is still NAMED when it answers, and
+`Constituent.sector`, the field the look-through actually aggregates, is a
+different field this function does not write.
+
+**An unused resolver, found dead by both reviewers.** A `resolve()` wrapper
+was written to hold the precedence in one place and had zero production call
+sites, because the three callers do not share a second step: `sector_cell` has
+to know WHETHER the override fired, since the firm's word is a chip and a
+sector is plain text; `classification_cell` falls through to a stored tenant
+role this module cannot see; and `pipeline.export` must keep passing the
+literal `Unclassified` into column E, which is what that column has always
+carried. A fourth definition none of them could use is worse than the
+duplication it was added to correct -- the standard `master_readable` was
+removed under one commit earlier -- so it is gone and the reason is recorded
+where the lookup is.
+
+**And the guard against the corruption this design exists to prevent asserted
+a signature rather than the shipped call sites.** It checked that
+`sector_cell`'s `ticker` was optional and called it twice directly, so a
+ticker threaded into the Brinson attribution table would have passed it. The
+test now parses every module that calls `sector_cell` and pins each call site
+by its ENCLOSING FUNCTION and argument count -- a line-numbered pin in this
+codebase already broke once when an unrelated form was added ten lines above
+it. Both halves fail: a per-security cell that stops passing a ticker, and an
+aggregate that starts.
+
+Fourteen mutation proofs, all caught: the plain cell and the holdings cell
+each ceasing to consult the table, the stale role outranking it, a labelled
+fund losing its link, the fund page keeping the stale word, the workbook
+keeping `Unclassified`, a second hard-coded copy in the advisor path, a
+case-sensitive lookup, a writable table, a label that could become a real
+sector, an aggregate handed a ticker, a per-security row that stopped passing
+one, a nested classified fund losing its name, and `sector_word` going
+ticker-blind again.
+
+Testing: `... pytest services/analytics/tests/test_pm_classifications.py -q`
+(~3 s, no DB).
+
 ---
 
 The roadmap is complete through Phase 9, and the cockpit, Stats and the client

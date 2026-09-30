@@ -585,7 +585,7 @@ def _securities_table(rows: list[dict]) -> str:
             f'<td class="tick"><a href="/securities/{ticker}">{ticker}</a></td>'
             f'<td class="name">{esc(s["name"] or d.DASH)}</td>'
             f'<td class="mono" style="color:var(--muted)">{esc(s["asset_type"] or d.DASH)}</td>'
-            f'<td>{d.sector_cell(s["sector"])}</td>'
+            f'<td>{d.sector_cell(s["sector"], ticker)}</td>'
             f'<td class="num" data-sort-value="{s["bars"] or 0}">{d.count(s["bars"])}</td>'
             f'<td class="mono" data-sort-value="{esc(s["first_day"] or "")}">'
             f'{d.day(s["first_day"])}</td>'
@@ -1016,7 +1016,7 @@ def security_detail(ticker: str) -> str:
                 lead=True,
             ),
             d.figure("Type", esc(s["asset_type"] or d.DASH)),
-            d.figure("Sector", d.sector_cell(s["sector"])),
+            d.figure("Sector", d.sector_cell(s["sector"], s["ticker"])),
             d.figure("Basis", d.basis_cell(s["adjustment_basis"])),
             d.figure(
                 "Yield impact",
