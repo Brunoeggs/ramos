@@ -99,12 +99,21 @@ def test_the_advisor_role_holds_exactly_these_and_nothing_else():
 
     Two permissions left, and only one of them existed before: `ANALYTICS_READ`
     moved down to `_MEMBER`, and `MODEL_WORKSPACE` is new and was never held.
+
+    **RC16 Part 2.6 adds one**, and this is the deliberate edit the docstring
+    above asks for. `RISK_PROFILE_USE` gates the stateless risk questionnaire at
+    `/risk-profile` -- eight questions, a score, and a link to an existing model.
+    It is not a widening of the advisor's authority over stored data: the
+    questionnaire persists nothing at all, and its only read is of portfolios
+    `PORTFOLIO_READ` already covered. See `test_risk_profile_boundary.py`, which
+    counts rows either side of a completed questionnaire.
     """
     assert permissions_for(Role.VIEWER) == {
         Permission.PORTFOLIO_READ,
         Permission.REPORT_READ,
         Permission.MONITORING_READ,
         Permission.WORKBOOK_EXPORT,
+        Permission.RISK_PROFILE_USE,
     }
     for forbidden in (
         Permission.PORTFOLIO_WRITE,

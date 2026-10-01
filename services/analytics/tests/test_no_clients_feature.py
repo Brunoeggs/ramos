@@ -41,6 +41,39 @@ CHECK constraints are accepted-but-never-written enum members on tables Alignmen
 and Projection own. None of it is reachable: no route, no query, no UI, no
 permission. The compliance objective is the elimination of the feature, and
 schema that nothing can reach is not a feature.
+
+=============================================================================
+NARROWED IN RC16 PART 2.6, DELIBERATELY AND BY EXACTLY ONE SURFACE.
+=============================================================================
+
+**This guard was narrowed, not defeated.** It now permits one thing it used to
+forbid: a rail entry labelled `New Client` pointing at `/risk-profile`, which is
+the entry point to a stateless risk questionnaire. Everything else it forbade,
+it still forbids, and the narrowing is written as an allow-list of one rather
+than as a hole: `PERMITTED_ENTRY` names the single label and the single href,
+and any OTHER client-ish label or href still fails.
+
+The distinction that makes this admissible is not the wording. It is that the
+new surface has no client in it. It collects no name, no date of birth, no SSN,
+no address, no contact detail and no financial detail; it writes no row to any
+table; it creates no record, no profile and no relationship; and it reads the
+dormant `client` and `household` tables not at all. It asks eight scored
+questions from `RCG-2026001`, adds them up with the engine Phase 5 already owns,
+and names the model whose band the total falls in. Closing the tab ends it.
+
+So the thing the removal was for -- a client-management feature, with records
+about people -- is still absent, and is still asserted absent below. What exists
+now is a calculator that happens to be the first thing an advisor opens when a
+prospective client is sitting with them, which is why the product owner's own
+word for it is the one on the rail.
+
+`test_risk_profile_boundary.py` carries the affirmative half: that the
+questionnaire persists nothing, collects no identifier, and cannot suggest a
+model outside the five score bands. A narrowing with no affirmative contract
+beside it would be a hole with a comment on it.
+
+**This file does not make any claim about regulatory approval.** It records what
+the software does and does not do.
 """
 
 from __future__ import annotations
@@ -79,13 +112,36 @@ FORBIDDEN_UI = [
     "add client",
     "create client",
     "edit client",
-    "new client",
     "delete client",
     "client record",
     "client profile",
     "client portfolio",
     "manage clients",
     "household",
+]
+
+#: The ONE client-worded surface this guard now permits: the rail entry to the
+#: stateless risk questionnaire. See the module docstring for why.
+#:
+#: Written as a label/href pair rather than as a bare string so the permission is
+#: specific to the entry point. `New Client` is allowed where it links to
+#: `/risk-profile` and nowhere else -- a second row carrying the same words, or
+#: this row repointed at a client-management path, both still fail.
+PERMITTED_ENTRY_LABEL = "New Client"
+PERMITTED_ENTRY_HREF = "/risk-profile"
+
+#: The phrase that used to be in FORBIDDEN_UI above. It is still swept for, but
+#: as "appears only inside the permitted rail link" rather than "never appears".
+PERMITTED_ENTRY_PHRASE = PERMITTED_ENTRY_LABEL.lower()
+
+#: Every screen both string sweeps cover. ONE list, so the permitted-phrase
+#: sweep cannot drift narrower than the general one -- which is exactly what
+#: happened when they were written separately.
+SWEPT_SCREENS = [
+    "/", "/models", "/discovery", "/reports", "/platform",
+    "/platform/overview", "/settings", "/activity", "/portfolios",
+    "/data-spine", "/analytics", "/benchmarks", "/risk", "/alignment",
+    "/scenarios", "/monitoring", "/transition", "/projection", "/strategies",
 ]
 
 
@@ -145,14 +201,48 @@ def test_the_investor_questionnaire_is_still_gated_by_the_renamed_permission():
 
 def test_the_navigation_has_no_clients_row():
     """Not hidden with CSS, not conditioned on a role: absent from the model the
-    rail is built from, so no branch of the renderer can emit it."""
-    keys = [item.key for group in d.SECTIONS for item in group.items]
-    hrefs = [item.href for group in d.SECTIONS for item in group.items]
-    labels = [item.label.lower() for group in d.SECTIONS for item in group.items]
+    rail is built from, so no branch of the renderer can emit it.
+
+    **Narrowed in RC16 Part 2.6 to permit exactly one entry**, and the narrowing
+    is an allow-list rather than a relaxed pattern: the href test is unchanged
+    and still admits no client-worded path, while the label test now permits the
+    single pair `New Client` -> `/risk-profile` and nothing else. A `Clients`
+    row, a `Client profiles` row, or a `New Client` row pointing anywhere else
+    all still fail here.
+    """
+    items = [item for group in d.SECTIONS for item in group.items]
+    keys = [item.key for item in items]
+    hrefs = [item.href for item in items]
 
     assert "clients" not in keys and "accounts" not in keys, keys
+    # The href rule did not move. `/risk-profile` carries no client in its path,
+    # which is the point: there is no client object for a URL to name.
     assert not [h for h in hrefs if "client" in h or h == "/accounts"], hrefs
-    assert not [l for l in labels if "client" in l or "household" in l], labels
+
+    permitted = (PERMITTED_ENTRY_LABEL, PERMITTED_ENTRY_HREF)
+    offenders = [
+        f"{item.label} -> {item.href}"
+        for item in items
+        if ("client" in item.label.lower() or "household" in item.label.lower())
+        and (item.label, item.href) != permitted
+    ]
+    assert not offenders, f"an unpermitted client-worded nav row: {offenders}"
+
+
+def test_the_permitted_entry_is_present_and_points_at_the_questionnaire():
+    """The allow-list above is an exception for something that must exist.
+
+    Asserted positively so the exception cannot quietly become dead permission:
+    if the rail entry is removed or repointed, this fails and whoever did it is
+    told the guard was narrowed on purpose for a surface that is now gone.
+    """
+    items = [item for group in d.SECTIONS for item in group.items]
+    matching = [i for i in items if i.label == PERMITTED_ENTRY_LABEL]
+    assert len(matching) == 1, f"expected exactly one {PERMITTED_ENTRY_LABEL} row"
+    assert matching[0].href == PERMITTED_ENTRY_HREF
+    # It is gated, and on the questionnaire's own permission rather than on
+    # anything named for a client.
+    assert matching[0].needs == Permission.RISK_PROFILE_USE.value
 
 
 def test_the_planned_screen_machinery_is_gone_from_sections():
@@ -304,14 +394,8 @@ def test_no_screen_renders_client_management_language(client):
     legitimately called "the client workbook" throughout this product and is a
     different feature entirely.
     """
-    screens = [
-        "/", "/models", "/discovery", "/reports", "/platform",
-        "/platform/overview", "/settings", "/activity", "/portfolios",
-        "/data-spine", "/analytics", "/benchmarks", "/risk", "/alignment",
-        "/scenarios", "/monitoring", "/transition", "/projection", "/strategies",
-    ]
     offenders = []
-    for path in screens:
+    for path in SWEPT_SCREENS:
         resp = client.get(path)
         if resp.status_code != 200:
             continue
@@ -320,6 +404,54 @@ def test_no_screen_renders_client_management_language(client):
             if phrase in lowered:
                 offenders.append(f"{path}: {phrase!r}")
     assert not offenders, f"client-management language on live screens: {offenders}"
+
+
+@needs_db
+def test_the_permitted_phrase_appears_only_inside_its_own_rail_link(client):
+    """`new client` left FORBIDDEN_UI, so it is swept for separately and harder.
+
+    The rail is on every screen, so the phrase legitimately appears on all of
+    them -- but only ever as the text of the link to `/risk-profile`. This strips
+    that link and then requires the phrase to be gone. A screen that grew a
+    "Create new client" button, or a heading calling the questionnaire a client
+    record, fails here even though the words are the permitted ones.
+    """
+    link = re.compile(
+        r'<a[^>]+href="' + re.escape(PERMITTED_ENTRY_HREF) + r'"[^>]*>.*?</a>',
+        re.IGNORECASE | re.DOTALL,
+    )
+    # **The SAME screens the general sweep covers, plus the questionnaire's own
+    # two surfaces.** The first version of this test checked six, which quietly
+    # narrowed the phrase from "forbidden on nineteen screens" to "checked on
+    # six" -- and left `/risk-profile`, the surface most likely to grow a
+    # "Create new client" button, unchecked entirely.
+    screens = SWEPT_SCREENS + ["/risk-profile"]
+    offenders = []
+    for path in screens:
+        resp = client.get(path)
+        if resp.status_code != 200:
+            continue
+        without_the_link = link.sub(" ", resp.text).lower()
+        if PERMITTED_ENTRY_PHRASE in without_the_link:
+            offenders.append(path)
+
+    # And the result page, which is only reachable through a POST.
+    from ramos.alignment import rcgquestions as rq
+    from tests.authenticated import csrf
+
+    data = {q.id: q.options[0].id for q in rq.QUESTIONS}
+    data["step"] = str(len(rq.QUESTIONS))
+    data["action"] = "continue"
+    data["csrf_token"] = csrf(client)
+    result = client.post("/risk-profile", data=data)
+    if result.status_code == 200:
+        without_the_link = link.sub(" ", result.text).lower()
+        if PERMITTED_ENTRY_PHRASE in without_the_link:
+            offenders.append("/risk-profile (result)")
+
+    assert not offenders, (
+        f"{PERMITTED_ENTRY_PHRASE!r} outside its own rail link on: {offenders}"
+    )
 
 
 @needs_db

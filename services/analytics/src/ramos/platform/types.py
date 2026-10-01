@@ -145,6 +145,20 @@ class Permission(str, Enum):
     #: because it is the one route whose rendering differs by role: the cockpit
     #: for a manager, the read-only model sheet for an advisor.
     MODEL_WORKSPACE = "model.workspace"
+    #: Use the stateless RCG risk-profile questionnaire (`/risk-profile`).
+    #:
+    #: **Named for the tool, not for a client, because there is no client.** The
+    #: questionnaire collects no identifier, stores nothing and creates no
+    #: record; it scores eight answers and names the model whose band the score
+    #: falls in. A `CLIENT_*` permission would both misdescribe it and reopen the
+    #: naming the Clients removal closed.
+    #:
+    #: It is a `use` rather than a `read` or a `write`. Nothing is read that the
+    #: holder could not already read -- the model resolver's one query is
+    #: `PORTFOLIO_READ` territory, which a viewer holds -- and nothing is
+    #: written at all. What this grants is reaching the tool, which is why it can
+    #: sit in `_VIEWER` without widening anybody's authority over stored data.
+    RISK_PROFILE_USE = "riskprofile.use"
     MONITORING_READ = "monitoring.read"
     MONITORING_WRITE = "monitoring.write"
     TRANSITION_WRITE = "transition.write"
@@ -207,6 +221,16 @@ _VIEWER: frozenset[Permission] = frozenset(
         Permission.REPORT_READ,
         Permission.MONITORING_READ,
         Permission.WORKBOOK_EXPORT,
+        # The stateless risk-profile questionnaire. An advisor sitting with a
+        # prospective client is exactly who this tool is for, so the grant goes
+        # here and every higher role inherits it -- the roles are nested
+        # supersets, so there is no way to give it to an advisor alone, and no
+        # reason to want one.
+        #
+        # It widens nothing about stored data: the questionnaire writes nothing,
+        # and its only read is of portfolios a viewer already holds
+        # `PORTFOLIO_READ` for.
+        Permission.RISK_PROFILE_USE,
     }
 )
 

@@ -285,6 +285,20 @@ SECTIONS: tuple[NavGroup, ...] = (
         "",
         (
             NavItem("models", "Models", "/models", "layers"),
+            # The product owner's own label, kept rather than softened into a
+            # synonym. It is the advisor's entry point to the stateless RCG risk
+            # questionnaire -- NOT a client list, a client record or any part of
+            # the Clients feature that was removed for compliance. It creates
+            # nothing and stores nothing; `test_no_clients_feature.py` was
+            # narrowed to permit exactly this one label at exactly this one href
+            # and still refuses every other client-management surface.
+            NavItem(
+                "risk-profile",
+                "New Client",
+                "/risk-profile",
+                "compass",
+                needs="riskprofile.use",
+            ),
             NavItem("discovery", "Discovery", "/discovery", "search"),
             NavItem("reports", "Reports", "/reports", "doc"),
         ),

@@ -5760,6 +5760,215 @@ Testing: `... pytest services/analytics/tests/test_chart_touch.py -q` (~5 s, no
 DB, needs `node` for eleven of fourteen),
 `... test_chart_interaction.py -q` (~25 s; the pure half needs no DB).
 
+## A questionnaire that remembers nothing (RC16 Part 2.6)
+
+Not a phase. **No engine, formula, hash, window, convention or methodology
+moved**, migration head stays at **018**, and no screen was redesigned. It adds
+one advisor tool: eight questions from the firm's own risk-score document, a
+total, and the RCG model whose band that total falls in — with a link to that
+model's existing screen.
+
+| Concern | File |
+|---|---|
+| **The instrument**: eight questions, their exact wording, the closed universe | `ramos/alignment/rcgquestions.py` |
+| Score, then find the model. One SELECT, no writes | `ramos/pipeline/riskprofile.py` |
+| The screen: one question at a time, no JavaScript | `ramos/api/riskprofile.py` |
+| The permission | `platform/types.py` — `RISK_PROFILE_USE` |
+| The rail entry | `design.py` — `NavItem("risk-profile", "New Client", …)` |
+
+### It stores nothing, and that is the product rather than an omission
+
+There is no client record, no name, no date of birth, no SSN, no address, no
+contact detail and no financial figure. There is no saved assessment, no
+history, no draft and no amendment. **There is no migration**, because there is
+nothing to store: the feature issues one `SELECT` and returns a frozen value.
+
+That is asserted rather than asserted-about. `test_risk_profile_boundary.py`
+completes a real questionnaire through the real route and compares
+**tenant-scoped** row counts across ten tables either side — once, and then ten
+times in a loop, because once could be a transaction that happened to roll back.
+Scoped deliberately: an unscoped count of a FORCE-RLS table is not a
+measurement, which this file has recorded twice already.
+
+**The last persistence channel was the browser's own cache.** Steps 2-8 carry
+the earlier answers in hidden fields, so a cached page is somebody's
+questionnaire reachable with the Back button on a shared advisor machine long
+after the tab closed. `Cache-Control: no-store` closes it; without that header
+the module's claim was true server-side and false where it mattered.
+
+**The answers travel in a POST body, and that is a privacy decision rather than
+a style one.** A query string is written to access logs, and a log containing
+somebody's eight answers is the persistence this feature exists not to have.
+For the same reason there is no redirect-after-post — this application's usual
+pattern — because a redirect would have to carry the answers in the URL to
+survive. The cost, stated: a reload on the result page re-posts. It is
+idempotent, so the worst case is the same answer rendered twice.
+
+### The scorer already existed and was never called
+
+`modelscale.py` has carried this instrument since the 8-32 work: `QUESTION_COUNT
+= 8`, `RESPONSE_MIN/MAX = 1/4`, `QUESTIONNAIRE_VERSION = "rcg-base/1.0.0"`, the
+eight `DIMENSIONS`, `questionnaire_score`, `model_for_questionnaire` and the five
+`MODELS` rows. What it deliberately did not carry is the option *text* — its own
+comment says the texts are "the questionnaire's, not Ramos's". **This release is
+the first caller of a scorer that was written and then left unused.**
+
+So there is one scorer and one band table. `test_risk_profile.py` asserts that
+structurally: it parses the three new modules and fails on any integer literal
+that is a band boundary. The first version of that guard swept raw text and
+failed on `Reaction to Market Decline (20%)` — an option's own wording, which is
+the one place those numbers legitimately appear. **A number inside a string
+literal is a label; a number in an expression is a rule**, and only the second is
+a second band table. `8` is excluded from the set with its reason written down:
+the eighth question is numbered 8.
+
+**Points come from an option's ORDER, not from a number typed beside it.** Every
+question lists its answers least-to-most tolerant and scores them 1 to 4 in that
+order, so `enumerate(start=1)` makes a transposed pair impossible to express —
+where a hand-written `("growth", 2)` would be wrong and would look fine.
+`_validate_instrument` runs at import and checks the shape against `modelscale`'s
+own constants, including that the extremes reproduce 8 and 32 *through the real
+scorer*.
+
+### The browser submits answers; it does not submit a score
+
+`_answers` builds its dictionary by walking the questionnaire's own question
+ids. A field named `score`, `model` or `total` is not ignored by a check that
+could be forgotten — **it is never looked at**. A test posts eight answers worth
+8 points alongside `score=32` and `model=MODEL 5` and requires the page to read
+`8 / 32` and `MODEL 1`.
+
+An unanswered question stays unanswered: no default, no middle option, no zero.
+An invalid option id is refused *at the step it was given*, not eight steps
+later — the first version counted a bogus value as "answered", so the progress
+line counted it and the refusal arrived at the end of the walk.
+
+### A name is read here, and it is not the thing RC15 deleted
+
+RC15 removed `model_for_name` under "a name is not a risk assessment", and
+`test_risk_range.py` asserts no path reads a portfolio's name to reach a score.
+This resolver reads names, so the distinction is stated rather than left to be
+tripped over.
+
+What RC15 deleted turned a name into **a figure about a book**: a portfolio
+called "Model 3" was given the score 19, an assertion about its risk nobody
+measured. This goes the other way and carries no figure. The score is final
+before any name is looked at; the name only picks which row to LINK to. A wrong
+match sends an advisor to the wrong screen, where every number is still that
+portfolio's own — it cannot mislabel a portfolio's risk, because nothing is
+written and no score is attached to anything.
+
+A test pins the exception shut: `modelscale`, `modelrisk` and `pipeline/modelrisk`
+may not import the matcher. Without it the tombstone could be bypassed by a
+function the old guard does not know the name of.
+
+**Matching is equality against a listed spelling, never a substring.**
+`"MODEL 3" in name` is true of `MODEL 3-ALT`, `MODEL 30` and `COPY OF MODEL 3`,
+and the first is a different portfolio with a different risk profile that this
+questionnaire is forbidden to suggest. Two spellings are accepted because both
+workspaces use them — `MODEL 3` and `RCG MODEL 3` — and punctuation is
+deliberately not normalised away, which is what keeps the hyphen in `MODEL 3-ALT`
+load-bearing.
+
+**Resolution fails closed in both directions.** No match and several matches are
+both refusals, with the count carried so the screen can tell a missing model from
+a misconfigured workspace — different problems for different people, and a single
+"unavailable" would send both to the wrong one. Drafts and archived models are
+excluded in SQL, and the tenant boundary is inherited from the row-level policy
+via `list_portfolios` rather than re-remembered here.
+
+**The suggestable universe is closed structurally.** `SUGGESTABLE` *is*
+`modelscale.MODELS`, which has five rows, so there is no INCOME member and no ALT
+member to return. The income overlay is out of scope for this release; both would
+have to be added on purpose rather than slipping through a match.
+
+### The compliance guard was narrowed by exactly one surface
+
+`test_no_clients_feature.py` records a removal made **for compliance** and
+forbade the string "new client" outright. The product owner's label is that
+string, so the guard was narrowed — as an allow-list of one `(label, href)` pair,
+not a relaxed pattern. A `Clients` row, a `Client profiles` row, or a `New Client`
+row pointing anywhere else all still fail, and
+`test_the_permitted_entry_is_present_and_points_at_the_questionnaire` stops the
+exception becoming dead permission.
+
+The distinction that makes it admissible is not the wording. It is that the
+permitted surface has no client in it: nothing identifying is collected, nothing
+is written, and the dormant `client` and `household` tables are not read at all.
+
+**Two guards were weaker than their own docstrings and were corrected.** The
+permitted-phrase sweep covered six screens where the general sweep covers
+nineteen — which quietly turned "forbidden everywhere" into "checked in a few
+places", and left `/risk-profile` itself, the surface most likely to grow a
+"Create new client" button, unchecked. Both sweeps now read one list. And the
+no-PII field guard matched `<input ... type="...">` with a regex, so
+`<input name="client_name">` — no type, defaults to text — sailed past it, as did
+`<select>` and any reordered attribute pair. It parses the markup now, and
+`test_that_field_guard_can_actually_see_a_client_name_box` fires it at all four
+shapes.
+
+### One permission, and it is not a write
+
+`RISK_PROFILE_USE` is granted to `_VIEWER` — the advisor is who the tool is for
+— and every higher role inherits it, because the roles are nested supersets.
+It widens nothing about stored data: the questionnaire writes nothing, and its
+only read is of portfolios a viewer already held `PORTFOLIO_READ` for.
+`test_firm_roles.py` pins the advisor's set and was edited deliberately, which is
+what its own docstring asks for.
+
+### Accessibility, and two defects worth naming
+
+The screen ships **no JavaScript at all**: the guided walk is server-rendered
+POSTs, which is also what makes it work with scripting off. Questions are real
+`<fieldset>`/`<legend>` groups of real radios, reusing the `.qset` / `.qopt`
+vocabulary the Phase 5 questionnaire already defined.
+
+**Enter went backwards.** Implicit submission fires a form's *first* submit
+button, and Back was first in the DOM — so a keyboard user who arrowed to an
+answer and pressed Enter, the ordinary way to confirm, went back a step and lost
+the answer they had just given, on every step but the first. Continue is first in
+the DOM now and `.rp-back { order: -1 }` restores the visual order; changing only
+the CSS would have left the DOM deciding the default.
+
+**Back was blocked by the answer it was trying to escape.** The radios are
+`required`, so without `formnovalidate` the browser refused to submit Back until
+the current question was answered — trapping a reader who stepped forward by
+mistake.
+
+Smaller, and each a case of the visible state and the spoken state disagreeing:
+the progress pips derived "done" from the step number, so stepping back from 5 to
+3 announced two answered questions as unanswered while the count said otherwise
+— they read off the answers now. Every step is a fresh document with focus at the
+top, so each carries its own `<title>` rather than eight identical ones. And the
+validation refusal is focused on load, because `role="alert"` on content that is
+already present when a document loads is announced inconsistently or not at all.
+
+### What it does not claim
+
+The result says *suggested alignment* and *score-based*, and repeats the source
+document's own caveat that the score is a foundational guide with final
+alignment resting on the client's complete financial profile. Nothing here
+claims the software is compliance-approved, and nothing here is a final
+investment determination.
+
+Testing: `... pytest services/analytics/tests/test_risk_profile.py -q` (~3 s, no
+DB), `... test_risk_profile_api.py tests/test_risk_profile_boundary.py -q`
+(~90 s, needs DB), `... test_no_clients_feature.py -q` (~20 s, needs DB).
+
+### One thing this pass measured and did not fix
+
+**The complete `services/analytics` suite now takes over thirty minutes.** Two
+runs during this pass were stopped by a thirty-minute ceiling, one of them at
+98%. That is a fact about the suite rather than about this feature, and it was
+deliberately not addressed here: no `pytest-xdist`, no fixture rewrite, no
+concurrency change, no unrelated test touched. Its execution architecture
+deserves a pass of its own.
+
+Worth knowing before that pass starts: the development database has accumulated
+**14,230 tenants**, nearly all of them per-test workspaces from earlier modules,
+and every tenant-scoped query walks policies over that. Whether that is the
+cause or a symptom is exactly what the investigation would establish.
+
 ---
 
 The roadmap is complete through Phase 9, and the cockpit, Stats and the client

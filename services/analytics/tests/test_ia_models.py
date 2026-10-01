@@ -156,17 +156,34 @@ def active_model(client, securities):
 # ==================================================== the global navigation
 
 
-def test_the_root_navigation_is_three_destinations_and_a_platform_row():
+def test_the_root_navigation_is_four_destinations_and_a_platform_row():
     """The whole point of the phase, asserted as a list.
 
     Twenty-two root destinations became five, and five became four when Clients
-    was removed. Still an equality rather than a subset: if a later change adds a
-    fifth without a decision, this fails rather than the navigation quietly
+    was removed. Still an equality rather than a subset: if a later change adds
+    one without a decision, this fails rather than the navigation quietly
     growing back into what it was -- and that is exactly how a Clients row would
     return.
+
+    **RC16 Part 2.6 adds `risk-profile`, and this test is why that was a
+    decision rather than an accident.** It fired, by name, on exactly the
+    scenario the paragraph above describes, and the row was examined before the
+    list was edited.
+
+    It is not the Clients row returning. `/risk-profile` is a stateless
+    questionnaire: eight scored questions, a model suggestion, and a link to an
+    existing model. It holds no client record, collects no identifier and writes
+    nothing -- `test_no_clients_feature.py` still refuses every client-management
+    route, permission and screen, and `test_risk_profile_boundary.py` counts
+    database rows either side of a completed questionnaire to prove the second
+    half.
     """
     keys = [item.key for group in d.SECTIONS for item in group.items]
-    assert keys == ["models", "discovery", "reports", "platform"], keys
+    assert keys == ["models", "risk-profile", "discovery", "reports", "platform"], keys
+
+    # And the row that was added is the questionnaire, not a client list.
+    hrefs = {item.key: item.href for group in d.SECTIONS for item in group.items}
+    assert hrefs["risk-profile"] == "/risk-profile"
 
 
 def test_no_analytical_screen_is_reachable_from_the_root_navigation():

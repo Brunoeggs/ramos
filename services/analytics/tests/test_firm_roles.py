@@ -174,7 +174,34 @@ def test_the_only_write_an_advisor_shares_is_the_workbook_export() -> None:
         P.REPORT_READ,
         P.MONITORING_READ,
     }
-    assert held(ADVISOR) == reads | {P.WORKBOOK_EXPORT}
+    # `RISK_PROFILE_USE` arrived in RC16 Part 2.6 and is a deliberate edit to
+    # this list, which is what the docstring above asks for. It is NOT a write
+    # and does not make the test's own title false: the stateless RCG risk
+    # questionnaire at `/risk-profile` persists nothing anywhere -- no client, no
+    # answers, no score -- so an advisor holding it gains no authority over
+    # stored data. Its only read is of portfolios, which `PORTFOLIO_READ`
+    # already allowed. See `test_risk_profile_boundary.py`, which counts rows
+    # either side of a completed questionnaire.
+    assert held(ADVISOR) == reads | {P.WORKBOOK_EXPORT, P.RISK_PROFILE_USE}
+
+
+def test_the_questionnaire_permission_grants_no_write() -> None:
+    """Named separately so the claim in the comment above is checked, not asserted.
+
+    An advisor holds the questionnaire and still holds nothing that writes a
+    portfolio, a version, a position or an investor profile.
+    """
+    advisor = held(ADVISOR)
+    assert P.RISK_PROFILE_USE in advisor
+    for write in (
+        P.PORTFOLIO_WRITE,
+        P.INVESTOR_PROFILE_WRITE,
+        P.SNAPSHOT_CREATE,
+        P.REPORT_GENERATE,
+        P.MONITORING_WRITE,
+        P.TRANSITION_WRITE,
+    ):
+        assert write not in advisor, f"an advisor gained {write.name}"
 
 
 # ------------------------------------------------ the two limits, pinned as such

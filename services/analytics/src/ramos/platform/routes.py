@@ -146,6 +146,14 @@ ACCESS: Mapping[tuple[str, str], RouteAccess] = MappingProxyType(
         # independently, which is why the hub itself needs no permission beyond
         # being signed in.
         ("GET", "/models"): _perm(P.PORTFOLIO_READ),
+        # The stateless RCG risk questionnaire. Two routes and no third: there is
+        # no `/risk-profile/{id}` because the questionnaire produces no object to
+        # have an id. The POST carries the answers rather than the GET for a
+        # reason that is about privacy rather than style -- a query string is
+        # written to access logs, and answers in a log are the persistence this
+        # feature exists not to have.
+        ("GET", "/risk-profile"): _perm(P.RISK_PROFILE_USE),
+        ("POST", "/risk-profile"): _perm(P.RISK_PROFILE_USE, csrf=True),
         ("GET", "/discovery"): _auth("Searches market data, which belongs to no tenant."),
         ("GET", "/platform"): _auth("A menu. Every destination on it is gated on its own."),
         ("GET", "/platform/overview"): _perm(

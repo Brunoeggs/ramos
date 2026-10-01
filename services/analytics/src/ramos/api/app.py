@@ -74,6 +74,7 @@ from ramos.api.analytics import router as analytics_screen  # noqa: E402
 from ramos.api.comparison import router as comparison_screen  # noqa: E402
 from ramos.api.risk import router as risk_screen  # noqa: E402
 from ramos.api.alignment import router as alignment_screen  # noqa: E402
+from ramos.api.riskprofile import router as risk_profile_screen  # noqa: E402
 from ramos.api.portfolios import router as portfolio_api  # noqa: E402
 from ramos.api.scenarios import router as scenarios_screen  # noqa: E402
 from ramos.api.activity import router as activity_screen  # noqa: E402
@@ -104,6 +105,7 @@ app.include_router(analytics_screen)
 app.include_router(comparison_screen)
 app.include_router(risk_screen)
 app.include_router(alignment_screen)
+app.include_router(risk_profile_screen)
 app.include_router(scenarios_screen)
 app.include_router(reports_screen)
 app.include_router(monitoring_screen)
