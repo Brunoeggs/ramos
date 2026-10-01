@@ -720,6 +720,27 @@ th[data-sort][aria-sort="descending"] .sort-mark { transform: rotate(180deg); }
   white-space: nowrap;
 }
 
+/* A CHIP THAT IS A LINK HAS TO LOOK LIKE ONE, and until RC16 Part 2.6.1 it
+   did not have to. Every chip carrying a product label used to be a link, so
+   the column was uniform and the hairline underline inherited from `a` was
+   never the only thing distinguishing two cells. Eligibility is structural
+   now, so the SAME WORDS are a link on one row and plain text on the next --
+   and `.tag`'s own `color` beats the element rule on `a`, which left that
+   30%-opacity hairline as the single cue. Colour alone would not have been
+   enough either; here there was not even a colour difference.
+
+   An underline at full strength in the text's own colour, rather than
+   recolouring the chip: the muted tone is what keeps eight of these down one
+   column from reading as a stack of controls, which is the note above, and
+   that reasoning did not stop being true. Screen-reader users were never
+   affected -- the link role and the `Fund detail for TICKER:` prefix always
+   distinguished them. This is for everybody reading the column by eye. */
+a.tag {
+  text-decoration-color: currentColor;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 2px;
+}
+
 .tag.exception, .tag.unknown {
   display: inline-block;
   padding: 1px 5px;

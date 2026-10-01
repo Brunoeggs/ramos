@@ -43,7 +43,7 @@ from ramos.api import workspace
 from ramos.api.design import esc, icon
 from ramos.db import portfolios as store
 from ramos.pipeline.analytics import analyze_version, result_payload
-from ramos.pipeline.funds import fund_roles_for
+from ramos.pipeline.funds import fund_identities_for, fund_roles_for
 
 log = logging.getLogger(__name__)
 
@@ -751,7 +751,10 @@ def _concentration(result: AnalyticsResult) -> str:
 
 
 def _classification(
-    holding: Any, roles: Mapping[str, str] | None, model_id: str
+    holding: Any,
+    roles: Mapping[str, str] | None,
+    model_id: str,
+    fund_identities: frozenset[str] = frozenset(),
 ) -> str:
     """One holding's classification cell.
 
@@ -767,6 +770,11 @@ def _classification(
         sector=holding.sector,
         model_id=model_id or None,
         asset_type=holding.asset_type,
+        # The structural half `asset_type` cannot supply. Without it a
+        # security no vendor typed -- the firm's own EGG* funds -- would
+        # lose the link it has today, because the product LABEL beside it
+        # no longer grants one. Evidence rather than a name.
+        is_fund=str(holding.ticker).upper() in fund_identities,
     )
 
 
@@ -775,6 +783,7 @@ def _holdings(
     *,
     roles: Mapping[str, str] | None = None,
     model_id: str = "",
+    fund_identities: frozenset[str] = frozenset(),
 ) -> str:
     """The holdings table, with the firm's own classification where it has one.
 
@@ -831,7 +840,7 @@ def _holdings(
             "<tr>"
             f'<td class="tick">{esc(h.ticker)}</td>'
             f'<td class="name">{esc(h.name or "")}</td>'
-            f"<td>{_classification(h, roles, model_id)}</td>"
+            f"<td>{_classification(h, roles, model_id, fund_identities)}</td>"
             f'<td class="num">{d.pct(h.target_weight)}</td>'
             f'<td class="num">{d.pct(h.final_weight)}</td>'
             + drift_cell
@@ -1125,6 +1134,19 @@ def analytics_screen(
             except Exception as exc:  # noqa: BLE001 - one column, never the page
                 log.warning("analytics: portfolio roles unavailable: %s", exc)
                 roles = {}
+            # WHICH SECURITIES ARE STRUCTURALLY FUNDS, in one more query
+            # for the whole table. Separate from `roles` above because
+            # they answer different questions: that one is the word the
+            # firm shows, this one is whether Ramos holds a composition
+            # to open. Conflating them is what made a product label
+            # decide navigation. `fund_identities_for` swallows its own
+            # failure and returns an empty set, and the read inside it runs
+            # in a savepoint -- so a fault here cannot abort the transaction
+            # this `with` block goes on to use. That is why no second handler
+            # sits around this call.
+            fund_identities = fund_identities_for(
+                conn, [h.ticker for h in result.holdings]
+            )
     except Exception as exc:  # the store is unreachable, or the driver is absent
         if _is_database_failure(exc):
             return d.database_down(
@@ -1139,6 +1161,7 @@ def analytics_screen(
         portfolios=portfolios,
         chosen=chosen,
         roles=roles,
+        fund_identities=fund_identities,
         offers=offers,
         frame=frame,
     )
@@ -1200,6 +1223,7 @@ def _render(
     portfolios: list[dict],
     chosen: str,
     roles: Mapping[str, str] | None = None,
+    fund_identities: frozenset[str] = frozenset(),
     offers: tuple[Any, ...] = (),
     frame: Any = None,
 ) -> str:
@@ -1259,7 +1283,7 @@ def _render(
         body += _diagnostics(result)
         body += _exposure(result)
         body += _concentration(result)
-        body += _holdings(result, roles=roles, model_id=linkable)
+        body += _holdings(result, roles=roles, model_id=linkable, fund_identities=fund_identities)
         body += _methodology(result)
         return d.page(
             body,
@@ -1304,7 +1328,7 @@ def _render(
     body += _contribution(result)
     body += _exposure(result)
     body += _concentration(result)
-    body += _holdings(result, roles=roles, model_id=linkable)
+    body += _holdings(result, roles=roles, model_id=linkable, fund_identities=fund_identities)
     body += _diagnostics(result)
     body += _methodology(result)
 

@@ -5969,6 +5969,155 @@ Worth knowing before that pass starts: the development database has accumulated
 and every tenant-scoped query walks policies over that. Whether that is the
 cause or a symptom is exactly what the investigation would establish.
 
+## A label is not evidence (RC16 Part 2.6.1)
+
+Not a phase, and smaller than one. **No engine, formula, hash, window,
+convention or methodology moved**, migration head stays at **018**, no route
+and no permission changed, and nothing was written to production. It restores
+one thing an advisor had lost: the way into a fund's composition.
+
+| Concern | File |
+|---|---|
+| **The one structural fund test** | `ramos/pipeline/funds.py` -- `fund_identities_for` |
+| What "has a composition" means, in one query | `ramos/db/funds.py` -- `tickers_with_composition` |
+| Eligibility, above every branch | `ramos/api/funds.py` -- `classification_cell` |
+| The four tables that ask | `api/views.py` - `api/analytics.py` - `api/advisor.py` - `advisor/modelsheet.py` |
+
+### Two eligibility tests for one question
+
+Reported from production: in the portfolio manager's tables EGGY and EGGQ were
+links into their composition, and on the advisor's model sheet the same two
+rows were flat text. Same workspace, same model, same securities, same
+renderer.
+
+They were not asking the same question. `api/views.py` and `api/analytics.py`
+passed a model id for any security held on the current version, so
+`classification_cell` reached its *role* branch -- which tested only whether a
+model id had been supplied -- and drew a link. `api/advisor.py` passed a model
+id only for `etf.is_confirmed_fund`, which is `asset_type IN ('etf','fund')`.
+
+The firm's own funds are `asset_type='other'` with `issue_type IS NULL`:
+nothing authoritative ever typed them, which is the exact signature migration
+016 exists to stop fabricating. So the manager's surfaces linked them
+**because somebody had named them** and the advisor's refused them **because
+no vendor had typed them**, and neither surface was asking whether Ramos holds
+a composition to open.
+
+**The recent classification work is what made the two diverge in production
+rather than in theory.** Before it, `role` was `None` on both manager tables,
+so both fell through to the same `is_confirmed_fund` branch and both rendered
+EGGY as flat text -- wrong, and wrong identically.
+`classification.classification_for` then began naming five securities
+unconditionally, which switched the manager's surfaces onto the role branch
+and left the advisor's where it was. The labels are right and are unchanged;
+what was wrong is that a label had become load-bearing for navigation.
+
+### A display label is never eligibility
+
+`opens = model_id is not None and (is_fund or is_confirmed_fund(asset_type))`,
+computed once above all four branches. `role` now decides which WORD the cell
+shows and nothing else.
+
+Eligibility is the union of two facts that are **both about the security**: a
+vendor typed it as a fund -- SPY, NVDY, CLIP, and what has always been enough
+-- or Ramos has stored a composition for it, which is what the firm's own
+funds have and the only evidence available for a security no vendor typed.
+Either is sufficient and neither is a word a person chose. An ordinary equity
+has neither, which is what stops the fix making every row a link.
+
+**A union rather than a replacement, and that is load-bearing.** CLIP is
+`asset_type='etf'` with no Bloomberg composition stored; narrowing eligibility
+to "a composition exists" would have fixed EGGY by breaking CLIP.
+
+**A fund profile alone is deliberately not evidence.** `security_fund_profile`
+can carry an expense ratio and an inception date for a security whose
+composition query returned nothing, and the question the drill-down exists to
+answer is whether there is a composition to open. Widening the predicate to
+the profile would offer a link on the strength of a fee.
+
+**No ticker appears anywhere in it.** The rule is two structural facts, so it
+covers the next fund the firm adds without an edit, and a mutation that
+hardcodes the two reported tickers is caught.
+
+### What did not change
+
+**No permission.** The destination already carried `PORTFOLIO_READ`, which a
+VIEWER already held -- the route was never the problem, the presentation layer
+was. `classification_cell` offers navigation and authorizes nothing:
+`pipeline.funds.fund_detail` re-checks the portfolio, the current version and
+the holding on every request, so a forged URL answers the same 404 it always
+did.
+
+**Not the GICS column's meaning.** The advisor sheet's heading still says GICS
+Sector and the column still shows what Ramos holds. Five concepts stay
+separate and only the last two were touched: vendor sector, firm display
+classification, structural fund identity, availability of a composition, and
+drill-down eligibility.
+
+**Not the data.** No migration, no schema change, no Bloomberg workbook, no
+parser, no ingestion, no production row. The fix is a read of what is already
+in Postgres.
+
+### A decorative column must not be able to take down a save
+
+Three reviewers found this independently and it is the most useful thing in
+the pass. The new read runs on the CALLER'S connection -- `api/views.py`
+renders the builder from inside `save_portfolio`'s open transaction, and
+`pipeline/advisor.py` reads positions, freshness and the export from the same
+one. In Postgres a single failed statement aborts the whole transaction. So
+the first version, which caught the error and returned an empty set, would
+have let a statement timeout here surface as `InFailedSqlTransaction` on every
+LATER statement on that connection -- each caught by somebody else's handler,
+each logged as something unrelated, and the real cause buried. The advisor
+sheet would have lost all of its links and its freshness chip for a fault
+about one column.
+
+`tickers_with_composition` now runs inside `with conn.transaction():`, so a
+failure is rolled back locally and the caller's transaction stays usable.
+`test_a_failed_composition_read_leaves_the_transaction_usable` proves it on a
+real connection with a statement Postgres genuinely refuses -- a stub that
+raised a Python exception would prove nothing about Postgres.
+
+**And the union has two failure domains, not one.** While both halves sat in
+one `try`, a failure resolving compositions discarded the vendor-typed set
+with it, so a fault about EGGY cost the advisor the SPY and CLIP links too.
+
+### The limitation this leaves, stated rather than glossed
+
+On the advisor sheet and the manager's tables a FAILED composition read and a
+genuine ABSENCE look the same to a reader: flat text, with no marker. That is
+the weaker half of this codebase's own rule that a failure and an absence are
+different states, and it is accepted here rather than repaired, because
+surfacing it means a new UI state threaded through three surfaces. What bounds
+it: a confirmed fund keeps its link regardless, since that half of the rule is
+answered from `asset_type` without reaching the database; the failure is
+logged; and it can no longer cascade.
+
+### A chip that is a link has to look like one
+
+The accessibility consequence of making eligibility structural, and it did not
+exist before. Every chip carrying a product label used to be a link, so the
+column was uniform. Now the same words are a link on one row and plain text on
+the next -- and `.tag` sets its own `color`, which beats the element rule on
+`a`, leaving the inherited hairline underline at 30% opacity as the only cue.
+`a.tag` now underlines at full strength in the text's own colour. Not a
+recolour: the muted tone is what keeps eight of these down one column from
+reading as a stack of controls, which the rule above it already explains.
+Screen-reader users were never affected -- the link role and the
+`Fund detail for TICKER:` prefix always told the two apart.
+
+### One pinned contract updated deliberately
+
+`fund_identities` has **no default** on the two private `_classification`
+helpers, so a renderer that forgets it is a `TypeError` rather than a fund
+quietly losing its link -- the reasoning `design.sector_word`'s own `ticker`
+parameter already carries. `test_pm_classifications.py` passes an empty set
+and says why: that module is about the WORD a cell shows, never about whether
+it links.
+
+Testing: `... pytest services/analytics/tests/test_advisor_fund_drilldown.py -q`
+(~90 s; ten of its cases need no DB).
+
 ---
 
 The roadmap is complete through Phase 9, and the cockpit, Stats and the client

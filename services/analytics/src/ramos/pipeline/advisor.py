@@ -47,6 +47,7 @@ from ramos.advisor import modelsheet
 from ramos.db import portfolios as portfolio_store
 from ramos.enrichment import etf
 from ramos.pipeline import export as export_pipeline
+from ramos.pipeline import funds as funds_pipeline
 from ramos.pipeline import modelrisk as modelrisk_pipeline
 from ramos.pipeline import refresh as refresh_pipeline
 
@@ -197,6 +198,23 @@ def _funds_and_links(conn: Any, model_id: str, tickers: list[str]) -> tuple[
         types = {t: f.asset_type for t, f in facts.items() if f.asset_type}
     except Exception:  # noqa: BLE001 - one column, never the table
         log.exception("advisor: could not type the securities of %s", model_id)
+    # THE SAME UNION THE MANAGER'S TABLES USE, and the reason this is a union
+    # rather than the `is_confirmed_fund` test it replaced: the firm's own
+    # funds are `asset_type='other'`, so the vendor test alone answered no for
+    # exactly the securities an advisor most needs to open.
+    # `fund_identities_for` supplies the other half from a stored composition,
+    # which is evidence rather than a name.
+    #
+    # ITS OWN TRY, NOT THE ONE ABOVE, and the separation is the whole of a
+    # review finding. While one expression carried both halves of the union, a
+    # failure resolving compositions discarded the VENDOR-typed set with it --
+    # so a fault about EGGY cost the advisor the SPY and CLIP links too. Two
+    # failure domains, because they answer two questions and either answer is
+    # worth having without the other.
+    try:
+        funds |= funds_pipeline.fund_identities_for(conn, tickers)
+    except Exception:  # noqa: BLE001 - the drill-down, never the table
+        log.exception("advisor: could not resolve compositions for %s", model_id)
     try:
         # THE SAME JOIN `pipeline.funds._holds` authorizes with, so the offer
         # and the refusal are derived from one definition of held and cannot

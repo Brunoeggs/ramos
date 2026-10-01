@@ -331,6 +331,12 @@ def _sector(row: modelsheet.Row, model_id: str) -> str:
             sector=row.sector,
             model_id=model_id if row.opens_composition else None,
             asset_type=row.asset_type,
+            # The structural verdict this sheet already resolved, handed on
+            # rather than recomputed. `row.is_fund` is a vendor type OR a
+            # stored composition, so a fund nothing typed -- the firm's own
+            # EGG* products -- is offered here on the same evidence the
+            # manager's tables use, and an ordinary equity still is not.
+            is_fund=row.is_fund,
         )
     except Exception:  # noqa: BLE001
         log.exception("advisor: sector cell failed for %s", row.ticker)

@@ -255,3 +255,66 @@ def fund_roles_for(conn: Any, tickers: list[str]) -> dict[str, str]:
         ticker: record["role"]
         for ticker, record in funds_store.portfolio_roles(conn, tickers).items()
     }
+
+
+def fund_identities_for(conn: Any, tickers: list[str]) -> frozenset[str]:
+    """Which of these securities may offer the fund-composition drill-down.
+
+    **THE ONE STRUCTURAL FUND TEST EVERY HOLDINGS TABLE ASKS**, and the
+    reason it exists is that there were two and they disagreed. The portfolio
+    manager's surfaces reached `classification_cell` with a model id for any
+    held security, so a security carrying one of the firm's product labels
+    linked on the strength of THAT LABEL; the advisor's sheet reached it only
+    for `etf.is_confirmed_fund`, which is `asset_type IN ('etf','fund')`. For
+    the firm's own EGG* funds -- `asset_type='other'`, nothing authoritative
+    having typed them -- the first said yes and the second said no, so one
+    role could open a composition the other could not see a way into.
+
+    A display label is not evidence of anything structural. The words in
+    `deliverables.classification` are the firm's own marketing names, they
+    are editable, and gating navigation on one means a security becomes
+    drillable the moment somebody names it. (Those five strings live in that
+    module and nowhere else -- `test_pm_classifications` sweeps the package
+    for a second copy -- so this paragraph deliberately quotes none of them.)
+    So eligibility is the union of two facts that are BOTH about the security:
+
+    - a vendor typed it as a fund (`etf.is_confirmed_fund`), which is what
+      SPY, NVDY and CLIP have and what has always been enough; or
+    - Ramos has stored a composition for it, which is what the EGG* funds
+      have and is the only evidence available for a security no vendor typed.
+
+    Either is sufficient and neither is a label. An ordinary equity has
+    neither, which is what stops every holding becoming a link.
+
+    One query for the whole table, like `fund_roles_for` beside it. The
+    `asset_type` half needs no query at all -- every caller is already
+    holding that value for other columns -- so this reads only the half that
+    cannot be answered from what is in hand.
+
+    **THIS AUTHORIZES NOTHING.** It decides whether a link is drawn.
+    `fund_detail` re-checks the portfolio, the current version and the
+    holding server-side for every request, so a caller who forges the URL
+    gets the same 404 they always did.
+    """
+    try:
+        return funds_store.tickers_with_composition(conn, tickers)
+    except Exception:  # noqa: BLE001 - links, never the table
+        # A plain ticker is a correct ticker, so this fails closed.
+        #
+        # WHAT IT COSTS, STATED ACCURATELY. A reader loses the drill-down on
+        # funds no vendor typed, and sees them as flat text with no marker --
+        # so on this path a FAILURE and an ABSENCE look the same to them,
+        # which is a real limitation and is recorded rather than glossed. A
+        # confirmed fund keeps its link, because that half of the rule is
+        # answered from `asset_type` without reaching the database at all.
+        #
+        # What it does NOT cost, and the first draft of this comment was
+        # wrong about: anything else on the connection. The read runs inside
+        # a savepoint (`tickers_with_composition`), so a failure here is
+        # rolled back locally and the caller's transaction is still usable.
+        # Without that, swallowing the error left every later statement on
+        # that connection raising, and the advisor sheet lost all of its
+        # links, its freshness chip and more besides -- each failure caught
+        # somewhere else and logged as something unrelated.
+        log.exception("funds: could not resolve stored compositions")
+        return frozenset()

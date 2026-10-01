@@ -583,9 +583,15 @@ class Row:
     frequency: str | None = None
     projected_annual_income: float | None = None
 
-    #: Something authoritative has typed this security AS a fund. Narrower
-    #: than "might be one": `enrichment.etf.is_confirmed_fund`, never
-    #: `is_fund_candidate`, because `'other'` means nothing has typed it.
+    #: STRUCTURAL fund identity, never a label. Two sufficient facts, both
+    #: about the security: a vendor typed it as a fund
+    #: (`enrichment.etf.is_confirmed_fund`), or Ramos has stored a
+    #: composition for it (`pipeline.funds.fund_identities_for`). The second
+    #: is what the firm's own EGG* funds have and the first is not -- they
+    #: carry `asset_type='other'`, so `is_confirmed_fund` alone rendered them
+    #: as flat text on this sheet while the manager's tables linked them.
+    #: Still never `is_fund_candidate`: `'other'` on its own is the absence
+    #: of a verdict, and this asks for evidence rather than for silence.
     is_fund: bool = False
     #: The security's own `asset_type`, carried ONLY so the shared
     #: `api/funds.py::classification_cell` can be called with the value it

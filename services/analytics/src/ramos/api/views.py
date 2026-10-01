@@ -31,6 +31,7 @@ from ramos.api import design as d
 from ramos.api import funds as funds_ui
 from ramos.api import workspace
 from ramos.pipeline import enrichment as enrichment_pipeline
+from ramos.pipeline import funds as funds_pipeline
 from ramos.api.design import esc, icon
 from ramos.db import portfolios as store
 from ramos.db.portfolios import UnknownTickerError
@@ -321,7 +322,9 @@ def _onboard_prompt(view: PortfolioView) -> str:
     )
 
 
-def _classification(facts: Any, linkable: frozenset[str]) -> str:
+def _classification(
+    facts: Any, linkable: frozenset[str], fund_identities: frozenset[str]
+) -> str:
     """The Sector cell, and for a fund the way into its composition.
 
     **This column used to call `d.sector_cell` directly**, so a fund rendered
@@ -359,6 +362,14 @@ def _classification(facts: Any, linkable: frozenset[str]) -> str:
             sector=facts.sector,
             model_id=ws.model_id if ws is not None else None,
             asset_type=facts.asset_type,
+            # A STORED COMPOSITION IS THE OTHER HALF OF BEING A FUND.
+            # `asset_type` answers for SPY and CLIP and does not answer at
+            # all for the firm's own EGG* products, which no vendor typed.
+            # Before this was passed they linked here only because
+            # `classification_cell` let a product LABEL stand in for the
+            # structural test -- which is exactly why they linked on this
+            # screen and not on the advisor's. Same evidence on both now.
+            is_fund=facts.ticker.upper() in fund_identities,
         )
     except Exception:  # noqa: BLE001
         # ONE CELL, NEVER THE TABLE. `enrichment/etf.py::_asset_kind` already
@@ -377,6 +388,7 @@ def _holdings_editor(
     *,
     extra_rows: int = 0,
     linkable: frozenset[str] = frozenset(),
+    fund_identities: frozenset[str] = frozenset(),
 ) -> str:
     """The holdings table, which is also the form.
 
@@ -421,7 +433,8 @@ def _holdings_editor(
             f' value="{ticker_value}" list="tickers" aria-label="ticker"'
             f' autocapitalize="characters" spellcheck="false"{invalid}{title_attr}></td>'
             f'<td class="name" data-resolved>{esc(facts.name or d.DASH)}</td>'
-            f"<td data-resolved>{_classification(facts, linkable)}</td>"
+            f"<td data-resolved>"
+            f"{_classification(facts, linkable, fund_identities)}</td>"
             f'<td><select name="side" aria-label="side for {ticker_value}">'
             f'<option value="long"{"" if h.is_short else " selected"}>long</option>'
             f'<option value="short"{" selected" if h.is_short else ""}>short</option>'
@@ -631,6 +644,36 @@ def _linkable_tickers(portfolio_id: Any, conn: Any = None) -> frozenset[str]:
         return frozenset()
 
 
+def _fund_identities(view: PortfolioView, conn: Any = None) -> frozenset[str]:
+    """Which tickers on this screen Ramos holds a composition for.
+
+    Empty on any failure, for the reason `_linkable_tickers` is: the
+    builder must render, and plain text is the honest degradation. A
+    confirmed fund keeps its link regardless -- `classification_cell`
+    still asks `is_confirmed_fund` -- so failing here costs the link only
+    for funds no vendor typed, which is the narrowest loss available.
+
+    REUSES THE CALLER'S CONNECTION where there is one, exactly as
+    `_linkable_tickers` does and for the same reason: `save_portfolio`
+    renders this builder from inside its own open transaction.
+    """
+    tickers = [
+        h.ticker
+        for h in getattr(view, "holdings", ()) or ()
+        if getattr(h, "ticker", None)
+    ]
+    if not tickers:
+        return frozenset()
+    try:
+        if conn is not None:
+            return funds_pipeline.fund_identities_for(conn, tickers)
+        with _conn() as fresh:
+            return funds_pipeline.fund_identities_for(fresh, tickers)
+    except Exception:  # noqa: BLE001
+        log.exception("holdings: could not resolve fund identities")
+        return frozenset()
+
+
 def _render_builder(
     view: PortfolioView,
     *,
@@ -648,6 +691,11 @@ def _render_builder(
     # Resolved ONCE per render, not per row. One indexed query; the alternative
     # is a lookup per holding on a screen that re-renders on every save.
     linkable = _linkable_tickers(portfolio_id, conn)
+    # Resolved ONCE per render too, and only for the tickers already on
+    # screen. This is the half of 'is this a fund' that `asset_type`
+    # cannot answer -- a stored composition -- and without it a security
+    # no vendor typed would lose the link it has today.
+    fund_identities = _fund_identities(view, conn)
     action = f"/portfolios/{portfolio_id}" if portfolio_id else "/portfolios/new"
     name = draft.name or "New portfolio"
 
@@ -757,7 +805,7 @@ def _render_builder(
     <span class="meta">{len(view.holdings)} holdings &middot;
       gross {_pct(view.gross_exposure, 1)}</span></div>
   {_weight_meter(view)}
-  <div style="margin:var(--s-3) 0">{_holdings_editor(view, extra_rows=extra_rows, linkable=linkable)}</div>
+  <div style="margin:var(--s-3) 0">{_holdings_editor(view, extra_rows=extra_rows, linkable=linkable, fund_identities=fund_identities)}</div>
   <div class="actions">
     <button type="submit" class="btn" name="action" value="add">
       {icon("plus")}<span>Add row</span></button>

@@ -70,6 +70,7 @@ def classification_cell(
     sector: str | None,
     model_id: Any = None,
     asset_type: str | None = None,
+    is_fund: bool = False,
 ) -> str:
     """The PM-facing classification column, for one holding.
 
@@ -102,6 +103,21 @@ def classification_cell(
     security, and offering a fund-detail link on that basis would assert what
     the classification declines to say.
 
+    `is_fund` is the caller's own STRUCTURAL verdict, OR'd with that test
+    rather than replacing it, and it exists because `asset_type` cannot
+    answer for a security no vendor ever typed. The firm's EGG* funds are
+    exactly that case: `'other'`, with a full Bloomberg composition stored
+    against them. `pipeline.funds.fund_identities_for` is what a caller
+    should pass; a caller that passes nothing behaves as it always did.
+
+    **A LABEL IS NEVER ELIGIBILITY.** `role` decides which WORD the cell
+    shows and nothing else. It used to decide the link too, which meant the
+    five securities `deliverables.classification` names were drillable
+    because somebody had named them -- so the advisor sheet, which asks the
+    structural question, showed them as flat text while the manager's tables
+    showed them as links. One rule, applied above every branch, is what
+    stops the two surfaces answering differently about one security.
+
     `model_id` is still required for the link, because the destination is
     scoped by the model -- `/models/{id}/funds/{ticker}` -- and that scoping is
     what authorizes it. With no model there is no destination, and a href
@@ -116,7 +132,22 @@ def classification_cell(
     # product owner asked to be removed. The stored role keeps its place as the
     # fallback below, is read and never written, and nothing about it changed.
     role = classification.classification_for(ticker) or role
-    if role and model_id is not None:
+    # ONE ELIGIBILITY TEST, ABOVE ALL FOUR BRANCHES, AND IT NEVER READS A
+    # LABEL. It used to be computed twice with two different answers: the
+    # role branch below asked only whether a model id had been passed, and
+    # the unlabelled branch asked `is_confirmed_fund`. So a security the firm
+    # had NAMED linked without any structural evidence that it was a fund,
+    # while the same security unnamed did not -- and `classification_for`
+    # names five funds unconditionally, which is what made the two disagree
+    # in production rather than in theory.
+    #
+    # `is_fund` is the caller's structural verdict --
+    # `pipeline.funds.fund_identities_for`, which is a stored composition --
+    # and `is_confirmed_fund` is the vendor's. Either is sufficient; neither
+    # is a word a person typed. A caller that passes neither keeps exactly
+    # the behaviour it had.
+    opens = model_id is not None and (is_fund or is_confirmed_fund(asset_type))
+    if role and opens:
         # The same visually-hidden prefix the unlabelled branch below uses.
         # Without it every "High Growth" holding is a link called "High
         # Growth", indistinguishable in a screen reader's links list -- the
@@ -129,8 +160,12 @@ def classification_cell(
             f"{d.esc(role)}</a>"
         )
     if role:
+        # Named, but with nothing to open: the label still shows, because it
+        # is the firm's answer to "what is this" and that answer is true
+        # whether or not Ramos holds a composition. It is not a link, because
+        # there is nothing at the other end -- see the comment above.
         return f'<span class="tag role">{d.esc(role)}</span>'
-    if model_id is not None and is_confirmed_fund(asset_type):
+    if opens:
         # `sector_word` rather than `sector_cell`: the latter wraps an absent
         # sector in `absent()`, whose visually-hidden sentence would be read as
         # part of THIS link's accessible name. The hidden prefix below replaces

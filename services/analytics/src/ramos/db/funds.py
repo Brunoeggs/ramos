@@ -379,3 +379,59 @@ def fund_candidate_tickers(conn: Any) -> list[str]:
         """
     ).fetchall()
     return [str(r[0]) for r in rows]
+
+
+def tickers_with_composition(conn: Any, tickers: Sequence[str]) -> frozenset[str]:
+    """Which of these securities Ramos actually holds a composition for.
+
+    STRUCTURAL EVIDENCE, NEVER A LABEL. This answers one question -- has a
+    fund composition ever been stored against this security -- and it is the
+    only thing in this codebase that can answer it for a security the vendor
+    never typed. `security.asset_type` says what a vendor CALLED a security;
+    this says what Ramos HAS for it, and the two disagree precisely for the
+    funds that matter: the firm's own EGG* products carry `asset_type='other'`
+    and `issue_type IS NULL` -- nothing authoritative typed them -- while
+    their full Bloomberg composition is stored under them.
+
+    `etf_holding_summary` rather than `etf_holding` because one row per
+    `(fund, as_of, source)` is all that is being asked: whether a snapshot
+    exists, not how big it is. An ordinary equity has no row here at any date,
+    which is what keeps this from making every holding look like a fund.
+
+    **A FUND PROFILE ALONE IS DELIBERATELY NOT EVIDENCE.** `security_fund_
+    profile` can carry an expense ratio and an inception date for a security
+    whose composition query returned nothing, and the question this predicate
+    exists to answer -- per the drill-down's own contract -- is whether there
+    is an underlying composition to open. Widening it to the profile would
+    offer a link on the strength of a fee.
+
+    Shared reference data with no tenant column, exactly like `price_bar`, so
+    this is not an authorization read and grants nothing: the caller only ever
+    asks about tickers a model it may already see actually holds, and
+    `pipeline.funds.fund_detail` re-checks that server-side regardless.
+    """
+    wanted = sorted({t.strip().upper() for t in tickers if t and t.strip()})
+    if not wanted:
+        return frozenset()
+    # A SAVEPOINT, BECAUSE THE CALLER'S TRANSACTION IS NOT THIS READ'S TO
+    # LOSE. Every caller runs this on a connection it is already using for
+    # other work -- `api/views.py` renders the builder from inside
+    # `save_portfolio`'s open transaction, and `pipeline/advisor.py` reads
+    # positions, freshness and the export from the same one. In Postgres a
+    # single failed statement aborts the whole transaction, so without this
+    # a timeout here would be caught and logged by the caller as a lost
+    # drill-down while every LATER statement on that connection raised
+    # `InFailedSqlTransaction` -- each caught by its own handler, each logged
+    # as something unrelated, and the real cause buried. A decorative column
+    # must not be able to take down a save.
+    with conn.transaction():
+        rows = conn.execute(
+            """
+            SELECT DISTINCT s.ticker
+            FROM security s
+            JOIN etf_holding_summary h ON h.etf_security_id = s.id
+            WHERE s.ticker = ANY(%s)
+            """,
+            (wanted,),
+        ).fetchall()
+    return frozenset(str(row[0]) for row in rows)

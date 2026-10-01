@@ -184,6 +184,13 @@ def _holdings_tab_cell(ticker: str, sector: str | None, kind: str = "etf") -> st
     Also the screen an ADMIN and an OWNER see: role decides what a caller may
     do, never what a security is called, and there is no third renderer for
     either of them. `test_firm_roles.py` owns the permission side.
+
+    The third argument is RC16 Part 2.6.1's structural fund set, and it has no
+    default on purpose: a renderer that could forget it would silently stop
+    offering the drill-down for a fund no vendor typed, which is the exact
+    defect that release fixed. Empty here, because this module is about the
+    WORD a cell shows and never about whether it links --
+    `test_advisor_fund_drilldown.py` owns that half.
     """
     facts = SimpleNamespace(
         known=True, ticker=ticker, sector=sector, asset_type=kind
@@ -192,7 +199,9 @@ def _holdings_tab_cell(ticker: str, sector: str | None, kind: str = "etf") -> st
         workspace.Workspace(model_id="m1", name="Generic", section="holdings")
     )
     try:
-        return views_ui._classification(facts, frozenset({ticker.upper()}))
+        return views_ui._classification(
+            facts, frozenset({ticker.upper()}), frozenset()
+        )
     finally:
         workspace.leave(token)
 
