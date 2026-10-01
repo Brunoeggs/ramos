@@ -28,6 +28,10 @@ from typing import Any
 #: believes was applied.
 PARAM_MIN_RETURN = "min_expected_return"
 PARAM_MAX_VOLATILITY = "max_volatility"
+#: RC16 Part 3. The confidence level a CVaR objective is measured at, as a
+#: FRACTION -- 0.95, never 95. The screen shows percent and converts, which is
+#: the convention every other rate-shaped field in this system follows.
+PARAM_CVAR_CONFIDENCE = "cvar_confidence"
 
 
 class Objective(str, Enum):
@@ -41,6 +45,17 @@ class Objective(str, Enum):
     #: why they share its solver rather than bringing two of their own.
     MIN_VOLATILITY = "min_volatility"
     MAX_RETURN = "max_return"
+    #: RC16 Part 3. The three that read the aligned RETURN MATRIX rather than
+    #: only the covariance built from it -- which is why each of them refuses a
+    #: holding whose column is short or non-finite, a fault the covariance-only
+    #: objectives never see.
+    MIN_CVAR = "min_cvar"
+    MIN_TRACKING_ERROR = "min_tracking_error"
+    #: Deliberately NOT called Kelly. Kelly chooses its cash position; this
+    #: feasible set fixes it at `1 - cash_floor`, so the portfolio below is the
+    #: growth-optimal one AT A FORCED INVESTED FRACTION, which is a different
+    #: portfolio. See `describes`.
+    MAX_GROWTH = "max_growth"
 
     @property
     def label(self) -> str:
@@ -57,6 +72,9 @@ class Objective(str, Enum):
             Objective.MAX_SHARPE: "Maximum Sharpe",
             Objective.MIN_VOLATILITY: "Minimum volatility",
             Objective.MAX_RETURN: "Maximum return",
+            Objective.MIN_CVAR: "Minimum CVaR",
+            Objective.MIN_TRACKING_ERROR: "Minimum tracking error",
+            Objective.MAX_GROWTH: "Maximum growth",
         }[self]
 
     @property
@@ -75,6 +93,11 @@ class Objective(str, Enum):
             Objective.MAX_RETURN: "Mean Variance - Maximize Return subject to ...",
             Objective.MIN_VARIANCE: "Mean Variance - Minimize Variance",
             Objective.RISK_PARITY: "Risk Parity",
+            Objective.MIN_CVAR: "Tail Risk - Minimize CVaR at ...",
+            Objective.MIN_TRACKING_ERROR: (
+                "Benchmark Relative - Minimize Tracking Error"
+            ),
+            Objective.MAX_GROWTH: "Growth - Maximize Historical Geometric Growth",
         }[self]
 
     @property
@@ -105,6 +128,35 @@ class Objective(str, Enum):
         return self is Objective.MAX_SHARPE
 
     @property
+    def needs_benchmark(self) -> bool:
+        """Only the tracking-error objective. The benchmark IS its answer.
+
+        A third gate beside `needs_expected_returns` and `needs_risk_free`, for
+        the same reason those two are separate from each other: a missing
+        benchmark must refuse the one objective that measures against it and
+        must not refuse the four that never look at one.
+        """
+        return self is Objective.MIN_TRACKING_ERROR
+
+    @property
+    def reads_return_matrix(self) -> bool:
+        """Whether this objective consumes the aligned per-asset columns.
+
+        The covariance-only objectives are blind to a holding whose column is
+        short, missing or non-finite -- `pipeline.optimize._assets` already
+        marks such a holding ineligible, and a covariance built without it is
+        still a covariance. These three read the columns directly, so for them
+        a bad column is a different portfolio silently substituted for the one
+        that was asked about. They are gated on column completeness; the others
+        are not, because checking them would refuse books that are fine.
+        """
+        return self in (
+            Objective.MIN_CVAR,
+            Objective.MIN_TRACKING_ERROR,
+            Objective.MAX_GROWTH,
+        )
+
+    @property
     def describes(self) -> str:
         return {
             Objective.MIN_VARIANCE: (
@@ -132,6 +184,24 @@ class Objective(str, Enum):
                 "name. A refusal when even the calmest allowed portfolio is "
                 "above the ceiling."
             ),
+            Objective.MIN_CVAR: (
+                "The shallowest average loss on the worst days, at a confidence "
+                "level you name. Measured on this window's own returns, so it "
+                "describes the tail that happened rather than a modelled one. "
+                "Reported daily, like the CVaR on the Risk screen."
+            ),
+            Objective.MIN_TRACKING_ERROR: (
+                "The allocation that wandered least from the benchmark over this "
+                "window. It says nothing about being ahead of it \u2014 tracking "
+                "error measures the size of the difference, not its direction."
+            ),
+            Objective.MAX_GROWTH: (
+                "The mix that compounded fastest over this window, rebalanced "
+                "daily. This is NOT the Kelly portfolio: Kelly decides how much "
+                "to hold in cash and this one is held fully invested. It is "
+                "in-sample by construction \u2014 it is the best mix for the "
+                "window it was fitted to, which is not a forecast."
+            ),
         }[self]
 
 
@@ -152,6 +222,12 @@ class OptimizationStatus(str, Enum):
     UNSUPPORTED_PORTFOLIO = "unsupported_portfolio"
     SOLVER_FAILED = "solver_failed"
     RISK_UNAVAILABLE = "risk_unavailable"
+    #: RC16 Part 3. Distinct from RISK_UNAVAILABLE because the two send a
+    #: reader to different places: one means this portfolio has no risk
+    #: model, the other means the comparison this objective is defined
+    #: against could not be resolved. A missing benchmark is never a
+    #: tracking error of zero.
+    BENCHMARK_UNAVAILABLE = "benchmark_unavailable"
 
     @property
     def is_ok(self) -> bool:
@@ -168,6 +244,9 @@ class OptimizationStatus(str, Enum):
             OptimizationStatus.UNSUPPORTED_PORTFOLIO: "This portfolio is not supported",
             OptimizationStatus.SOLVER_FAILED: "The solver did not converge",
             OptimizationStatus.RISK_UNAVAILABLE: "The risk model is unavailable",
+            OptimizationStatus.BENCHMARK_UNAVAILABLE: (
+                "The benchmark for this comparison is unavailable"
+            ),
         }[self]
 
 
@@ -332,6 +411,49 @@ class Allocation:
 
 
 @dataclass(frozen=True, slots=True)
+class ObjectiveReading:
+    """What the objective actually scored, for the provided and proposed books.
+
+    **One number, computed by the function that was minimised.** Not a second
+    opinion: the CVaR shown beside a CVaR proposal is the value the solver
+    drove down, evaluated through the same helper, so the figure on the screen
+    cannot disagree with the figure that chose the weights.
+
+    `basis` is why this is a type rather than two floats. A CVaR is DAILY and a
+    tracking error is ANNUAL, and the two would sit in the same slot on the
+    same card. A reader who cannot tell which is which will compare a daily
+    tail loss against an annualized volatility and conclude something false.
+
+    **Both sides are evaluated at CONSTANT WEIGHTS, rebalanced every period.**
+    That is what `sum(w_i r_i(t))` means, and it is deliberately NOT what the
+    performance table beside it reports: that one runs the weights through
+    `analytics.series.build_portfolio_series` under the portfolio's own
+    rebalance policy, so the holdings drift between rebalances. The two are
+    different quantities about the same weights and `basis` carries the word
+    that says so.
+    """
+
+    label: str
+    #: "daily" or "annual". A unit that a reader can see.
+    basis: str
+    #: What the provided portfolio scores under the same function, or `None`
+    #: when it cannot be evaluated -- never 0.0, which is a real score.
+    provided: float | None = None
+    proposed: float | None = None
+    #: One sentence a screen can print under the pair.
+    note: str = ""
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "label": self.label,
+            "basis": self.basis,
+            "provided": self.provided,
+            "proposed": self.proposed,
+            "note": self.note,
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class OptimizationProposal:
     """A suggested allocation, and everything needed to judge it.
 
@@ -376,6 +498,11 @@ class OptimizationProposal:
     #: risk-free convention and cutoff a comparison beside it was drawn from --
     #: things the risk stamp alone does not cover.
     context_hash: str = ""
+
+    #: What the objective scored, when the objective has a reading of its
+    #: own. `None` for the mean-variance family, whose figures are already
+    #: the volatility/return/Sharpe columns above.
+    objective_reading: ObjectiveReading | None = None
 
     iterations: int = 0
     converged: bool = True
@@ -433,6 +560,10 @@ class OptimizationProposal:
             "solver": {
                 "iterations": self.iterations,
                 "converged": self.converged,
+                "objective_reading": (
+                    None if self.objective_reading is None
+                    else self.objective_reading.as_dict()
+                ),
                 "compute_ms": self.compute_ms,
             },
             "findings": [dict(f) for f in self.findings],

@@ -22,7 +22,7 @@ from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 
 from ramos.api import design as d
-from ramos.api import strategies_ui, workspace
+from ramos.api import charts, strategies_ui, workspace
 from ramos.api.design import esc, icon
 from ramos.api.security import request_id_of, require_principal
 from ramos.db import portfolios as portfolio_store
@@ -31,6 +31,7 @@ from ramos.deliverables.format import NotANumber, require_number
 from ramos.deliverables.types import ActivityKind
 from ramos.optimize.request import REQUIRED_PARAMETERS, OptimizationRequest
 from ramos.optimize.types import (
+    PARAM_CVAR_CONFIDENCE,
     PARAM_MAX_VOLATILITY,
     PARAM_MIN_RETURN,
     Constraints,
@@ -73,6 +74,7 @@ def strategies_screen(
     rf: str = "",
     min_return: str = "",
     max_volatility: str = "",
+    cvar_confidence: str = "95",
     error: str = "",
     done: str = "",
 ) -> Response:
@@ -95,7 +97,9 @@ def strategies_screen(
             rules = _constraints(
                 max_weight, min_weight, cash_floor, long_only, locked
             )
-            parameters = _parameters(wanted, min_return, max_volatility)
+            parameters = _parameters(
+                wanted, min_return, max_volatility, cvar_confidence
+            )
             rate = _number(rf)
         except _Unreadable as exc:
             unreadable = str(exc)
@@ -180,7 +184,7 @@ def strategies_screen(
 
     body += d.section(
         _form(portfolios, chosen, objective, max_weight, min_weight, cash_floor,
-              long_only, locked, min_return, max_volatility),
+              long_only, locked, min_return, max_volatility, cvar_confidence),
         heading="Portfolio Optimization",
     )
 
@@ -246,7 +250,10 @@ def _number(raw: str) -> float | None:
 
 
 def _parameters(
-    objective: Objective, min_return: str, max_volatility: str
+    objective: Objective,
+    min_return: str,
+    max_volatility: str,
+    cvar_confidence: str = "",
 ) -> dict[str, float]:
     """The one parameter the chosen objective is defined by, as a fraction.
 
@@ -263,7 +270,15 @@ def _parameters(
     unreadable one raises `_Unreadable` here instead of arriving at the solver
     as a NaN.
     """
-    fields = {PARAM_MIN_RETURN: min_return, PARAM_MAX_VOLATILITY: max_volatility}
+    fields = {
+        PARAM_MIN_RETURN: min_return,
+        PARAM_MAX_VOLATILITY: max_volatility,
+        # A confidence level is a percentage on the screen and a fraction in
+        # the domain, exactly like the two rates above it, so it reads through
+        # the same `_number`. The domain band refuses `95`, which is what makes
+        # a mis-typed one a named refusal rather than a strange tail.
+        PARAM_CVAR_CONFIDENCE: cvar_confidence,
+    }
     out: dict[str, float] = {}
     for required in REQUIRED_PARAMETERS.get(objective, ()):
         value = _number(fields.get(required, ""))
@@ -339,6 +354,7 @@ def _form(
     locked: str,
     min_return: str,
     max_volatility: str,
+    cvar_confidence: str = "95",
 ) -> str:
     options = "".join(
         f'<option value="{esc(str(p["id"]))}"'
@@ -396,6 +412,20 @@ def _form(
         <span class="hint" id="opt-cap-h">
           The most volatility this portfolio may carry. No allocation within it
           means a refusal, not a raised ceiling.
+        </span>
+      </div>""",
+    ) + panel(
+        Objective.MIN_CVAR,
+        f"""
+      <div class="field">
+        <label for="opt-conf">Confidence Level (%)</label>
+        <input type="number" step="any" min="50" max="99.99" id="opt-conf"
+               name="cvar_confidence" value="{esc(cvar_confidence)}"
+               placeholder="95" aria-describedby="opt-conf-h">
+        <span class="hint" id="opt-conf-h">
+          How far into the losing tail to look. At 95% the figure is the
+          average of the worst one day in twenty. A higher level is a smaller
+          tail, and too small a tail is refused rather than averaged.
         </span>
       </div>""",
     )
@@ -501,10 +531,124 @@ def _answer(request: Request, run: Any, portfolio_id: str) -> str:
         heading="Performance Summary",
         meta=window,
     )
+    # WHAT THE OBJECTIVE ITSELF SCORED, when it has a reading of its own.
+    # Placed above the performance table rather than inside it, because the
+    # two are measured differently: this is at constant weights rebalanced
+    # every session, and the table below runs the same weights under the
+    # portfolio's own rebalance policy. `basis` carries the unit so a daily
+    # tail loss is never read beside an annual volatility.
+    if p.objective_reading is not None:
+        body += d.section(
+            _reading(p.objective_reading, p.objective.label),
+            heading=p.objective_reading.label,
+            meta="What this objective measured, for both portfolios",
+        )
+
     body += strategies_ui.caveats(comparison, p.warnings)
+    body += _frontier(run)
     body += _stamp(p)
     body += _adopt_form(p, portfolio_id)
     return body
+
+
+def _reading(reading: Any, objective_label: str) -> str:
+    """The objective's own figure for both portfolios, side by side.
+
+    `Provided Portfolio` and the objective's own name, never "before" and
+    "after": nothing has been adopted, and a pair of words implying a sequence
+    would say otherwise on a screen whose whole contract is that running an
+    optimisation changes nothing.
+    """
+    unit = (
+        "Daily figure" if reading.basis == "daily" else "Annualized figure"
+    )
+
+    def wrap(value: float | None) -> str:
+        """One cell, which is either a figure or a MARKED absence.
+
+        Never a zero. A tracking error of zero is a real and meaningful
+        answer -- it is what a perfect replica scores -- so the value an
+        absence takes must not be a value a portfolio can have.
+        """
+        if value is None:
+            return f'<td>{d.absent("Not available for this portfolio")}</td>'
+        return f'<td class="num">{d.pct(value)}</td>'
+
+    return (
+        '<table class="grid"><caption class="u-sr">'
+        + esc(reading.label)
+        + " for both portfolios</caption><thead><tr><th>Portfolio</th>"
+        + f"<th>{esc(reading.label)}</th></tr></thead><tbody>"
+        + '<tr><th scope="row">Provided Portfolio</th>'
+        + wrap(reading.provided)
+        + "</tr>"
+        + f'<tr><th scope="row">{esc(objective_label)}</th>'
+        + wrap(reading.proposed)
+        + "</tr></tbody></table>"
+        + f'<p class="hint">{esc(unit)}. {esc(reading.note)}</p>'
+    )
+
+
+def _frontier(run: Any) -> str:
+    """The efficient frontier, when one was built for this run.
+
+    A refusal renders as a sentence rather than as nothing: a reader who finds
+    no chart cannot tell whether they missed it, the product lacks it, or this
+    portfolio has none -- the same rule `design.absent` exists for one layer
+    down.
+    """
+    curve = getattr(run, "frontier", None)
+    if curve is None:
+        return ""
+    if not curve.ok:
+        return d.section(
+            d.callout(curve.message, kind="info", icon_name="info"),
+            heading="Efficient Frontier",
+            meta="Not available for this analysis",
+        )
+    window = ""
+    comparison = getattr(run, "comparison", None)
+    if comparison is not None and comparison.observations:
+        window = f"{d.count(comparison.observations)} sessions"
+    chart = charts.frontier_chart(
+        [point.as_dict() for point in curve.points],
+        [marker.as_dict() for marker in curve.markers],
+        id="opt-frontier",
+        caption="Efficient frontier",
+        window_text=window,
+    )
+    if not chart:
+        # NEVER SILENT. The curve could not be drawn -- too few solved points
+        # to make a line -- and a section that simply disappears leaves a
+        # reader unable to tell whether they missed it, the product lacks it,
+        # or this book has none.
+        return d.section(
+            d.callout(
+                "This frontier could not be drawn: fewer than two of its "
+                "points could be solved.",
+                kind="info",
+                icon_name="info",
+            ),
+            heading="Efficient Frontier",
+            meta="Not available for this analysis",
+        )
+    failed = len(curve.failed)
+    meta = f"{len(curve.drawn)} of {len(curve.points)} points solved"
+    note = (
+        "Every portfolio on this curve satisfies the same constraints as the "
+        "proposal, measured over the same window, against the same expected "
+        "returns and the same covariance."
+    )
+    if failed:
+        note += (
+            f" {failed} requested point(s) could not be solved and are listed "
+            "in the table rather than left out of it."
+        )
+    return d.section(
+        chart + f'<p class="hint">{esc(note)}</p>',
+        heading="Efficient Frontier",
+        meta=meta,
+    )
 
 
 def _stamp(p: OptimizationProposal) -> str:

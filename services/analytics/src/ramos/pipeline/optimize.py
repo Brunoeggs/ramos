@@ -40,6 +40,7 @@ from ramos.db import portfolios as portfolio_store
 from ramos.optimize import allocation, engine
 from ramos.optimize import comparison as comparison_engine
 from ramos.optimize import expected as expected_returns
+from ramos.optimize import frontier as frontier_engine
 from ramos.optimize.context import (
     READING_ONLY_DIAGNOSTICS,
     SEVERITY_FATAL,
@@ -852,6 +853,25 @@ def propose_in_context(
             + (f" {context.risk_free.note}" if context.risk_free.note else ""),
         )
 
+    # **A missing benchmark refuses here**, on exactly the reasoning the rate
+    # gate above carries. The benchmark is not a figure printed beside a
+    # tracking-error answer; it IS the thing the answer is measured against, so
+    # an absent one leaves nothing to minimise. Substituting a flat series
+    # would make the tracking error equal the portfolio's own volatility -- a
+    # plausible number, confidently about the wrong question -- and
+    # substituting a different index would answer about that index.
+    #
+    # Only for the objective that consumes it, for the same reason the rate
+    # gate is narrow: four of the objectives never look at a benchmark.
+    if request.objective.needs_benchmark and not context.benchmark.available:
+        return _refuse(
+            OptimizationStatus.BENCHMARK_UNAVAILABLE,
+            f"{request.objective.label} is measured against a benchmark, and "
+            "none is available over this window. There is no substitute: a "
+            "different index would answer a different question."
+            + (f" {context.benchmark.note}" if context.benchmark.note else ""),
+        )
+
     proposal = engine.optimize(
         context.state,
         request.objective,
@@ -859,6 +879,13 @@ def propose_in_context(
         expected=assumptions,
         risk_free_rate=rate if rate is not None else 0.0,
         parameters=request.parameters,
+        # The context's own benchmark, already aligned to `state.days` by
+        # `pipeline.risk._benchmark_series` and length-checked twice on the way
+        # here. Passed ONLY when it is available, so the engine's own refusal
+        # is reachable rather than masked by an empty tuple.
+        benchmark=(
+            context.benchmark.returns if context.benchmark.available else None
+        ),
         portfolio_id=context.identity.portfolio_id,
         portfolio_version_no=context.identity.version_no,
     )
@@ -870,6 +897,17 @@ def propose_in_context(
     extra: tuple[str, ...] = ()
     if proposal.is_ok and request.objective.needs_risk_free and context.risk_free.note:
         extra = extra + (context.risk_free.note,)
+    if proposal.is_ok and request.objective.needs_benchmark:
+        # `READING_ONLY_DIAGNOSTICS` deliberately keeps benchmark notes off a
+        # proposal, on the grounds that no optimizer consumed a benchmark.
+        # That stopped being true for this one objective, so its note is
+        # carried explicitly rather than by widening the exclusion list for
+        # the four objectives it is still right about.
+        if context.benchmark.note:
+            extra = extra + (context.benchmark.note,)
+        extra = extra + (
+            f"Measured against {context.benchmark.name or context.benchmark.key}.",
+        )
     seen: set[str] = set()
     merged: list[str] = []
     for message in proposal.warnings + carried + extra:
@@ -911,6 +949,11 @@ class StrategyRun:
     holdings: tuple[tuple[str, float, float | None], ...] = ()
     provided_cash: float = 0.0
     optimized_cash: float | None = None
+    #: The efficient frontier this proposal sits on, when one could be built.
+    #: `None` for a refusal -- a curve beside an error message would be an
+    #: answer to a question the reader has just been told has none -- and for
+    #: a window with no expected returns, where the y axis does not exist.
+    frontier: frontier_engine.Frontier | None = None
 
     @property
     def ok(self) -> bool:
@@ -1050,6 +1093,39 @@ def run(
         provided_cash=context.cash_weight,
         optimized_cash=1.0 - math.fsum(optimized) if optimized is not None else 0.0,
     )
+    # **Built inside the same context, from the same objects.** The expected
+    # returns are `assumptions` as `propose_in_context` resolved them, the
+    # rate is `resolved_rate` on the same request, and the constraints are the
+    # request's own -- so the curve explains THIS proposal rather than a
+    # neighbouring one. Both hashes are stamped and checked below.
+    curve = frontier_engine.build(
+        context.state,
+        scoped.constraints,
+        scoped.expected or context.expected_returns.supplied,
+        risk_free_rate=resolved_rate(context, scoped),
+        provided_weights=provided,
+        proposed_weights=optimized,
+        proposed_label=label,
+        context_hash=stamp,
+        config_hash=proposal.config_hash,
+    )
+    # **COMPARED AGAINST WHAT THE CURVE CONSUMED, not against what it was
+    # handed.** The first version compared `curve.context_hash` with the very
+    # variable that had just been passed in as `context_hash`, so it could not
+    # fail -- a check that cannot fail is worse than no check, because it
+    # reads like one. These three are read off the `RiskState` the frontier
+    # actually swept, and off the proposal the ENGINE stamped, so handing the
+    # frontier a different state makes them disagree.
+    if (
+        curve.risk_config_hash != proposal.risk_config_hash
+        or curve.window_start != proposal.window_start
+        or curve.window_end != proposal.window_end
+    ):
+        raise ContextMismatch(
+            "the frontier was computed on a different risk model or window "
+            "from the proposal it is drawn beside"
+        )
+
     optimized_by_ticker = (
         dict(zip(context.tickers, optimized)) if optimized is not None else None
     )
@@ -1073,4 +1149,5 @@ def run(
         optimized_cash=(
             1.0 - math.fsum(optimized) if optimized is not None else None
         ),
+        frontier=curve,
     )

@@ -334,16 +334,50 @@ def _historical_var(returns: Sequence[float], confidence: float) -> float | None
     return None if cut is None else -cut
 
 
-def _historical_cvar(returns: Sequence[float], confidence: float) -> float | None:
-    """Mean of the losses beyond VaR. Positive, for the same reason."""
+def cvar_tail(
+    returns: Sequence[float], confidence: float
+) -> tuple[float, ...] | None:
+    """The losing tail itself, at one confidence level.
+
+    **THE ONE TAIL SELECTOR.** Split out of `historical_cvar` in RC16 Part 3
+    because the CVaR *objective* needs the tail's membership and not only its
+    mean: the subgradient of a historical CVaR at `w` is the negative mean of
+    each asset's returns over exactly these days. A solver that re-derived
+    them with its own percentile and its own comparison would be a second
+    definition of expected shortfall, and the first time the two disagreed the
+    Risk screen and the optimiser would be describing different tails under
+    one word.
+
+    `percentile` interpolates, so the cut is at or above the sample minimum
+    and the tail is never empty for a non-empty sample. The comparison is
+    `<=`, which is what makes a tie widen the tail rather than split it.
+    """
+    if not returns:
+        return None
     cut = percentile(returns, 1.0 - confidence)
     if cut is None:
         return None
-    tail = [r for r in returns if r <= cut]
-    if not tail:
+    tail = tuple(r for r in returns if r <= cut)
+    return tail or None
+
+
+def historical_cvar(returns: Sequence[float], confidence: float) -> float | None:
+    """Mean of the losses beyond VaR. Positive, for the same reason.
+
+    Periodic, in whatever period the returns are in -- **never annualized**.
+    An expected shortfall does not scale by the square root of time the way a
+    standard deviation does, and the Risk screen reports this figure daily.
+    """
+    tail = cvar_tail(returns, confidence)
+    if tail is None:
         return None
     average = mean(tail)
     return None if average is None else -average
+
+
+#: Kept because this module's own two call sites and any reader's grep know it
+#: by this name. It is the public function, not a second implementation.
+_historical_cvar = historical_cvar
 
 
 def risk_metrics(

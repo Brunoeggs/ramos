@@ -28,6 +28,7 @@ from typing import Any
 from ramos.analytics.engine import Diagnostic
 from ramos.optimize.context import SEVERITY_FATAL, SEVERITY_INFO
 from ramos.optimize.types import (
+    PARAM_CVAR_CONFIDENCE,
     PARAM_MAX_VOLATILITY,
     PARAM_MIN_RETURN,
     Constraints,
@@ -91,6 +92,18 @@ CONSTRAINT_SUPPORT: Mapping[Objective, Mapping[str, Support]] = {
     # their own parameter, not in what portfolio limits they can honour.
     Objective.MIN_VOLATILITY: dict(_SHIPPED),
     Objective.MAX_RETURN: dict(_SHIPPED),
+    # RC16 Part 3. All three fold into the SAME `Box` -- they differ from the
+    # mean-variance family in what they measure, not in what portfolio limits
+    # they can honour, so they inherit the shipped row rather than declaring a
+    # narrower one that would refuse a cap for no reason.
+    Objective.MIN_CVAR: dict(_SHIPPED),
+    Objective.MIN_TRACKING_ERROR: dict(_SHIPPED),
+    # `long_only` is BOUND here as everywhere, and `engine` additionally
+    # REFUSES this objective when the box admits a short -- see
+    # `Objective.MAX_GROWTH` and the leverage note in the engine. That is a
+    # refusal rather than a support level because the box cannot express
+    # "bounded gross", which is the thing growth would otherwise exploit.
+    Objective.MAX_GROWTH: dict(_SHIPPED),
 }
 
 #: The parameters that DEFINE an objective. Empty or absent means the objective
@@ -106,12 +119,14 @@ CONSTRAINT_SUPPORT: Mapping[Objective, Mapping[str, Support]] = {
 REQUIRED_PARAMETERS: Mapping[Objective, tuple[str, ...]] = {
     Objective.MIN_VOLATILITY: (PARAM_MIN_RETURN,),
     Objective.MAX_RETURN: (PARAM_MAX_VOLATILITY,),
+    Objective.MIN_CVAR: (PARAM_CVAR_CONFIDENCE,),
 }
 
 #: What to call each one in a sentence somebody reads.
 LIMIT_WORD: Mapping[str, str] = {
     PARAM_MIN_RETURN: "minimum expected return",
     PARAM_MAX_VOLATILITY: "maximum volatility",
+    PARAM_CVAR_CONFIDENCE: "CVaR confidence level",
 }
 
 #: The band a rate-shaped parameter may occupy, as a FRACTION. The screen shows
@@ -122,6 +137,12 @@ LIMIT_WORD: Mapping[str, str] = {
 PARAMETER_BAND: Mapping[str, tuple[float, float]] = {
     PARAM_MIN_RETURN: (-1.0, 10.0),
     PARAM_MAX_VOLATILITY: (0.0, 10.0),
+    # A FRACTION. The lower end is 0.5 because a "confidence level" below the
+    # median is not a tail, and the upper end stops short of 1.0 because at
+    # exactly 1.0 the tail is the single worst day. The tail is ALSO floored by
+    # count in the engine (`MIN_CVAR_TAIL`), because a legal confidence level
+    # on a short window still reaches a one-day tail -- 0.99 on 100 days does.
+    PARAM_CVAR_CONFIDENCE: (0.5, 0.9999),
 }
 
 #: Method-specific parameters, per objective. **Empty for all three shipped
@@ -135,6 +156,23 @@ PARAMETER_SUPPORT: Mapping[Objective, frozenset[str]] = {
     Objective.MAX_SHARPE: frozenset(),
     Objective.MIN_VOLATILITY: frozenset({PARAM_MIN_RETURN}),
     Objective.MAX_RETURN: frozenset({PARAM_MAX_VOLATILITY}),
+    Objective.MIN_CVAR: frozenset({PARAM_CVAR_CONFIDENCE}),
+    Objective.MIN_TRACKING_ERROR: frozenset(),
+    # EMPTY, AND `kelly_fraction` IS WHAT THIS REFUSES.
+    #
+    # Fractional Kelly scales an UNCONSTRAINED growth optimum towards cash:
+    # `f * w*`. Under this feasible set there is no such optimum to take a
+    # fraction of -- `Box.total` pins the invested fraction at
+    # `1 - cash_floor`, so the cash position is imposed rather than chosen.
+    #
+    # And a cash floor is NOT the same control wearing another name, which is
+    # what an earlier draft of this comment claimed. Log growth is not
+    # homogeneous in `w`, so the optimum at total `f` is not `f` times the
+    # optimum at total 1: lowering the total RE-OPTIMISES the mix among the
+    # risky assets rather than scaling it. `test_optimize_part3` pins the
+    # difference so this paragraph cannot rot into the wrong justification
+    # again.
+    Objective.MAX_GROWTH: frozenset(),
 }
 
 

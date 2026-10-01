@@ -107,6 +107,29 @@ def active_returns(
     return [s - b for s, b in zip(subject, benchmark)]
 
 
+def tracking_error(active: Sequence[float], periods: int) -> float | None:
+    """Annualized standard deviation of an active-return series.
+
+    **ANNUALIZED EXACTLY ONCE, HERE.** Extracted in RC16 Part 3 so the
+    Benchmarks screen and the tracking-error optimization objective share one
+    definition rather than agreeing by coincidence. The trap it closes is
+    specific: `optimize.engine` rebinds its local covariance to
+    `state.covariance.annualize()`, so an objective that built a tracking
+    error from *that* matrix and then called `annualize_volatility` again
+    would be out by a factor of sqrt(252) -- the same defect, to the same
+    factor, that this codebase already shipped once in a Sharpe ratio.
+
+    `periods` is the caller's own `trading_days_per_year`, never a literal.
+
+    `None` rather than `0.0` when the series is too short to have a
+    deviation. Zero tracking error is a real and meaningful answer -- it is
+    what a perfect replica scores -- so it must not be the value an absence
+    takes.
+    """
+    sigma = stdev(active)
+    return None if sigma is None else annualize_volatility(sigma, periods)
+
+
 def capture(
     subject: Sequence[float], benchmark: Sequence[float], *, up: bool
 ) -> tuple[float | None, int]:
@@ -349,8 +372,7 @@ def relative_metrics(
     # --- the active-return family
     active = active_returns(subject, benchmark)
     active_mean = mean(active)
-    sigma = stdev(active)
-    tracking = None if sigma is None else annualize_volatility(sigma, periods)
+    tracking = tracking_error(active, periods)
 
     metrics["active_return"] = Metric.of(
         "active_return",

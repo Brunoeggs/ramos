@@ -6118,6 +6118,181 @@ it links.
 Testing: `... pytest services/analytics/tests/test_advisor_fund_drilldown.py -q`
 (~90 s; ten of its cases need no DB).
 
+## Four objectives that read the returns, and one curve (RC16 Part 3)
+
+Not a phase. It adds no route, no permission and no table -- migration head
+stays at **018** -- and it changes nothing about the five objectives that
+shipped in Parts 1 and 2. What it adds is three objectives that read the
+**aligned return matrix** rather than only the covariance built from it, and
+one analysis that explains the answer beside it.
+
+| Concern | File |
+|---|---|
+| **One expected-shortfall definition** | `ramos/analytics/metrics.py` -- `cvar_tail`, `historical_cvar` |
+| **One tracking-error definition** | `ramos/comparison/relative.py` -- `tracking_error` |
+| The three solvers | `ramos/optimize/solver.py` -- `minimum_cvar`, `minimum_tracking_error`, `maximum_growth` |
+| The gates, the dispatch, the reading | `ramos/optimize/engine.py` |
+| **The frontier, which is analysis and not a second optimizer** | `ramos/optimize/frontier.py` |
+| The curve and its authoritative table | `ramos/api/charts.py` -- `frontier_chart` |
+
+### Each one reuses the definition that already existed
+
+**CVaR was already here and nothing optimised it.** `analytics/metrics.py` has
+computed `cvar_95` and `cvar_99` since Phase 2: the mean of the losses beyond
+VaR, **positive for a loss**, **daily and never annualized** -- an expected
+shortfall does not scale by the square root of time the way a standard
+deviation does. The objective is that function, not a second one. What had to
+be extracted is `cvar_tail`, because the subgradient needs the tail's
+MEMBERSHIP and not only its mean, and a solver that re-derived it with its own
+percentile would be a second definition of expected shortfall waiting to
+disagree with the Risk screen.
+
+**Tracking error was already here too**, inline in `relative_metrics`. It is
+now `relative.tracking_error`, called by both. The trap that extraction closes
+is specific: `engine.optimize` rebinds its local covariance to the
+**annualized** matrix, so an objective that built a tracking error from *that*
+and then annualized would be out by sqrt(252) -- the same defect, to the same
+factor, this codebase already shipped once in a Sharpe ratio. So
+`minimum_tracking_error` builds **no covariance at all**: it computes the
+active series directly and minimises its periodic variance, and the engine
+annualizes the reported figure exactly once.
+
+### It is not Kelly, and the name says so
+
+`MAX_GROWTH` maximises the mean of `log(1 + r_p)` over the window. Kelly
+chooses its cash position; this feasible set fixes it at `1 - cash_floor`, so
+this is the growth-optimal portfolio **at a forced invested fraction**, which
+is a different portfolio. Calling it Kelly would be the most flattering
+available lie.
+
+`kelly_fraction` is refused by name, and the first justification for that was
+wrong. It said a cash floor is the same control under another name. It is not:
+log growth is not homogeneous in `w`, so the optimum at total `f` is not `f`
+times the optimum at total 1 -- lowering the total RE-OPTIMISES the mix among
+the risky assets rather than scaling it. The real reason is that fractional
+Kelly scales an *unconstrained* optimum, and under a fully-invested equality
+there is no such optimum to take a fraction of.
+
+**Growth is the objective most inclined to lever, and the box cannot stop it.**
+`Box` bounds each weight and their sum; it does not bound the sum of
+magnitudes, so with shorts permitted gross exposure is unbounded and
+`leverage_cap` is only a post-solve check. It is refused on any book whose box
+admits a short -- the same stance `risk_parity` already takes.
+
+**The log domain is a barrier, never a clamp.** `log(max(1 + r, eps))` would
+turn a total loss, an undefined growth rate, into a finite penalty of about
+-36 and let the search optimise straight through a ruin day. `value` returns
+`+inf` instead, which the line search rejects, and a column recording a session
+at or below a total loss is refused by name.
+
+### A tail of one day is one day
+
+`MIN_DAYS_FOR_TAIL` floors the SAMPLE; `MIN_CVAR_TAIL = 10` floors the TAIL,
+and the second is the one that bites. At the 100-observation floor a
+confidence of 0.99 selects a tail of exactly one, so the "average of the worst
+days" is one day's return. The refusal names the count obtained, so a reader
+knows whether to lower the confidence or lengthen the window.
+
+Ties widen a tail rather than splitting it, which is `cvar_tail`'s `<=` doing
+its job -- and is why a test fixture of repeating returns could never reach
+this floor. That cost one test fixture and is recorded in the test.
+
+### What convergence means for a kinked objective, stated honestly
+
+A historical CVaR is piecewise linear, and its optimum usually sits at a kink.
+`_descend` is not safe there: it reports `converged=True` when one backtracking
+line search finds no downhill step, which on a kinked function can be true a
+long way from the minimum. So CVaR gets a projected **subgradient** method with
+a diminishing step.
+
+**The first version claimed a Frank-Wolfe duality certificate and could not
+deliver one.** A gap from a SINGLE subgradient cannot close at a kink -- every
+individual subgradient gives a linear underestimate that stays loose over the
+whole box -- so every ordinary book came back unconverged and the engine
+refused a perfectly good allocation. Accumulating the best bound across
+iterates does not fix it either; certifying a kink needs a convex COMBINATION
+of the tied subgradients, which is an LP.
+
+What ships is a **stall criterion over a 400-iteration window**, named as such
+rather than as a certificate. It is a far stronger statement than
+`_descend`'s, and the claim that it actually finds the optimum is not left to
+this paragraph: `test_optimize_part3` solves a two-asset case by brute force
+over a two-thousand-point grid and requires the solver to match it.
+
+**The three new objectives REFUSE on non-convergence where the Part 2 family
+warns.** Theirs have shipped with a warning for a release and changing that is
+not Part 3's to do; these have no such history, and the honest default for a
+new objective is that an answer it cannot stand behind is not an answer.
+
+### The frontier explains the optimizer; it does not become one
+
+It adds no mathematics. It sweeps `solver.minimum_volatility_at_return` -- the
+Part 2 primitive two objectives already ship on -- over the same box from
+`engine._box`, the same `state.covariance.annualize()`, and the same expected
+vector the proposal used.
+
+**It does not re-implement a single gate.** Every check between a `RiskState`
+and a solve lives inside `engine.optimize`, so the frontier **asks the
+engine**: one `MIN_VARIANCE` run whose refusal it adopts verbatim and whose
+success is its own low-volatility endpoint. A module that swept the solver
+directly would draw a curve over a covariance the optimizer itself refuses.
+
+**A point that fails is reported, not dropped**, with its target named so a
+gap can be located. An unconverged point is not a solved point. A point that
+breaks a post-solve check -- a leverage ceiling bounds a sum of magnitudes and
+a turnover limit is measured against the book you hold, neither expressible in
+a box -- is refused by name rather than drawn under a sentence promising the
+curve respects the proposal's constraints.
+
+**A named marker is drawn only when it was computed.** The maximum-Sharpe
+point needs a risk-free rate and is otherwise NAMED AS ABSENT rather than
+dropped, because a marker that vanishes is indistinguishable from one nobody
+asked for.
+
+### What the review gates found, which is the most useful part of this pass
+
+Gate 1 ran before any code existed and overturned two things in the plan: the
+fractional-Kelly justification above, and the claim that the proposed
+convergence test was a certificate.
+
+Gate 2 ran against the diff and found a **release-blocking NameError**: a
+patch to the import block had dropped `comparison_engine`, which every
+successful run calls. Thirty-four targeted tests passed over it, because every
+database-backed Strategies test SKIPS on this workspace -- its models are
+quarantined on an undeterminable adjustment basis, so none has a covariance
+that supports an optimisation. The suite had no test that ran `run()` to
+completion at all.
+
+That is why `test_strategies_part3_api.py` builds **its own conditioned book**:
+three securities with deterministic uncorrelated histories and a settled
+adjustment basis, in a workspace of its own. A test that skips is not a test.
+
+Gate 2 also found that the frontier's `context_hash` check compared the value
+it had just been handed against itself, so it could never fail -- and that an
+ordinary frontier refusal carried no stamp at all, which turned every correct
+refusal into a crash on a page whose proposal was fine. The curve now stamps
+the risk model and window it actually SWEPT, and `run` compares those against
+the ones the engine stamped on the proposal.
+
+### Unknown is still never zero
+
+A missing benchmark refuses rather than becoming a flat series, in the
+pipeline AND in the engine, because the engine answers direct callers too. A
+missing expected return refuses the frontier rather than flattening its axis.
+A variance that is not a number is an absence, not a volatility of zero --
+`max(0.0, nan)` is `0.0` in Python, which would plot at the origin, exactly
+where a reader looks for the best answer. A parameter an objective does not
+read is refused BY NAME at the engine as well as at the request, which until
+now it was not: `optimize(state, MIN_VARIANCE, parameters={"cvar_confidence":
+0.95})` used to solve a different problem and stamp the ignored value into its
+own hash.
+
+And `config_hash` now carries the benchmark's own digest, so two
+tracking-error runs against different indices cannot share a stamp.
+
+Testing: `... pytest services/analytics/tests/test_optimize_part3.py -q`
+(~60 s, no DB), `... test_strategies_part3_api.py -q` (~120 s, needs DB).
+
 ---
 
 The roadmap is complete through Phase 9, and the cockpit, Stats and the client

@@ -33,18 +33,25 @@ import math
 import time
 from collections.abc import Mapping, Sequence
 
+from ramos.analytics import MIN_DAYS_FOR_RATIO
 from ramos.optimize import solver
-from ramos.optimize.request import LIMIT_WORD, REQUIRED_PARAMETERS
+from ramos.optimize.request import (
+    LIMIT_WORD,
+    PARAMETER_BAND,
+    PARAMETER_SUPPORT,
+    REQUIRED_PARAMETERS,
+)
 from ramos.optimize.types import (
+    PARAM_CVAR_CONFIDENCE,
     PARAM_MAX_VOLATILITY,
     PARAM_MIN_RETURN,
     Allocation,
     Constraints,
     ExpectedReturns,
     Objective,
+    ObjectiveReading,
     OptimizationProposal,
     OptimizationStatus,
-    ReturnSource,
     refusal,
 )
 from ramos.risk.decomposition import volatility_of
@@ -99,6 +106,7 @@ def optimize(
     expected: ExpectedReturns | None = None,
     risk_free_rate: float = 0.0,
     parameters: Mapping[str, float] | None = None,
+    benchmark: Sequence[float] | None = None,
     portfolio_id: str = "",
     portfolio_version_no: int | None = None,
 ) -> OptimizationProposal:
@@ -256,6 +264,26 @@ def optimize(
                 "would assert that holding returns nothing.",
             )
 
+    # **A PARAMETER THIS OBJECTIVE DOES NOT READ IS REFUSED BY NAME, HERE.**
+    # `request.validate` already does this, and that was not enough: the engine
+    # is reachable without a request, and until Part 3 it read `params` only
+    # for the names it required -- so `optimize(state, MIN_VARIANCE,
+    # parameters={"cvar_confidence": 0.95})` ignored the field, solved a
+    # different problem from the one asked, and stamped the ignored value into
+    # `config_hash` so the two were not even distinguishable afterwards. One
+    # support matrix, consulted from both doors.
+    allowed = PARAMETER_SUPPORT.get(objective, frozenset())
+    unknown = sorted(set(params) - set(allowed))
+    if unknown:
+        return no(
+            OptimizationStatus.INFEASIBLE,
+            f"{objective.label} takes no "
+            + ", ".join(unknown)
+            + ". A parameter this objective cannot read must not be accepted "
+            "and quietly dropped: the answer would be for a different question "
+            "than the one asked.",
+        )
+
     # A method-specific parameter is required, finite and in range, or there is
     # no problem to solve. Checked here as well as in `request.validate` because
     # the engine is reachable without a request -- and a target read as zero
@@ -287,6 +315,18 @@ def optimize(
                 "A volatility ceiling must be above zero; no portfolio of risky "
                 "holdings has none.",
             )
+        # **The declared band, applied at the engine and not only at the
+        # request.** `cvar_confidence=95` is what somebody types when the field
+        # says percent, and without this it reached `percentile` and came back
+        # as a generic solver failure rather than as the unit mistake it is.
+        low, high = PARAMETER_BAND[required]
+        if not (low <= value <= high):
+            return no(
+                OptimizationStatus.INFEASIBLE,
+                f"The {LIMIT_WORD[required]} is {value:g}, outside the "
+                f"permitted {low:g} to {high:g}. This is a fraction, not a "
+                "percentage.",
+            )
         params = {**params, required: value}
 
     # A locked holding this book does not hold locks nothing at all. `_box`
@@ -296,6 +336,101 @@ def optimize(
     # applied. Named rather than refused: the rest of the request is honourable
     # and the reader can see what was ignored.
     unheld = tuple(t for t in rules.locked if t not in state.tickers)
+
+    # ----------------------------------------- the three return-matrix gates
+    #
+    # Only the objectives that READ the columns are gated on them. A covariance
+    # built without a holding is still a covariance, so the mean-variance
+    # family is rightly blind to this and must not start refusing books it has
+    # always accepted.
+    matrix: list[tuple[float, ...]] = []
+    if objective.reads_return_matrix:
+        for ticker in state.tickers:
+            column = state.columns.get(ticker)
+            if column is None or len(column) != state.observations:
+                return no(
+                    OptimizationStatus.INSUFFICIENT_HISTORY,
+                    f"{ticker} has no aligned return series over this window, "
+                    f"so {objective.label} cannot be measured. Dropping it and "
+                    "optimising the rest would answer about a different "
+                    "portfolio.",
+                )
+            if any(not math.isfinite(r) for r in column):
+                return no(
+                    OptimizationStatus.INSUFFICIENT_HISTORY,
+                    f"{ticker}'s return series carries a value that is not a "
+                    "number.",
+                )
+            matrix.append(tuple(column))
+        # **A FLOOR ON THE SAMPLE, not only on the tail.** CVaR gets a second,
+        # tighter guard below on the tail COUNT; this one is about the window
+        # itself. Sixty is the number `optimize.expected` already refuses a
+        # mean below and `analytics.MIN_DAYS_FOR_RATIO` already refuses a
+        # ratio below -- the same judgement, that an average over fewer
+        # observations describes which days fell inside the window rather than
+        # the thing being averaged. A growth rate and a tracking error are
+        # both averages.
+        if state.observations < MIN_DAYS_FOR_RATIO:
+            return no(
+                OptimizationStatus.INSUFFICIENT_HISTORY,
+                f"{state.observations} observations. {objective.label} is an "
+                f"average over the window, and fewer than "
+                f"{MIN_DAYS_FOR_RATIO} of them describes which days happened "
+                "to fall inside it rather than the portfolio.",
+            )
+
+    if objective.needs_benchmark:
+        # **A MISSING BENCHMARK IS NOT A TRACKING ERROR OF ZERO.** Checked here
+        # and not only in the pipeline, for the same reason the parameters are:
+        # the engine answers direct callers too, and a `None` quietly read as a
+        # flat series would make the tracking error equal the portfolio's own
+        # volatility -- a plausible number, confidently wrong.
+        if not benchmark:
+            return no(
+                OptimizationStatus.BENCHMARK_UNAVAILABLE,
+                f"{objective.label} is measured against a benchmark and none "
+                "is available for this window. There is no substitute: a "
+                "different index would answer a different question, and an "
+                "absent one is not a portfolio that tracked perfectly.",
+            )
+        if len(benchmark) != state.observations:
+            return no(
+                OptimizationStatus.BENCHMARK_UNAVAILABLE,
+                f"The benchmark carries {len(benchmark)} observations for "
+                f"{state.observations} sessions, so the two are not on one "
+                "calendar. Trimming it to fit would compare different days.",
+            )
+        if any(not math.isfinite(r) for r in benchmark):
+            return no(
+                OptimizationStatus.BENCHMARK_UNAVAILABLE,
+                "The benchmark series carries a value that is not a number.",
+            )
+
+    if objective is Objective.MAX_GROWTH:
+        # **Growth is the objective most inclined to lever, and the box cannot
+        # stop it.** `Box` bounds each weight and their SUM; it does not bound
+        # the sum of magnitudes, so with `long_only=False` the lower bound is
+        # `-max_weight` and gross exposure is unbounded. `leverage_cap` is only
+        # a post-solve CHECK and only when set. Refused rather than solved and
+        # trimmed, which is the same stance `risk_parity` takes above.
+        if any(low < 0.0 for low in box.lower):
+            return no(
+                OptimizationStatus.UNSUPPORTED_PORTFOLIO,
+                "Maximum growth is only offered on a long-only book. A "
+                "growth-optimal allocation that may short is a leveraged one, "
+                "and the feasible set here bounds each weight and their total "
+                "but not the gross exposure that leverage is.",
+            )
+        for ticker, column in zip(state.tickers, matrix):
+            if any(1.0 + r <= 0.0 for r in column):
+                return no(
+                    OptimizationStatus.UNSUPPORTED_PORTFOLIO,
+                    f"{ticker} records a session at or below a total loss, and "
+                    "the growth rate of a portfolio holding it is undefined "
+                    "rather than very negative. Nothing here clamps it: that "
+                    "would invent a finite answer for a book that was wiped "
+                    "out.",
+                )
 
     # ------------------------------------------------------------------ solve
     try:
@@ -314,6 +449,69 @@ def optimize(
             solution = solver.maximum_return_at_volatility(
                 covariance, box, expected_vector, float(params[PARAM_MAX_VOLATILITY])
             )
+        elif objective is Objective.MIN_CVAR:
+            confidence = float(params[PARAM_CVAR_CONFIDENCE])
+            solution, tail = solver.minimum_cvar(matrix, box, confidence)
+            if tail < solver.MIN_CVAR_TAIL:
+                return no(
+                    OptimizationStatus.INSUFFICIENT_HISTORY,
+                    f"A confidence of {confidence:g} over {state.observations} "
+                    f"sessions selects a tail of {tail} day(s). An average of "
+                    f"fewer than {solver.MIN_CVAR_TAIL} is an average of almost "
+                    "nothing, and optimising it fits those days rather than the "
+                    "tail they came from. Lower the confidence or lengthen the "
+                    "window.",
+                )
+            if not solution.converged:
+                # **Non-convergence REFUSES here, where the three Part 2
+                # objectives only warn.** Theirs are smooth and convex and
+                # every iterate is feasible and non-increasing, so stopping
+                # early returns a worse feasible portfolio. A CVaR is
+                # piecewise linear: a subgradient method that has not closed
+                # its duality gap may be nowhere near the optimum, and
+                # presenting that as "the lowest tail loss available" would be
+                # a confident wrong answer rather than a conservative one.
+                return no(
+                    OptimizationStatus.SOLVER_FAILED,
+                    f"The CVaR solve did not settle in {solution.iterations} "
+                    "iterations, so this allocation cannot be said to be the "
+                    "shallowest tail available.",
+                )
+        elif objective is Objective.MIN_TRACKING_ERROR:
+            assert benchmark is not None
+            solution = solver.minimum_tracking_error(matrix, list(benchmark), box)
+            if not solution.converged:
+                # **THE THREE NEW OBJECTIVES REFUSE RATHER THAN WARN**, which
+                # is stricter than the Part 2 family above and deliberately
+                # so. Theirs have shipped with a warning for a release and
+                # changing that is a behaviour change to a working product;
+                # these have no such history, and the honest default for a
+                # brand-new objective is that an answer it cannot stand
+                # behind is not an answer.
+                return no(
+                    OptimizationStatus.SOLVER_FAILED,
+                    f"The tracking-error solve did not settle in "
+                    f"{solution.iterations} iterations, so this allocation "
+                    "cannot be said to be the closest available to the "
+                    "benchmark.",
+                )
+        elif objective is Objective.MAX_GROWTH:
+            solution = solver.maximum_growth(matrix, box)
+            if solution.converged is False:
+                return no(
+                    OptimizationStatus.SOLVER_FAILED,
+                    f"The growth solve did not settle in "
+                    f"{solution.iterations} iterations, so this allocation "
+                    "cannot be said to be the fastest-compounding one "
+                    "available.",
+                )
+            if not math.isfinite(solution.objective):
+                return no(
+                    OptimizationStatus.UNSUPPORTED_PORTFOLIO,
+                    "Every allocation the constraints allow contains a session "
+                    "at or below a total loss, so there is no portfolio here "
+                    "with a defined growth rate.",
+                )
         else:
             assert expected_vector is not None
             solution = solver.maximum_sharpe(
@@ -471,13 +669,23 @@ def optimize(
             if (expected_vector is not None and objective.needs_risk_free)
             else None
         ),
+        objective_reading=_objective_reading(
+            objective,
+            matrix,
+            current,
+            proposed,
+            params=params,
+            benchmark=benchmark,
+            periods=state.conventions.trading_days_per_year,
+        ),
         iterations=solution.iterations,
         converged=solution.converged,
         message="",
         findings=findings,
         warnings=tuple(warnings),
         config_hash=config_hash(
-            objective, rules, expected, risk_free_rate, stamp, params
+            objective, rules, expected, risk_free_rate, stamp, params,
+            benchmark=benchmark,
         ),
         compute_ms=int((time.perf_counter() - started) * 1000),
         **stamp,
@@ -611,6 +819,103 @@ def _findings(
     return tuple(out)
 
 
+def _objective_reading(
+    objective: Objective,
+    matrix: Sequence[Sequence[float]],
+    provided: Sequence[float],
+    proposed: Sequence[float],
+    *,
+    params: Mapping[str, float],
+    benchmark: Sequence[float] | None,
+    periods: int,
+) -> ObjectiveReading | None:
+    """What this objective scored, for both books, through ONE function.
+
+    The number a screen shows beside a CVaR proposal is the number the solver
+    drove down -- re-evaluated here on the dust-zeroed weights the reader
+    actually receives, not read off the solver's last iterate, because those
+    differ by the `MINIMUM_WEIGHT` sweep and the figure must belong to the
+    allocation beneath it.
+
+    `None` for the mean-variance family: their reading is already the
+    volatility, expected return and Sharpe columns, and inventing a fourth
+    would be a second name for a number already on the card.
+    """
+    from ramos.analytics.metrics import historical_cvar
+    from ramos.comparison.relative import active_returns, tracking_error
+
+    if not objective.reads_return_matrix or not matrix:
+        return None
+
+    def path(weights: Sequence[float]) -> list[float]:
+        return solver.portfolio_path(list(weights), matrix)
+
+    if objective is Objective.MIN_CVAR:
+        confidence = float(params[PARAM_CVAR_CONFIDENCE])
+        return ObjectiveReading(
+            label=f"CVaR at {confidence:.4g}",
+            # DAILY, and said so. The Risk screen reports this figure daily
+            # too, and an expected shortfall does not scale by the square root
+            # of time the way a standard deviation does -- so there is nothing
+            # to annualize it with that would not be an invention.
+            basis="daily",
+            provided=historical_cvar(path(provided), confidence),
+            proposed=historical_cvar(path(proposed), confidence),
+            note=(
+                "The average loss on the worst days in this window, at "
+                "constant weights rebalanced each session. A daily figure: do "
+                "not read it beside an annual volatility."
+            ),
+        )
+
+    if objective is Objective.MIN_TRACKING_ERROR:
+        if not benchmark:
+            return None
+        return ObjectiveReading(
+            label="Tracking error",
+            basis="annual",
+            provided=tracking_error(
+                active_returns(path(provided), list(benchmark)), periods
+            ),
+            proposed=tracking_error(
+                active_returns(path(proposed), list(benchmark)), periods
+            ),
+            note=(
+                "Annualized standard deviation of the difference from the "
+                "benchmark, at constant weights. It measures the size of the "
+                "difference and says nothing about its direction."
+            ),
+        )
+
+    if objective is Objective.MAX_GROWTH:
+
+        def growth(weights: Sequence[float]) -> float | None:
+            series = path(weights)
+            if any(1.0 + r <= solver.LOG_DOMAIN_FLOOR for r in series):
+                # Undefined, not very negative. `None` renders as a marked
+                # absence; a floor here would print a growth rate for a book
+                # that was wiped out.
+                return None
+            mean_log = math.fsum(math.log(1.0 + r) for r in series) / len(series)
+            # Annualized ONCE, by the state's own convention.
+            return mean_log * periods
+
+        return ObjectiveReading(
+            label="Growth rate",
+            basis="annual",
+            provided=growth(provided),
+            proposed=growth(proposed),
+            note=(
+                "Annualized mean log growth over this window, at constant "
+                "weights rebalanced each session. Realised and in-sample: it "
+                "is the best mix for the window it was fitted to, which is not "
+                "a forecast."
+            ),
+        )
+
+    return None
+
+
 def config_hash(
     objective: Objective,
     rules: Constraints,
@@ -618,6 +923,8 @@ def config_hash(
     risk_free_rate: float,
     stamp: Mapping[str, object],
     parameters: Mapping[str, float] | None = None,
+    *,
+    benchmark: Sequence[float] | None = None,
 ) -> str:
     """Everything that changes the answer, in one identifier.
 
@@ -642,6 +949,19 @@ def config_hash(
         "risk_config_hash": stamp.get("risk_config_hash", ""),
         "window": [stamp.get("window_start", ""), stamp.get("window_end", "")],
         "observations": stamp.get("observations", 0),
+        # **The benchmark's own values, digested.** Without this two
+        # tracking-error runs against two different indices share a hash, and
+        # the hash is what the adopt note and the form carry -- so the stamp
+        # would say two different proposals were the same computation. The
+        # series is digested rather than listed because it is thousands of
+        # numbers and a hash is what this function returns anyway.
+        "benchmark": (
+            None
+            if not benchmark
+            else hashlib.sha256(
+                ",".join(f"{r:.10g}" for r in benchmark).encode("utf-8")
+            ).hexdigest()[:16]
+        ),
     }
     return hashlib.sha256(
         json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")

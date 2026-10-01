@@ -4253,3 +4253,53 @@ a.chip:focus-visible {
   .rp-actions form,
   .rp-actions form > .btn { width: 100%; }
 }
+
+/* ---- RC16 Part 3: the efficient frontier -------------------------------- */
+/* The SVG is aria-hidden and the table below it is the authoritative reading,
+   which is the arrangement every other chart here uses. No transition and no
+   animation anywhere in this block, so there is nothing for a reduced-motion
+   preference to have to suppress. */
+.fr { margin: 0; }
+.fr-svg { width: 100%; height: auto; display: block; }
+.fr-curve {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 2;
+  stroke-linejoin: round;
+}
+/* MARKERS CARRY A SHAPE, NOT ONLY A COLOUR. Provided is a square, Proposed a
+   diamond, minimum variance a triangle and maximum Sharpe a cross -- drawn by
+   `charts._fr_mark`. Two portfolios sitting on one curve is exactly the
+   comparison colour-blindness makes hardest, and the legend repeats the shape
+   beside its name so the pairing is readable away from the plot. */
+.fr-mark { fill: var(--ink); stroke: var(--surface); stroke-width: 1.5; }
+.fr-mark path { fill: none; stroke: var(--ink); stroke-width: 2.5; }
+.fr-provided { fill: var(--ink-2); }
+.fr-proposed { fill: var(--accent); }
+.fr-min_variance { fill: var(--pos); }
+.fr-max_sharpe path { stroke: var(--warn); }
+
+.fr-legend {
+  list-style: none;
+  margin: var(--s-2) 0 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s-2) var(--s-4);
+  font-size: var(--t-micro);
+  color: var(--muted);
+}
+.fr-key { display: flex; align-items: center; gap: var(--s-1); }
+/* The legend glyph is an inline SVG drawn by `charts._fr_mark` -- the SAME
+   function the plot uses, so the two cannot drift. The CSS boxes this
+   replaced could only approximate three of the four shapes (a rotate for the
+   diamond, a clip-path for the triangle) and gave Maximum Sharpe a plain
+   square where the plot draws a cross. It also survives forced-colors mode,
+   where a background-only swatch can render as Canvas and vanish. */
+.fr-swatch { flex: none; }
+.fr-outside { color: var(--warn); }
+.fr-table { margin-top: var(--s-3); overflow-x: auto; }
+
+@media (max-width: 720px) {
+  .fr-legend { gap: var(--s-1) var(--s-3); }
+}

@@ -203,14 +203,10 @@ def _date_ticks(days: Sequence[str]) -> list[tuple[int, str]]:
         out: list[int] = []
         for i in range(1, len(parsed)):
             prev, cur = parsed[i - 1], parsed[i]
-            if of == "month" and (cur.month, cur.year) != (prev.month, prev.year):
-                out.append(i)
-            elif of == "quarter" and (
+            if of == "month" and (cur.month, cur.year) != (prev.month, prev.year) or of == "quarter" and (
                 (cur.month - 1) // 3,
                 cur.year,
-            ) != ((prev.month - 1) // 3, prev.year):
-                out.append(i)
-            elif of == "year" and cur.year != prev.year:
+            ) != ((prev.month - 1) // 3, prev.year) or of == "year" and cur.year != prev.year:
                 out.append(i)
         return out
 
@@ -1187,4 +1183,295 @@ def scatter_chart(
         "</svg>"
         '<div class="sc-tip" hidden></div>'
         f"{cap}</figure>"
+    )
+
+
+# ============================================================ RC16 Part 3
+#
+# The efficient frontier. A fourth primitive rather than a fifth caller of
+# `scatter_chart`, and the reason is the point schema: that one requires a
+# `ticker` and a `weight` per point, sizes its bubbles by the weight and runs a
+# label-collision placer over them. A frontier point has no ticker and no
+# weight, so forcing one through would mean inventing both.
+
+#: Each named marker gets a SHAPE as well as a position, so Provided and
+#: Proposed are told apart without colour. WCAG 1.4.1 is the rule; the practical
+#: reason is that these two sit on the same curve and a reader comparing them is
+#: doing the one task colour-blindness makes hardest.
+FRONTIER_SHAPES: dict[str, str] = {
+    "provided": "square",
+    "proposed": "diamond",
+    "min_variance": "triangle",
+    "max_sharpe": "cross",
+}
+
+
+def _fr_mark(shape: str, x: float, y: float, size: float = 9.0) -> str:
+    """One marker glyph, centred on (x, y)."""
+    h = size / 2.0
+    if shape == "square":
+        return (
+            f'<rect x="{x - h:.2f}" y="{y - h:.2f}" width="{size:.2f}" '
+            f'height="{size:.2f}"></rect>'
+        )
+    if shape == "diamond":
+        return (
+            f'<polygon points="{x:.2f},{y - h:.2f} {x + h:.2f},{y:.2f} '
+            f'{x:.2f},{y + h:.2f} {x - h:.2f},{y:.2f}"></polygon>'
+        )
+    if shape == "triangle":
+        return (
+            f'<polygon points="{x:.2f},{y - h:.2f} {x + h:.2f},{y + h:.2f} '
+            f'{x - h:.2f},{y + h:.2f}"></polygon>'
+        )
+    if shape == "cross":
+        return (
+            f'<path d="M{x - h:.2f},{y - h:.2f} L{x + h:.2f},{y + h:.2f} '
+            f'M{x + h:.2f},{y - h:.2f} L{x - h:.2f},{y + h:.2f}"></path>'
+        )
+    return f'<circle cx="{x:.2f}" cy="{y:.2f}" r="{h:.2f}"></circle>'
+
+
+def frontier_chart(
+    points: Sequence[Mapping[str, Any]],
+    markers: Sequence[Mapping[str, Any]],
+    *,
+    id: str,
+    caption: str = "",
+    window_text: str = "",
+) -> str:
+    """Expected return against volatility, with the named portfolios on it.
+
+    **The table is the authoritative reading and the SVG is `aria-hidden`.**
+    The same arrangement `line_chart`, `donut_chart` and `scatter_chart` use.
+    It is not a fallback: every drawn point and every marker appears in it with
+    its figures, and so does every point that could NOT be solved -- a gap in
+    the curve is a row saying why, rather than a curve that quietly closes over
+    it.
+
+    Nothing is clipped. `_sc_axis` bounds contain the data by construction, and
+    the volatility axis starts at the origin because a volatility cannot be
+    negative and the distance from zero is the thing being read.
+
+    No animation and no transition, so there is nothing for a reduced-motion
+    preference to suppress.
+    """
+    drawn = [
+        p
+        for p in points
+        if p.get("volatility") is not None and p.get("expected_return") is not None
+    ]
+    shown = [
+        m
+        for m in markers
+        if m.get("volatility") is not None and m.get("expected_return") is not None
+    ]
+    if len(drawn) < 2:
+        return ""
+
+    xs = [float(p["volatility"]) for p in drawn] + [
+        float(m["volatility"]) for m in shown
+    ]
+    ys = [float(p["expected_return"]) for p in drawn] + [
+        float(m["expected_return"]) for m in shown
+    ]
+    x_lo, x_hi, x_ticks = _sc_axis(
+        min(xs), max(xs), target=SC_X_TICKS, include_zero=True
+    )
+    y_lo, y_hi, y_ticks = _sc_axis(
+        min(ys), max(ys), target=SC_Y_TICKS, include_zero=True
+    )
+    if x_hi - x_lo < 1e-12 or y_hi - y_lo < 1e-12:
+        return ""
+
+    plot_w = SCATTER_W - SC_PAD_L - SC_PAD_R
+    plot_h = SCATTER_H - SC_PAD_T - SC_PAD_B
+
+    def px(v: float) -> float:
+        return SC_PAD_L + (v - x_lo) / (x_hi - x_lo) * plot_w
+
+    def py(v: float) -> float:
+        return SC_PAD_T + (1.0 - (v - y_lo) / (y_hi - y_lo)) * plot_h
+
+    grid = []
+    for value in y_ticks:
+        y = py(value)
+        cls = "sc-zero" if value == 0.0 else "sc-grid"
+        grid.append(
+            f'<line class="{cls}" x1="{SC_PAD_L:.1f}" y1="{y:.2f}" '
+            f'x2="{SCATTER_W - SC_PAD_R:.1f}" y2="{y:.2f}"></line>'
+        )
+        grid.append(
+            f'<text class="sc-tick sc-tick-y" x="{SC_PAD_L - 10:.1f}" y="{y:.2f}" '
+            f'text-anchor="end" dominant-baseline="middle">'
+            f"{esc(d.signed_pct(value, 0))}</text>"
+        )
+    for value in x_ticks:
+        x = px(value)
+        grid.append(
+            f'<line class="sc-grid" x1="{x:.2f}" y1="{SC_PAD_T:.1f}" '
+            f'x2="{x:.2f}" y2="{SCATTER_H - SC_PAD_B:.1f}"></line>'
+        )
+        grid.append(
+            f'<text class="sc-tick sc-tick-x" x="{x:.2f}" '
+            f'y="{SCATTER_H - SC_PAD_B + 20:.1f}" text-anchor="middle">'
+            f"{esc(d.pct(value, 0))}</text>"
+        )
+
+    curve = " ".join(
+        f"{px(float(p['volatility'])):.2f},{py(float(p['expected_return'])):.2f}"
+        for p in drawn
+    )
+    glyphs = "".join(
+        f'<g class="fr-mark fr-{esc(str(m.get("key") or "other"))}">'
+        + _fr_mark(
+            FRONTIER_SHAPES.get(str(m.get("key") or ""), "circle"),
+            px(float(m["volatility"])),
+            py(float(m["expected_return"])),
+        )
+        + "</g>"
+        for m in shown
+    )
+
+    svg = (
+        f'<svg class="fr-svg" viewBox="0 0 {SCATTER_W:.0f} {SCATTER_H:.0f}" '
+        f'preserveAspectRatio="xMidYMid meet" aria-hidden="true" focusable="false">'
+        + "".join(grid)
+        + f'<polyline class="fr-curve" points="{curve}"></polyline>'
+        + glyphs
+        + f'<text class="sc-axis sc-axis-x" x="{SCATTER_W / 2:.0f}" '
+        f'y="{SCATTER_H - 12:.0f}" text-anchor="middle">Volatility (annual)</text>'
+        + f'<text class="sc-axis sc-axis-y" transform="translate(16,'
+        f'{SCATTER_H / 2:.0f}) rotate(-90)" text-anchor="middle">'
+        "Expected return (annual)</text>"
+        "</svg>"
+    )
+
+    def swatch(key: str) -> str:
+        """The legend glyph, drawn by the SAME function as the plot's.
+
+        It used to be a CSS box with a `rotate` for the diamond and a
+        `clip-path` for the triangle -- which meant Maximum Sharpe, whose plot
+        glyph is a cross, showed a plain square in the legend. A legend that
+        does not match the plot is worse than none, so both come from
+        `_fr_mark` and cannot drift. Also survives forced-colors mode, where a
+        `background` swatch can render as Canvas and disappear.
+        """
+        return (
+            f'<svg class="fr-swatch fr-{esc(key)}" viewBox="0 0 14 14" '
+            'width="12" height="12" aria-hidden="true" focusable="false">'
+            + _fr_mark(FRONTIER_SHAPES.get(key, "circle"), 7.0, 7.0, 10.0)
+            + "</svg>"
+        )
+
+    legend = "".join(
+        '<li class="fr-key">'
+        + swatch(str(m.get("key") or ""))
+        + esc(str(m.get("label") or ""))
+        + (
+            f' <span class="fr-outside">{esc(str(m.get("note")))}</span>'
+            if m.get("note")
+            else ""
+        )
+        + "</li>"
+        for m in shown
+    )
+
+    # EVERY marker and EVERY point, including the ones that did not solve. A
+    # frontier with a gap says so here; the curve above simply has no vertex
+    # there, which on its own is indistinguishable from a curve that is short.
+    rows = []
+    # EVERY marker, including one with no figures. `shown` is the subset that
+    # can be PLOTTED; a marker whose value is missing still has to appear here
+    # saying so, or it vanishes from the chart and from its own accessible
+    # equivalent at once, with nothing anywhere to say it was asked for.
+    for m in markers:
+        plottable = (
+            m.get("volatility") is not None
+            and m.get("expected_return") is not None
+        )
+        if m.get("note"):
+            note = str(m["note"])
+        elif not plottable:
+            note = "Not available for this analysis"
+        elif m.get("key") in ("provided", "proposed"):
+            # NEVER "On the frontier" for these two. The provided book is
+            # rarely on it and the proposed one is only on it when the
+            # objective is mean-variance -- a CVaR or growth answer sits
+            # wherever its own objective put it, which is the comparison the
+            # chart exists to show.
+            note = "Within the limits" if m.get("inside", True) else "Outside the limits"
+        else:
+            note = "On the frontier"
+        rows.append(
+            '<tr><th scope="row">'
+            + esc(str(m.get("label") or ""))
+            + "</th>"
+            + (
+                '<td class="num">'
+                + d.pct(m.get("volatility"))
+                + '</td><td class="num">'
+                + d.signed_pct(m.get("expected_return"))
+                + "</td>"
+                if plottable
+                else f'<td>{d.absent("Not available")}</td>'
+                f'<td>{d.absent("Not available")}</td>'
+            )
+            + "<td>"
+            + esc(note)
+            + "</td></tr>"
+        )
+    for i, point in enumerate(points, start=1):
+        # Named by its TARGET, so a reader can locate a gap in the curve
+        # rather than being told that an unnumbered point is missing.
+        target = point.get("target")
+        named = (
+            f"Frontier point {i} (target {d.signed_pct(target)})"
+            if target is not None
+            else f"Frontier point {i}"
+        )
+        head = f'<tr><th scope="row">{esc(named)}</th>'
+        if point.get("status") == "ok":
+            body = (
+                '<td class="num">'
+                + d.pct(point.get("volatility"))
+                + '</td><td class="num">'
+                + d.signed_pct(point.get("expected_return"))
+                + "</td><td>Efficient</td>"
+            )
+        else:
+            absent = d.absent("No solution")
+            body = (
+                f"<td>{absent}</td><td>{absent}</td><td>"
+                + esc(str(point.get("message") or "Could not be solved"))
+                + "</td>"
+            )
+        rows.append(head + body + "</tr>")
+
+    # The wrapper scrolls on a narrow viewport, so it is a focusable region --
+    # without `tabindex` a keyboard-only reader cannot scroll it in several
+    # browsers, and the table is the authoritative reading of this figure.
+    #
+    # The headings carry their BASIS. "(annual)" appeared only in the SVG axis
+    # titles, which are `aria-hidden`, so the accessible equivalent was the one
+    # reading that did not say what unit it was in.
+    table = (
+        '<div class="fr-table" tabindex="0" role="region" '
+        'aria-label="Efficient frontier data"><table class="grid">'
+        f"<caption>{esc(caption or 'Efficient frontier')}"
+        + (f" \u2014 {esc(window_text)}" if window_text else "")
+        + '</caption><thead><tr><th scope="col">Portfolio</th>'
+        '<th scope="col">Volatility (annual)</th>'
+        '<th scope="col">Expected return (annual)</th>'
+        '<th scope="col">Note</th></tr></thead><tbody>'
+        + "".join(rows)
+        + "</tbody></table></div>"
+    )
+
+    return (
+        f'<figure class="fr" id="{esc(id)}">'
+        + svg
+        + (f'<ul class="fr-legend">{legend}</ul>' if legend else "")
+        + table
+        + "</figure>"
     )
