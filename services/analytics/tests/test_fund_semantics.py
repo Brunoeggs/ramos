@@ -31,6 +31,7 @@ import pytest
 from ramos.analytics.engine import AnalyticsResult, HoldingAnalytics
 from ramos.analytics.types import AnalysisStatus, AnalyticsConventions
 from ramos.api import analytics as analytics_screen
+from ramos.api import views as views_screen
 from ramos.api import design as d
 from ramos.api.funds import classification_cell, href
 from ramos.enrichment import etf
@@ -467,5 +468,174 @@ def test_the_render_path_computes_that_gate_from_the_current_version():
     """
     source = ast.unparse(ast.parse(inspect.getsource(analytics_screen)))
     assert "version_no" in source and "linkable" in source
-    assert source.count("_holdings(result, roles=roles, model_id=linkable)") == 2
-    assert "_holdings(result, roles=roles, model_id=chosen)" not in source
+
+    # THE CONTRACT, NOT ONE SPELLING OF IT.
+    #
+    # This read `source.count("_holdings(result, roles=roles, model_id=linkable)")
+    # == 2` and broke the moment RC16 Part 2.6.1 gave the call a `fund_identities`
+    # keyword -- while the rule it exists to protect was untouched. A literal pin
+    # over source cannot tell "the gate stopped being computed" from "the call
+    # gained an argument", and only the first is a defect.
+    #
+    # Parsed now: an added argument is tolerated, a changed GATE is not.
+    calls = [
+        node
+        for node in ast.walk(ast.parse(inspect.getsource(analytics_screen)))
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "_holdings"
+    ]
+    assert len(calls) == 2, f"expected two _holdings calls, found {len(calls)}"
+    for call in calls:
+        gate = next(
+            (kw.value for kw in call.keywords if kw.arg == "model_id"), None
+        )
+        assert gate is not None, "a _holdings call passes no model_id at all"
+        assert isinstance(gate, ast.Name), ast.unparse(call)
+        assert gate.id == "linkable", (
+            f"_holdings is passed model_id={gate.id}, not the computed gate. "
+            "Passing `chosen` would render a fund link on a historical "
+            "version, whose drill-down answers 404."
+        )
+
+
+# ========== RC16 2.6.1 correction: evidence is not identity
+#
+# Part 2.6.1 made drill-down eligibility structural -- vendor-confirmed fund OR
+# a stored composition -- and that rule is right. What it did not do is bound
+# the second half, and the pre-implementation review found where that bites.
+#
+# `_fund_candidates` asks Bloomberg for holdings on every `'other'` security,
+# precisely because nothing has typed it. If Bloomberg answers with holdings,
+# a summary row is written. If Bloomberg also says the security is a SHARE,
+# `apply_classification` moves it to `'equity'` -- and the summary row stays,
+# because nothing in this system ever deletes one. The module's own comment
+# calls that convergence by design.
+#
+# So the designed lifecycle leaves a security the vendor has AFFIRMATIVELY
+# typed as not-a-fund, carrying stored composition, which 2.6.1 reads as a
+# fund: a drill-down, and the word "Fund" where it has no vendor sector.
+# Evidence overruling an explicit answer is the one direction this must not
+# fail in.
+
+
+def test_an_affirmative_vendor_type_outranks_stored_composition():
+    """A SHARE IS NOT A FUND BECAUSE A SNAPSHOT SURVIVED.
+
+    `asset_type='equity'` is the vendor having answered. Stored composition is
+    evidence about a question it was asked before that answer existed.
+    """
+    assert not etf.is_fund_candidate("equity")
+
+    # THE EXECUTABLE SOURCE, with docstrings stripped. The first version of
+    # this assertion searched the raw source for "asset_type" and passed on
+    # the DOCSTRING, which already discusses it at length -- a guard that was
+    # green before the defect it names was fixed.
+    from ramos.db import funds as funds_store
+
+    tree = ast.parse(inspect.getsource(funds_store.tickers_with_composition))
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Expr)
+            and isinstance(node.value, ast.Constant)
+            and isinstance(node.value.value, str)
+        ):
+            node.value = ast.Constant(value="")
+    executable = ast.unparse(tree)
+    assert "asset_type" in executable, (
+        "stored composition is accepted for any security, so a share the "
+        "vendor affirmatively typed keeps the fund drill-down its old "
+        "snapshot bought it"
+    )
+    # A DRIFT PIN, NOT THE PROOF. This only asks whether the predicate
+    # mentions the column; `asset_type IS NOT NULL` would satisfy it. The
+    # behaviour is pinned against the database in
+    # `test_composition_evidence.py`, which seeds an equity carrying a
+    # leftover snapshot and requires it to be excluded.
+
+
+def test_composition_alone_does_not_render_the_word_fund():
+    """CONCEPT 2 IS NOT CONCEPT 3.
+
+    Being able to open a composition is a fact about what Ramos HOLDS. Being
+    a fund is a fact about what the security IS. The cell may offer the first
+    without asserting the second -- so an untyped security with a stored
+    composition links, and the word it links under names the destination
+    rather than a taxonomy.
+    """
+    cell = classification_cell(
+        "ZZUNTYPED",
+        role=None,
+        sector="Unclassified",
+        model_id=MODEL,
+        asset_type="other",
+        is_fund=True,
+    )
+    assert "<a " in cell, "composition evidence must still open the drill-down"
+    assert ">Fund<" not in cell, (
+        "the word 'Fund' asserts vendor-confirmed identity that a stored "
+        "composition does not establish"
+    )
+
+
+def test_a_vendor_confirmed_fund_still_says_fund():
+    """And the correction must not cost the case that IS entitled to it."""
+    cell = classification_cell(
+        "ZZETF",
+        role=None,
+        sector="Unclassified",
+        model_id=MODEL,
+        asset_type="etf",
+        is_fund=False,
+    )
+    assert "<a " in cell
+    assert ">Fund<" in cell
+
+
+def test_an_empty_snapshot_is_not_composition_evidence():
+    """A summary row with no constituents is a record that a query ran, not a
+    composition. Offering a drill-down on it promises something to open."""
+    from ramos.db import funds as funds_store
+
+    source = inspect.getsource(funds_store.tickers_with_composition)
+    assert "disclosed_count" in source
+    # Same shape, same caveat: `>= 0` would satisfy this. The behavioural
+    # proof is `test_composition_evidence.py`, which seeds a zero-constituent
+    # snapshot and requires it not to count as evidence.
+
+
+def test_every_render_in_the_chain_threads_the_structural_fund_set():
+    """THE HOLE A REQUIRED LEAF ARGUMENT LEAVES OPEN.
+
+    `views._classification` takes `fund_identities` with no default, so a
+    renderer that forgets it is a `TypeError`. That protects ONE leaf. Every
+    function above it in the chain -- `_holdings_editor`, `analytics._holdings`,
+    `analytics._render` -- defaults it to an empty set, which is the right
+    default for a caller that genuinely has none and a silent "every fund no
+    vendor typed loses its link" for a caller that forgot.
+
+    So the threading is asserted structurally instead: each of those calls must
+    pass `fund_identities`. Found by the pre-implementation review of the 2.6.1
+    correction, after a signature change broke seven tests and nothing caught
+    the class of defect underneath it.
+    """
+    for module, callee in (
+        (views_screen, "_holdings_editor"),
+        (analytics_screen, "_holdings"),
+        (analytics_screen, "_render"),
+    ):
+        tree = ast.parse(inspect.getsource(module))
+        calls = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == callee
+        ]
+        assert calls, f"no call to {callee} found in {module.__name__}"
+        for call in calls:
+            passed = {kw.arg for kw in call.keywords}
+            assert "fund_identities" in passed, (
+                f"{module.__name__} calls {callee} without fund_identities; "
+                "every fund no vendor typed would silently lose its link"
+            )

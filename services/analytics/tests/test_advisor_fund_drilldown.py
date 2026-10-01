@@ -688,7 +688,9 @@ def test_a_failed_composition_read_leaves_the_transaction_usable():
         # POSTGRES refused the statement, which is what aborts a
         # transaction. A Python-level error would prove nothing.
         with pytest.raises(psycopg.Error):
-            funds_store.tickers_with_composition(_BadExecute(conn), ["SPY"])
+            funds_store.tickers_with_composition(
+                _BadExecute(conn), ["SPY"], ["etf", "fund", "other"]
+            )
         # THE ASSERTION. Without `with conn.transaction():` in the store this
         # raises InFailedSqlTransaction.
         assert conn.execute("SELECT 1").fetchone()[0] == 1

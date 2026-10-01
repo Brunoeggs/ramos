@@ -381,7 +381,9 @@ def fund_candidate_tickers(conn: Any) -> list[str]:
     return [str(r[0]) for r in rows]
 
 
-def tickers_with_composition(conn: Any, tickers: Sequence[str]) -> frozenset[str]:
+def tickers_with_composition(
+    conn: Any, tickers: Sequence[str], candidate_types: Sequence[str]
+) -> frozenset[str]:
     """Which of these securities Ramos actually holds a composition for.
 
     STRUCTURAL EVIDENCE, NEVER A LABEL. This answers one question -- has a
@@ -405,6 +407,29 @@ def tickers_with_composition(conn: Any, tickers: Sequence[str]) -> frozenset[str
     is an underlying composition to open. Widening it to the profile would
     offer a link on the strength of a fee.
 
+    **AN AFFIRMATIVE VENDOR TYPE OUTRANKS A SURVIVING SNAPSHOT**, and leaving
+    that out was a defect in RC16 Part 2.6.1 -- found by the pre-implementation
+    review of this correction, not by the tests.
+
+    The lifecycle that produces it is the DESIGNED one, written down in
+    `pipeline.enrichment._fund_candidates`: a security typed `'other'` is asked
+    for holdings precisely because nothing has typed it, and "an 'other'
+    Bloomberg calls a share becomes 'equity' on import and drops out of the
+    next generation". If Bloomberg answered with holdings before it answered
+    with a type, a summary row was written -- and **nothing in this system ever
+    deletes one**. So a share the vendor has affirmatively identified keeps the
+    composition its uncertain past bought it, and the first version of this
+    function read that as a fund: a drill-down, and the word "Fund" beside it.
+
+    Evidence may settle a question nobody has answered. It may not overrule an
+    answer. `etf.FUND_CANDIDATE_TYPES` is the existing definition of "might be
+    a fund" -- `etf`, `fund`, `other` -- and `NULL` joins it because a vendor
+    that has said nothing has not said no.
+
+    **A snapshot with no constituents is not a composition either.** It is a
+    record that a query ran. Offering a drill-down on one promises something to
+    open.
+
     Shared reference data with no tenant column, exactly like `price_bar`, so
     this is not an authorization read and grants nothing: the caller only ever
     asks about tickers a model it may already see actually holds, and
@@ -412,6 +437,29 @@ def tickers_with_composition(conn: Any, tickers: Sequence[str]) -> frozenset[str
     """
     wanted = sorted({t.strip().upper() for t in tickers if t and t.strip()})
     if not wanted:
+        return frozenset()
+    # Derived from the one definition rather than retyped into SQL: a second
+    # spelling of this set is how the query and `is_fund_candidate` come to
+    # disagree about what might be a fund.
+    # **THE VOCABULARY IS THE CALLER'S, and that is a layering decision
+    # rather than a style one.** Which asset types may be a fund is POLICY,
+    # and policy lives in `pipeline/`; this module is a store. The first
+    # version imported `enrichment.etf` here to read the set directly and
+    # broke `test_domain_isolation`'s census of which modules may reach the
+    # Bloomberg domain at all -- a narrow, deliberately short list that
+    # `db/funds.py` is not on. `pipeline.funds.fund_identities_for` is on it,
+    # already imports `etf`, and now passes the set down.
+    #
+    # NO `IS NULL` BRANCH. `security.asset_type` is NOT NULL DEFAULT 'equity'
+    # -- checked against the live schema, not assumed -- so a null test here
+    # would be dead code wearing the clothes of a live case. A vendor that has
+    # said nothing reaches this as 'other', which IS a candidate.
+    #
+    # `lower(btrim(...))`, because the canonical `etf._asset_kind` strips and
+    # lowercases before it compares and a bare `=` would not: two spellings of
+    # one test, agreeing only while every writer stores a clean lowercase word.
+    candidates = sorted({str(t).strip().lower() for t in candidate_types})
+    if not candidates:
         return frozenset()
     # A SAVEPOINT, BECAUSE THE CALLER'S TRANSACTION IS NOT THIS READ'S TO
     # LOSE. Every caller runs this on a connection it is already using for
@@ -431,7 +479,9 @@ def tickers_with_composition(conn: Any, tickers: Sequence[str]) -> frozenset[str
             FROM security s
             JOIN etf_holding_summary h ON h.etf_security_id = s.id
             WHERE s.ticker = ANY(%s)
+              AND lower(btrim(s.asset_type)) = ANY(%s)
+              AND h.disclosed_count > 0
             """,
-            (wanted,),
+            (wanted, candidates),
         ).fetchall()
     return frozenset(str(row[0]) for row in rows)

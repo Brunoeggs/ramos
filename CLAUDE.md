@@ -6293,6 +6293,101 @@ tracking-error runs against different indices cannot share a stamp.
 Testing: `... pytest services/analytics/tests/test_optimize_part3.py -q`
 (~60 s, no DB), `... test_strategies_part3_api.py -q` (~120 s, needs DB).
 
+## Evidence is not identity (RC16 Part 2.6.1 correction)
+
+Not a phase. No engine, formula, hash, window or methodology moved, migration
+head stays at **018**, no route and no permission changed, and Part 3 has a
+zero diff. It corrects two things RC16 Part 2.6.1 got wrong, one of which was
+deployed.
+
+| Concern | File |
+|---|---|
+| **What counts as stored composition evidence** | `ramos/db/funds.py` -- `tickers_with_composition` |
+| Who owns the vocabulary that bounds it | `ramos/pipeline/funds.py` -- `fund_identities_for` |
+| The word a cell may say | `ramos/api/funds.py` -- `classification_cell` |
+| The behaviour, against the database | `tests/test_composition_evidence.py` |
+
+### Eight tests broke and seven of them were never a user's problem
+
+A full regression three commits later found `test_holdings_fund_entry.py` (7)
+and `test_fund_semantics.py` (1) passing at `f715aa9` and failing at
+`611ba4a`. The seven are `TypeError: _classification() missing 1 required
+positional argument`, because 2.6.1 gave `views._classification` a third
+argument with no default -- deliberately, so a renderer that forgets it is a
+crash rather than a fund silently losing its link -- and that module calls the
+private helper directly. **`views._classification` has exactly one production
+call site and it passes all three arguments**, so no reachable path could
+raise it. The eighth asserted a literal source string that an added keyword
+broke while the contract it protects was untouched.
+
+The lesson is not about the signature, which was right. It is that the module
+was never run: a seam in this chain needs
+`test_holdings_fund_entry`, `test_pm_classifications`, `test_fund_semantics`
+and `test_advisor_fund_drilldown` together.
+
+### The defect underneath, which was live
+
+The review gate found what the eight did not. `tickers_with_composition` asked
+only whether a snapshot EXISTS -- any date, any source, any security. And the
+lifecycle that fills that table is the designed one, written down in
+`_fund_candidates`: a security typed `'other'` is asked for holdings precisely
+because nothing has typed it, and "an 'other' Bloomberg calls a share becomes
+'equity' on import". **Nothing in this system ever deletes a summary row.**
+
+So a share the vendor had affirmatively identified kept the composition its
+uncertain past bought it, and 2.6.1 read that as a fund: a drill-down, and the
+word `Fund` where it had no vendor sector. Evidence was overruling an answer.
+
+**Four concepts, and 2.6.1 collapsed two of them:**
+
+1. this security has composition evidence;
+2. it is structurally eligible to open a drill-down;
+3. it should be semantically classified as a fund;
+4. it has authoritative vendor-confirmed identity.
+
+Eligibility (2) on evidence (1) is right and is what 2.6.1 was for. Rendering
+the WORD `Fund` is (3) brushing (4), and a stored snapshot does not establish
+it.
+
+### The correction
+
+**Evidence is bounded.** Stored composition counts only for a security whose
+own `asset_type` is still a fund candidate, and only for a snapshot with
+constituents in it. An affirmative vendor non-fund type wins; a zero-count row
+is a record that a query ran, not a composition.
+
+**The word requires confirmation.** `Fund` needs `is_confirmed_fund`.
+Composition-only eligibility renders `Composition`, which names the
+DESTINATION and asserts no taxonomy -- true exactly when the link is offered,
+because the link is offered exactly when there is something to open.
+
+**Eligibility itself is untouched.** `opens` is the same expression it was, so
+the firm's own funds still open and PM and VIEWER still share one rule.
+
+### Where the policy lives, which was the second thing to get wrong
+
+The guard went into `db/funds.py` first, reading `etf.FUND_CANDIDATE_TYPES`
+directly -- and broke `test_domain_isolation`'s census of which modules may
+reach the Bloomberg domain at all. The census was right: **which asset types
+may be a fund is policy, and this module is a store.** `fund_identities_for`
+is already a sanctioned crossing point, already imports `etf`, and now passes
+the vocabulary down. One definition either way, and the store never reaches
+up.
+
+### Two guards that read the rule instead of running it
+
+The first tests for the new predicates asserted that the strings `asset_type`
+and `disclosed_count` appear in the function's source. Both would have passed
+a mutation to `>= 0` or to `IS NOT NULL`. `test_composition_evidence.py`
+exists because of that: it seeds an equity carrying a leftover snapshot, an
+untyped security with a real one, a confirmed fund, and a zero-constituent
+row, and asserts the returned set as an EQUALITY -- so a widening is caught as
+well as a narrowing. The source greps stay as cheap drift pins and now say so.
+
+Testing: `... pytest services/analytics/tests/test_composition_evidence.py -q`
+(~20 s, needs DB), `... test_fund_semantics.py tests/test_holdings_fund_entry.py -q`
+(~5 s, no DB).
+
 ---
 
 The roadmap is complete through Phase 9, and the cockpit, Stats and the client

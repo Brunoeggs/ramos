@@ -173,15 +173,29 @@ def classification_cell(
         #
         # A fund with a vendor sector keeps showing it. A fund WITHOUT one --
         # which is almost every fund, because the taxonomy classifies issuers
-        # and a fund has none -- now says `Fund` rather than `unclassified`.
+        # and a fund has none -- says a word rather than `unclassified`, which
+        # was accurate about `security.sector_canonical` and useless as a
+        # destination: the reader saw a dead word where Ramos in fact holds
+        # the whole Bloomberg composition.
         #
-        # `unclassified` was accurate about `security.sector_canonical` and
-        # useless as a destination: the reader saw a dead word where Ramos in
-        # fact holds the whole Bloomberg composition. `Fund` is what the
-        # security IS, it is the vocabulary the role branch above already uses,
-        # and it names where the link goes. Nothing is invented: no sector is
-        # claimed for EGGQ, and `sector_canonical` is untouched.
-        word = d.sector_word(sector, ticker) if d.has_sector(sector) else "Fund"
+        # **WHICH WORD DEPENDS ON WHAT IS ACTUALLY KNOWN, and the first
+        # version of this branch did not.** It said `Fund` whenever the cell
+        # opened, including when it opened on the strength of a stored
+        # composition alone -- so evidence about what Ramos HOLDS became a
+        # claim about what the security IS. Those are different questions and
+        # this cell is answering the second one out loud.
+        #
+        # `Fund` requires the vendor to have said so. Composition-only
+        # eligibility gets `Composition`, which names the DESTINATION and
+        # asserts no taxonomy: it is true exactly when the link is offered,
+        # because the link is offered exactly when there is one to open.
+        # Nothing is invented either way and `sector_canonical` is untouched.
+        if d.has_sector(sector):
+            word = d.sector_word(sector, ticker)
+        elif is_confirmed_fund(asset_type):
+            word = "Fund"
+        else:
+            word = "Composition"
         return (
             f'<a href="{d.esc(href(model_id, ticker))}">'
             f'<span class="u-sr">Fund detail for {d.esc(ticker.upper())}: </span>'

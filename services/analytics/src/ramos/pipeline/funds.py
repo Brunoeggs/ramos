@@ -283,7 +283,13 @@ def fund_identities_for(conn: Any, tickers: list[str]) -> frozenset[str]:
     - Ramos has stored a composition for it, which is what the EGG* funds
       have and is the only evidence available for a security no vendor typed.
 
-    Either is sufficient and neither is a label. An ordinary equity has
+    Either is sufficient and neither is a label. **The second is BOUNDED, and
+    the bound is not a detail:** stored composition counts only for a security
+    whose own `asset_type` is still a fund candidate, and only for a snapshot
+    that has constituents in it. A security the vendor has affirmatively typed
+    as something else keeps its old snapshot -- nothing here ever deletes one
+    -- and must not keep the fund identity with it. Evidence may settle a
+    question nobody answered; it may not overrule an answer. An ordinary equity has
     neither, which is what stops every holding becoming a link.
 
     One query for the whole table, like `fund_roles_for` beside it. The
@@ -297,7 +303,13 @@ def fund_identities_for(conn: Any, tickers: list[str]) -> frozenset[str]:
     gets the same 404 they always did.
     """
     try:
-        return funds_store.tickers_with_composition(conn, tickers)
+        # The candidate vocabulary is passed DOWN, not read up: `db/` is a
+        # store and which asset types may be a fund is policy. One
+        # definition either way -- `etf.FUND_CANDIDATE_TYPES` -- and the
+        # store never reaches into the Bloomberg domain to find it.
+        return funds_store.tickers_with_composition(
+            conn, tickers, sorted(etf.FUND_CANDIDATE_TYPES)
+        )
     except Exception:  # noqa: BLE001 - links, never the table
         # A plain ticker is a correct ticker, so this fails closed.
         #
