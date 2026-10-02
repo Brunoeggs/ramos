@@ -572,7 +572,14 @@ def drawdowns(history: PortfolioHistory, column_key: str) -> str:
 def stress_periods(history: PortfolioHistory) -> str:
     """The scenario registry's windows, measured on this analysis's calendar.
 
-    **Two readings per portfolio and two names.** A window's cumulative total
+    **The same replay the Scenarios screen publishes**, through
+    `scenarios.windowed.replay_over`: the opening session is the base rather
+    than a return, and the weights entering a period are the portfolio's
+    stated ones drifting from that period's own start. Both rules used to live
+    only inside `pipeline.scenarios.replay`, so this surface produced
+    plausible figures that disagreed with it for a period of the same name.
+
+    **Two readings per portfolio and two names.** A period's cumulative total
     return and its worst peak-to-trough fall are different quantities; this
     codebase has shipped the confusion of merging them and does not repeat it.
     Neither is a CAGR: annualizing a five-week crash would be a number nobody
@@ -615,8 +622,24 @@ def stress_periods(history: PortfolioHistory) -> str:
                 + f' <span class="u-sub">{esc(reading.note)}</span></td></tr>'
             )
             continue
+        # Looked up BY KEY against the header's own order, so a portfolio
+        # that could not be replayed leaves two marked absences in its own
+        # place rather than shifting the other one's figures left.
+        by_key = {c.key: c for c in reading.columns}
         cells = ""
-        for column in reading.columns:
+        for portfolio in history.columns:
+            column = by_key.get(portfolio.key)
+            if column is None or column.cumulative_return is None:
+                why = (
+                    column.note
+                    if column is not None and column.note
+                    else "This portfolio could not be replayed over this period."
+                )
+                cells += (
+                    f'<td class="num">{d.absent(why)}</td>'
+                    f'<td class="num">{d.absent(why)}</td>'
+                )
+                continue
             cells += (
                 f'<td class="num">{_pct(column.cumulative_return, "No return over this period.")}</td>'
                 f'<td class="num">{_pct(column.max_drawdown, "No drawdown measured over this period.")}</td>'
@@ -642,8 +665,9 @@ def stress_periods(history: PortfolioHistory) -> str:
             head,
             "".join(rows),
             caption=(
-                "Each period's cumulative total return and worst peak-to-trough "
-                "fall, measured over this analysis's own daily series"
+                "Each period's cumulative total return and worst "
+                "peak-to-trough fall, replayed from the period's own opening "
+                "session"
             ),
             id="hist-stress",
             tall=True,
@@ -651,20 +675,26 @@ def stress_periods(history: PortfolioHistory) -> str:
         + '<p class="hint">Periods and their dates come from the scenario '
         "registry this application already uses, with the reasoning for each "
         "recorded there. <b>Return</b> is the compounded total return over the "
-        "window; <b>Max Drawdown</b> is the deepest fall from a running peak "
+        "period; <b>Max Drawdown</b> is the deepest fall from a running peak "
         "inside it. They are different quantities and neither is annualized. "
         "A period this analysis does not reach is marked unavailable rather "
         "than estimated.</p>"
-        '<p class="hint">These figures are a <b>slice of this analysis\u2019s '
-        "own continuous path</b>, which is what makes them comparable with "
-        "every other figure on these pages. Two consequences worth knowing: "
-        "under a rebalancing policy coarser than daily the weights entering a "
-        "period are the drifted weights from the start of the analysis "
-        "window, not the weights as first set; and the slice includes the "
-        "move on the period\u2019s opening session. The Scenarios screen "
-        "replays a window from its own start instead, so its figures for a "
-        "period of the same name can differ slightly. Neither is wrong; they "
-        "are measuring from different places.</p>"
+        '<p class="hint">Each period is replayed from its own opening session, '
+        "by the calculation the Scenarios screen uses: the portfolio's target "
+        "weights at the start of the period, drifting from there under its "
+        "own rebalancing policy, with the opening session as the base the "
+        "rest are measured against.</p>"
+        + (
+            ""
+            if history.weights_are_canonical
+            else '<p class="hint">This book is held in share quantities. The '
+            "Scenarios screen re-values those quantities at each period's own "
+            "first priced session, while this table replays one weight vector "
+            "for both portfolios — because the portfolio beside it is a "
+            "proposal, which has no quantities to re-value. The two screens "
+            "are answering slightly different questions for a book of this "
+            "kind, so their figures for the same period need not match.</p>"
+        )
     )
 
 

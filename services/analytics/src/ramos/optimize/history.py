@@ -11,8 +11,8 @@ already canonical before Part 7 existed:
     the wealth path         analytics.series.wealth_index
     the underwater curve    analytics.metrics.drawdown_curve
     drawdown episodes       analytics.metrics.drawdown_episodes
-    a window's return       analytics.stats.compound
     stress period dates     scenarios.registry.ALL_WINDOWS
+    stress period figures   scenarios.windowed.replay_over
 
 The only thing Part 7 contributed to that list is `calendar_years_of`, which
 is an *extraction* of `calendar_years` so a security's own column can be
@@ -59,19 +59,14 @@ from ramos.analytics.metrics import (
     drawdown_curve,
     drawdown_episodes,
 )
-from ramos.analytics.stats import compound
+from ramos.portfolio.types import ConstructionMode, RebalancePolicy
 from ramos.scenarios.registry import ALL_WINDOWS
 from ramos.scenarios.types import HistoricalWindow
+from ramos.scenarios.windowed import replay_over
 
 #: How many monthly rows one page shows. The roadmap's figure, and a year of
 #: them, so a page boundary falls where a reader already expects one.
 MONTHS_PER_PAGE = 12
-
-#: The fewest sessions a stress window must contribute before a reading is
-#: offered for it. Below this the "return over the window" is a handful of days
-#: wearing a crisis's name, which is worse than saying the history does not
-#: reach.
-MIN_STRESS_SESSIONS = 10
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,6 +158,11 @@ class StressColumn:
     label: str
     cumulative_return: float | None = None
     max_drawdown: float | None = None
+    #: Why this portfolio has no figures for this period. A column that could
+    #: not be replayed keeps its POSITION in the row -- dropping it shifted
+    #: every later cell one place left, so the surviving portfolio's numbers
+    #: appeared under the other one's heading.
+    note: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -199,6 +199,22 @@ class PortfolioHistory:
     observations: int = 0
     #: The stamp of the analysis every figure above was read from.
     context_hash: str = ""
+    #: How this book expresses its position sizes.
+    #:
+    #: It decides one sentence on the stress table and nothing else. A replay
+    #: of a SHARE-QUANTITY book re-values its quantities at the period's own
+    #: first priced session, while this surface replays one weight vector --
+    #: because the thing beside it is a proposal, which has no quantities to
+    #: re-value. For a weight model the two are the same vector and the
+    #: figures agree exactly; for shares they are answering slightly
+    #: different questions, and the screen says so rather than implying an
+    #: equivalence that does not hold there.
+    construction_mode: str = ""
+
+    @property
+    def weights_are_canonical(self) -> bool:
+        """True when a replay here and on Scenarios start from one vector."""
+        return self.construction_mode == ConstructionMode.WEIGHT_MODEL.value
 
     def column(self, key: str) -> SeriesHistory | None:
         """By KEY, never by position.
@@ -241,6 +257,19 @@ class PortfolioHistory:
         index = min(max(int(page), 1), self.pages)
         start = (index - 1) * MONTHS_PER_PAGE
         return self.month_labels[start : start + MONTHS_PER_PAGE]
+
+
+def _policy(name: str) -> RebalancePolicy:
+    """The portfolio's own rebalancing convention, or the engine's default.
+
+    Mirrors `pipeline.optimize._rebalance`, which resolves the same string for
+    the comparison this history is read from -- so a window replay and the
+    series beside it cannot disagree about how often the book rebalances.
+    """
+    try:
+        return RebalancePolicy(name)
+    except ValueError:
+        return RebalancePolicy.QUARTERLY
 
 
 def _balances(
@@ -342,93 +371,110 @@ def _series_history(
 def _stress(
     windows: Sequence[HistoricalWindow],
     columns: Sequence[SeriesHistory],
+    days: Sequence[date],
+    asset_returns: Mapping[str, Sequence[float]],
+    weights: Mapping[str, Mapping[str, float]],
+    policy: RebalancePolicy,
 ) -> tuple[StressReading, ...]:
-    """Each registry window, measured over the analysis's own calendar.
+    """Each registry window, through the SAME replay the Scenarios screen uses.
 
-    **The dates are the scenario registry's and nothing else's.** No window is
-    invented here, none is looked up, and none is taken from general knowledge
-    of when a crisis ran -- `scenarios.registry` is where those dates live, the
-    rationale for each is recorded beside it, and two registries that disagree
-    by a fortnight are two different scenarios.
+    **Not a slice of this analysis's own path, which is what this used to be.**
+    That produced plausible numbers that disagreed with the Scenarios screen
+    for a period of the same name, for two reasons now fixed in one place --
+    `scenarios.windowed.replay_over` holds both:
 
-    What this does NOT do is call `pipeline.scenarios.replay`. That function
-    loads a portfolio and its prices from the database and would, per window
-    per portfolio, re-read history the optimisation context already holds --
-    and would measure it over a window of its own choosing rather than over the
-    one every other figure on these pages uses. The canonical daily series is
-    already in hand; a stress window is a slice of it.
+      - the opening session is the base every later return is measured
+        against, not a return, so the move INTO the period is excluded;
+      - the weights entering the period are the portfolio's stated weights
+        drifting from the window's own start, not whatever drift had
+        accumulated since the analysis began.
 
-    **Coverage is reported, never assumed.** A window the analysis reaches only
-    part of says so with the dates it actually covers, and one it does not
-    reach at all is unavailable rather than measured over whatever happens to
-    overlap. A portfolio of recently-listed funds genuinely cannot be replayed
-    over 2008, and saying so is the answer.
+    The dates are the scenario registry's and nothing else's. No window is
+    invented here, none is looked up, and none comes from general knowledge of
+    when a crisis ran -- the rationale for each is recorded beside it, and two
+    registries that disagree by a fortnight are two different scenarios.
+
+    What this still does NOT do is call `pipeline.scenarios.replay`: that
+    function takes a connection and a portfolio id, and the Optimized column
+    is a PROPOSAL that exists only inside the request, on a surface whose
+    database session is already closed. The two surfaces share the arithmetic
+    instead, which is the thing that has to agree.
     """
-    if not columns or not columns[0].days:
+    if not columns or not days:
         return ()
-    calendar = columns[0].days
-    first, last = calendar[0], calendar[-1]
+    first, last = days[0], days[-1]
 
     out: list[StressReading] = []
     for window in windows:
-        span = [i for i, d in enumerate(calendar) if window.start <= d <= window.end]
-        if len(span) < MIN_STRESS_SESSIONS:
+        # **ONE READING PER PORTFOLIO, ALWAYS.** The header carries two
+        # columns per portfolio; emitting a row with fewer put the surviving
+        # portfolio's figures under the missing one's heading. A column that
+        # could not be replayed takes its place with its own reason instead.
+        readings: list[StressColumn] = []
+        note = ""
+        available = False
+        sessions = 0
+        effective_start: date | None = None
+        effective_end: date | None = None
+        for column in columns:
+            reading = replay_over(
+                window,
+                days,
+                asset_returns,
+                weights.get(column.key) or {},
+                policy=policy,
+            )
+            readings.append(
+                StressColumn(
+                    key=column.key,
+                    label=column.label,
+                    cumulative_return=reading.cumulative_return,
+                    max_drawdown=reading.max_drawdown,
+                    note="" if reading.available else reading.note,
+                )
+            )
+            if not reading.available:
+                note = note or reading.note
+                continue
+            available = True
+            sessions = max(sessions, reading.sessions)
+            effective_start = reading.effective_start
+            effective_end = reading.effective_end
+
+        if not available:
             out.append(
                 StressReading(
                     window=window,
-                    note=(
-                        "This analysis covers "
-                        f"{first.isoformat()} to {last.isoformat()}, which "
-                        "does not reach this period."
-                        if not span
-                        else f"Only {len(span)} session(s) of this period fall "
-                        "inside the analysis window, too few to measure it."
+                    note=note
+                    or (
+                        f"This analysis covers {first.isoformat()} to "
+                        f"{last.isoformat()}, which does not reach this "
+                        "period."
                     ),
                 )
             )
             continue
 
-        lo, hi = span[0], span[-1]
-        # **Against the calendar's ENDS, not against the slice's.**
-        # `calendar[lo]` is the first session at or AFTER the window opens, so
-        # comparing it to `window.start` demanded a session on exactly that
-        # date -- and the calendar is the intersection across every holding, so
-        # one security missing one bar marked a fully-covered window partial.
-        # Measured: a window wholly inside the analysis reported "covers only
-        # part of this period".
+        # **Coverage is judged against the analysis calendar's ENDS.**
+        # Comparing the slice's own first and last sessions would demand a
+        # session on exactly the window's boundary dates, so one security
+        # missing one bar marked a fully covered window partial.
         complete = first <= window.start and last >= window.end
-        # **Partial coverage is partial, and the dates say so.** A window the
-        # analysis enters half way through produces a real number over a real
-        # sub-period; presenting it under the full period's name would be the
-        # fabrication this whole section is written to avoid.
-        readings: list[StressColumn] = []
-        for column in columns:
-            sliced = list(column.returns[lo : hi + 1])
-            _w, curve = drawdown_curve(sliced)
-            total = compound(sliced)
-            trough = min(curve) if curve else None
-            readings.append(
-                StressColumn(
-                    key=column.key,
-                    label=column.label,
-                    cumulative_return=total if total is not None and math.isfinite(total) else None,
-                    max_drawdown=trough if trough is not None and math.isfinite(trough) else None,
-                )
-            )
         out.append(
             StressReading(
                 window=window,
                 complete=complete,
                 available=True,
-                sessions=len(span),
-                effective_start=calendar[lo],
-                effective_end=calendar[hi],
+                sessions=sessions,
+                effective_start=effective_start,
+                effective_end=effective_end,
                 columns=tuple(readings),
                 note=(
                     ""
                     if complete
-                    else "The analysis window covers only part of this period; "
-                    "the figures are for the dates shown, not the whole period."
+                    else "The analysis window covers only part of this "
+                    "period; the figures are for the dates shown, not the "
+                    "whole period."
                 ),
             )
         )
@@ -454,6 +500,11 @@ def build(run: Any) -> PortfolioHistory:
         )
 
     columns: list[SeriesHistory] = []
+    # The stated weight vector behind each column, which is what a window
+    # replay starts from. `PortfolioPerformanceSummary.weights` is the vector
+    # the comparison measured that column with, so this cannot drift from the
+    # history drawn beside it.
+    weights: dict[str, dict[str, float]] = {}
     for index, column in enumerate(comparison.columns):
         series = getattr(column, "series", None)
         wealth = tuple(getattr(column, "wealth", ()) or ())
@@ -462,9 +513,16 @@ def build(run: Any) -> PortfolioHistory:
             # line at the starting balance is indistinguishable from a
             # portfolio that went nowhere.
             continue
+        key = "provided" if index == 0 else "optimized"
+        held = tuple(getattr(column, "weights", ()) or ())
+        if len(held) == len(context.tickers):
+            weights[key] = {
+                ticker: float(value)
+                for ticker, value in zip(context.tickers, held)
+            }
         columns.append(
             _series_history(
-                "provided" if index == 0 else "optimized",
+                key,
                 str(getattr(column, "label", "") or ""),
                 series.days,
                 series.returns,
@@ -526,11 +584,22 @@ def build(run: Any) -> PortfolioHistory:
         assets=tuple(assets),
         year_labels=tuple(sorted(year_labels)),
         month_labels=tuple(sorted(month_labels)),
-        stress=_stress(ALL_WINDOWS, columns),
+        stress=_stress(
+            ALL_WINDOWS,
+            columns,
+            days,
+            context.asset_returns,
+            weights,
+            # The portfolio's OWN policy, which is what
+            # `pipeline.scenarios.replay` uses for the same book. A different
+            # policy here would be a different replay wearing the same name.
+            _policy(context.identity.rebalance_policy),
+        ),
         start_balance=float(comparison.columns[0].start_balance),
         objective_label=str(comparison.objective_label or ""),
         analysis_start=comparison.analysis_start,
         analysis_end=comparison.analysis_end,
         observations=int(comparison.observations or 0),
         context_hash=str(comparison.context_hash or ""),
+        construction_mode=str(context.identity.construction_mode or ""),
     )
