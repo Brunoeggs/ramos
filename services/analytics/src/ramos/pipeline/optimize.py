@@ -41,6 +41,7 @@ from ramos.optimize import allocation, engine
 from ramos.optimize import comparison as comparison_engine
 from ramos.optimize import expected as expected_returns
 from ramos.optimize import frontier as frontier_engine
+from ramos.optimize import lab as lab_engine
 from ramos.optimize.context import (
     READING_ONLY_DIAGNOSTICS,
     SEVERITY_FATAL,
@@ -971,6 +972,16 @@ class StrategyRun:
     #: answer to a question the reader has just been told has none -- and for
     #: a window with no expected returns, where the y axis does not exist.
     frontier: frontier_engine.Frontier | None = None
+    #: RC16 Part 6. The frontier laboratory, built only when asked for -- the
+    #: Proposal view does not need a hundred solved portfolios, a correlation
+    #: matrix or a per-asset table, and solving a hundred targets to render a
+    #: page that draws twenty-one would be paying for an answer nobody reads.
+    #:
+    #: When it IS asked for, `frontier` above is the laboratory's own curve
+    #: rather than a second sweep: one `lab.build` runs, and the two fields
+    #: point at the same `Frontier`. There is no arrangement in which the
+    #: chart and the hundred-row table come from different calls.
+    lab: lab_engine.FrontierLab | None = None
 
     @property
     def ok(self) -> bool:
@@ -1041,6 +1052,7 @@ def run(
     request: OptimizationRequest,
     *,
     version_no: int | None = None,
+    with_lab: bool = False,
 ) -> StrategyRun:
     """Build the analysis once, optimise in it, and measure both sides against it.
 
@@ -1087,7 +1099,54 @@ def run(
     # successful ones beside a refusal would be showing an answer to a question
     # nobody asked, under an error message explaining that there is no answer.
     if not proposal.is_ok:
-        return StrategyRun(context=context, proposal=proposal)
+        # **The FRONTIER is not the objective's, though, and still stands.**
+        #
+        # The efficient frontier is the constrained mean-variance curve: it is
+        # a function of the context and the constraints, and the objective
+        # chooses only where the Optimized marker goes. So an objective that
+        # refuses -- maximum Sharpe with no stored rate, an infeasible return
+        # floor, a CVaR run that did not settle -- must not take the whole
+        # laboratory down with it, which is what returning here unconditionally
+        # did: five sections replaced by one sentence about a dropdown that has
+        # no bearing on any of them.
+        #
+        # The marker goes, because there is no proposal to mark. Everything
+        # else is built from the same context as always.
+        if not with_lab:
+            return StrategyRun(context=context, proposal=proposal)
+        refused_lab = lab_engine.build(
+            context.state,
+            scoped.constraints,
+            scoped.expected or context.expected_returns.supplied,
+            risk_free_rate=resolved_rate(context, scoped),
+            provided_weights=provided,
+            proposed_weights=None,
+            names={a.ticker: a.name for a in context.assets if a.name},
+            context_hash=stamp,
+            config_hash=proposal.config_hash,
+        )
+        # **The same identity check as the OK path.** It was asymmetric:
+        # a refused objective still renders a full laboratory, so it needs the
+        # same guarantee that the curve beside it was measured on the risk
+        # model and window the proposal was. No mismatch is reachable today --
+        # both are stamped from this one `context.state` -- and a guard that
+        # exists on one path and not its twin is how that stops being true.
+        curve = refused_lab.frontier
+        if curve is not None and proposal.risk_config_hash and (
+            curve.risk_config_hash != proposal.risk_config_hash
+            or curve.window_start != proposal.window_start
+            or curve.window_end != proposal.window_end
+        ):
+            raise ContextMismatch(
+                "the frontier was computed on a different risk model or "
+                "window from the refusal it is drawn beside"
+            )
+        return StrategyRun(
+            context=context,
+            proposal=proposal,
+            frontier=curve,
+            lab=refused_lab,
+        )
 
     label = proposal.objective.label
     summary = comparison_engine.compare(
@@ -1125,7 +1184,16 @@ def run(
     # rate is `resolved_rate` on the same request, and the constraints are the
     # request's own -- so the curve explains THIS proposal rather than a
     # neighbouring one. Both hashes are stamped and checked below.
-    curve = frontier_engine.build(
+    #
+    # RC16 Part 6: `with_lab` swaps the twenty-one-point sweep for the
+    # hundred-point laboratory. It is the SAME function underneath --
+    # `lab.build` calls `frontier.build` and hands back the curve it got --
+    # so the Frontier view and the Proposal view differ in how many targets
+    # were requested and in nothing else. `run` goes on to check the
+    # laboratory's curve against the proposal exactly as it checks the plain
+    # one, because it is the same object.
+    bench = lab_engine if with_lab else frontier_engine
+    built = bench.build(
         context.state,
         scoped.constraints,
         scoped.expected or context.expected_returns.supplied,
@@ -1135,7 +1203,27 @@ def run(
         proposed_label=label,
         context_hash=stamp,
         config_hash=proposal.config_hash,
+        # `names` is the laboratory's alone -- the plain sweep draws no asset
+        # table and has nowhere to put one. Passed this way rather than added
+        # to `frontier.build`'s signature, which would be a parameter that
+        # function never reads.
+        **(
+            {"names": {a.ticker: a.name for a in context.assets if a.name}}
+            if with_lab
+            else {}
+        ),
     )
+    laboratory = built if with_lab else None
+    curve = built.frontier if with_lab else built
+    if curve is None:
+        # `lab.build` always carries the curve it was given, including on a
+        # refusal, so this is unreachable -- and is a refusal rather than an
+        # attribute error on the day it is not, because the checks below read
+        # the curve's identity and a missing one must not read as a match.
+        raise ContextMismatch(
+            "the frontier laboratory returned no curve to check against the "
+            "proposal beside it"
+        )
     # **COMPARED AGAINST WHAT THE CURVE CONSUMED, not against what it was
     # handed.** The first version compared `curve.context_hash` with the very
     # variable that had just been passed in as `context_hash`, so it could not
@@ -1177,4 +1265,5 @@ def run(
             1.0 - math.fsum(optimized) if optimized is not None else None
         ),
         frontier=curve,
+        lab=laboratory,
     )

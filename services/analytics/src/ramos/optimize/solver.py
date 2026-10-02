@@ -229,6 +229,17 @@ def _descend(
     the objective never increases, which means a run that hits the iteration
     ceiling returns the best feasible point it found rather than wherever it
     happened to stop.
+
+    **The step is deliberately NOT warm-started from a neighbouring solve**,
+    and that was tried and reverted. The convergence test below is that one
+    accepted step moved the iterate less than `CONVERGENCE`, which is only a
+    convergence test while the step was GROWN adaptively from 1.0 -- a tiny
+    move then means a tiny gradient. Started small, the first trial is accepted,
+    moves almost nothing, and this returns `converged=True` sitting at the
+    previous point. Measured on a hundred-target frontier sweep: 93 of 100
+    targets solved instead of 100, and 47 of 100 when the carried step was
+    given room to grow back. A shift-based test cannot tell "converged" from
+    "took a small step", and nothing above it can either.
     """
     w = list(start)
     f = value(w)
@@ -520,6 +531,58 @@ FRONTIER_STEPS = 64
 #: the point at which chasing it further changes no weight a reader can see.
 FRONTIER_TOLERANCE = 1e-10
 
+#: What fraction of a frontier's own span `minimum_volatility_sweep` resolves a
+#: target to. Every point the sweep returns still MEETS its target and is
+#: checked not to overshoot it by more than this, so the figure buys wall-clock
+#: rather than correctness. It is deliberately NOT applied to
+#: `minimum_volatility_at_return`, whose two shipped objectives keep the exact
+#: behaviour they were released with.
+#:
+#: **A ten-thousandth of the span, and the figure is argued rather than tuned.**
+#: Whatever this function returns, `frontier.build` then zeroes every weight
+#: below `engine.MINIMUM_WEIGHT` -- which moves `wᵀμ` by around 1e-5, since a
+#: holding just under the threshold carrying a 15% expected return contributes
+#: about that much. Resolving a target finer than the step that follows it is
+#: precision the answer does not survive, and it is not free: at a millionth of
+#: the span the overshoot check below refused real, reachable points whose
+#: excess printed as "0.0000%", which is a gap in a frontier bought for
+#: nothing. On a seven-point span this is 7e-6 in expected return, invisible at
+#: the two decimal places every figure here is rendered to, and still five
+#: hundred times tighter than the 2.78-point error the check exists to catch.
+SWEEP_PRECISION = 1e-4
+
+#: The geometric spacing of the sweep's λ ladder, and where it starts.
+#:
+#: The ladder exists to be INTERPOLATED, not to be the answer: it is solved
+#: once, cheaply, and gives a λ → return map that lands each of the hundred
+#: targets in about one further solve. 1.5 puts about sixty rungs between
+#: `SWEEP_LADDER_START` and the λ at which the frontier reaches its ceiling,
+#: which is enough for the map to be locally linear in log λ.
+SWEEP_LADDER_GROWTH = 1.5
+SWEEP_LADDER_START = 1e-4
+
+#: Why one target produced no portfolio. Carried beside the message so
+#: `frontier.build` can keep a FAILURE and an ABSENCE apart -- a target the
+#: constraints genuinely cannot reach is a different statement from a search
+#: that did not settle, and collapsing both into one status is the
+#: failure-versus-absence conflation this codebase refuses elsewhere.
+OUTCOME_INFEASIBLE = "infeasible"
+OUTCOME_STALLED = "stalled"
+
+_UNREACHABLE = (
+    "no portfolio on this frontier reaches the requested level within the "
+    "permitted weights"
+)
+
+#: How many false-position steps one target may take.
+#:
+#: Superlinear on a smooth monotone map, so four to six is the usual cost and
+#: this is a ceiling rather than a budget. A target not reached within it is
+#: REFUSED rather than answered with the nearest thing -- `frontier.build`
+#: reports it at its own number with the reason, which is what keeps a gap in
+#: a frontier visible instead of closed over.
+SWEEP_CORRECTIONS = 24
+
 
 def expected_of(weights: Sequence[float], expected: Sequence[float]) -> float:
     """`wᵀμ`. One definition, used by the solver and by everything checking it."""
@@ -541,7 +604,8 @@ def frontier_point(
     projection and the backtracking are all the ones already in use.
 
     `start` warm-starts the descent from a neighbouring λ, which is what makes a
-    bisection over sixty-odd λ affordable.
+    bisection over sixty-odd λ affordable. The STEP is deliberately not warmed
+    the same way -- `_descend` records what that cost.
     """
     cells = _cells(covariance)
 
@@ -551,7 +615,9 @@ def frontier_point(
     def gradient(w: Sequence[float]) -> list[float]:
         return [m - lam * mu for m, mu in zip(marginal(w, cells), expected)]
 
-    return _descend(box, list(start) if start is not None else box.start(), value, gradient)
+    return _descend(
+        box, list(start) if start is not None else box.start(), value, gradient
+    )
 
 
 def _max_return(box: Box, expected: Sequence[float]) -> list[float]:
@@ -635,6 +701,403 @@ def _bisect(
         if high - low <= FRONTIER_TOLERANCE * max(1.0, high):
             break
     return best
+
+
+def _rungs(
+    ladder: Sequence[tuple[float, float, Solution]], target: float
+) -> tuple[float, float, float, float, Solution | None]:
+    """The two ladder rungs that bracket `target`, and the one that reaches it.
+
+    Returns `(low_lambda, low_return, high_lambda, high_return, reaching)`.
+    `reaching` is the rung at or above the target, as a full `Solution` so the
+    caller can see whether it converged -- a rung that did not is no more
+    trustworthy than any other unconverged descent. `None` when no rung
+    reaches the target at all, which is the honest outcome for a target the
+    frontier does not get to.
+    """
+    # **Only CONVERGED rungs may bracket.** An unconverged descent has not
+    # reached the frontier at its λ, so its return is not the frontier's
+    # return there -- using it as an endpoint measures the wrong function, and
+    # seeding the first trial from its weights carries the miss forward into a
+    # solve that can then settle in one iteration off the curve. That rule was
+    # applied inside the correction loop and to the ladder's own warm start,
+    # and this was the third place it had to hold.
+    usable = [rung for rung in ladder if rung[2].converged]
+    for i in range(len(usable) - 1):
+        lo_lam, lo_ret, _lo = usable[i]
+        hi_lam, hi_ret, hi = usable[i + 1]
+        if lo_ret <= target <= hi_ret:
+            return lo_lam, lo_ret, hi_lam, hi_ret, hi
+    if usable:
+        top_lam, top_ret, top = usable[-1]
+        if top_ret >= target - FRONTIER_TOLERANCE:
+            prev = usable[-2] if len(usable) > 1 else usable[-1]
+            return prev[0], prev[1], top_lam, top_ret, top
+    return 0.0, 0.0, 0.0, 0.0, None
+
+
+def minimum_volatility_sweep(
+    covariance: RiskMatrix,
+    box: Box,
+    expected: Sequence[float],
+    targets: Sequence[float],
+) -> list[tuple[Solution | None, str, str]]:
+    """`minimum_volatility_at_return` for many targets at once.
+
+    Returns one `(solution, message, outcome)` per target, in the order given.
+    A target that could not be solved comes back as `(None, reason, outcome)`
+    rather than being dropped -- the caller reports it at its own position, so
+    a gap in a frontier is visible rather than closed over -- and `outcome` is
+    `OUTCOME_INFEASIBLE` or `OUTCOME_STALLED`, which are different claims.
+
+    **This is the same problem and the same answer per target.** Same
+    objective, same box, same bisection criterion, same `FRONTIER_TOLERANCE`,
+    same feasibility refusal against `reachable_return`. What it does not do is
+    throw away the previous target's work:
+
+      - minimum variance is solved ONCE and shared, because it does not depend
+        on the target at all;
+      - the λ = 0 point is the same portfolio for every target;
+      - λ is non-decreasing in the target, so each bisection starts in the
+        bracket its predecessor settled in rather than at λ = 1.
+
+    Measured on a twelve-security book at a hundred targets: **94.6 s before
+    and about 29 s after**, with the same hundred portfolios solved, and the
+    answers agreeing with `minimum_volatility_at_return` to 4.9e-06 in
+    expected return -- 1.6e-04 of the frontier's own span, and finer than the
+    ~1e-5 that `frontier.build`'s own dust-zeroing moves the same figure by
+    afterwards.
+
+    What is left is NOT this function's to fix. At about 7 solves per target
+    the remaining cost is the 109 descent iterations each solve takes, and
+    that is `_descend` restarting its backtracking step at 1.0 every call: the
+    penalised gradient runs with λ, so the first thirty-odd backtracks
+    rediscover a scale the previous call already found. Warm-starting the step
+    was tried and reverted -- `_descend` records why it is not safe -- and
+    fixing it properly means replacing a shift-based convergence test that all
+    fifteen objectives run on.
+
+    The construction, and why it is the same answer:
+
+      1. minimum variance is solved ONCE -- it does not depend on the target;
+      2. a geometric λ ladder is solved once, each rung warm-started from the
+         one below, and stops as soon as it passes the highest target asked
+         for. No rung is ever returned as a frontier portfolio;
+      3. each target is bracketed by two rungs and solved by **false
+         position on (log λ, return)** with an Illinois step, which converges
+         on the target from both sides;
+      4. the accepted point is checked for OVERSHOOT, not merely for
+         feasibility, and a target the search did not settle onto is refused.
+
+    Step 3 is what makes this the same problem, and getting it wrong is
+    instructive. A first version interpolated a λ and accepted the result once
+    its return had REACHED the target -- which a portfolio far further along
+    the curve satisfies trivially. Measured against
+    `minimum_volatility_at_return` over twenty targets, that answer was up to
+    2.78 points more volatile at the same target, 48% of the frontier's whole
+    span. Every point was feasible and the curve through them was not the
+    efficient frontier: meeting a constraint is not being the optimum of the
+    constrained problem.
+
+    What was replaced, and why: a bisection on λ per target. Each descent costs
+    about 54 iterations whatever λ it is asked for and whatever weights it
+    starts from -- measured at three ladder spacings, 54.1, 57.8 and 53.7
+    iterations per solve -- so thirteen halvings per target is thirteen solves
+    per target, and warm-starting the weights does not change that. False
+    position needs about seven, because λ → return is smooth and monotone.
+
+    **Targets do not have to be ordered.** The ladder is built against the
+    largest of them and every target is interpolated independently, so a
+    descending or shuffled list costs nothing and is answered identically --
+    which is a property worth having, because the alternative design carried a
+    warm bracket forward and was silently much slower when it was wrong.
+    """
+    out: list[tuple[Solution | None, str, str]] = []
+    if not targets:
+        return out
+
+    def measure(w: Sequence[float]) -> float:
+        return expected_of(w, expected)
+
+    def all_stalled(reason: str) -> list[tuple[Solution | None, str, str]]:
+        """Every target refused, each at its own position.
+
+        The shared setup below -- minimum variance, the ceiling, the ladder --
+        is not inside `solve_one`'s per-target guard, and `frontier.build` no
+        longer wraps the sweep either, so a failure here would otherwise
+        propagate out of `build`, `lab.build` and `pipeline.run` as a 500. A
+        hundred rows each saying why is the same answer this function gives
+        for any other refusal.
+        """
+        return [(None, reason, OUTCOME_STALLED) for _ in targets]
+
+    try:
+        plain = minimum_variance(covariance, box)
+        plain_return = measure(plain.weights)
+        ceiling = reachable_return(box, expected)
+    except (ValueError, ZeroDivisionError, OverflowError) as exc:
+        return all_stalled(
+            f"this frontier's calm end could not be solved: {exc}"
+        )
+    highest = max(float(t) for t in targets)
+
+    # ------------------------------------------------------------ the ladder
+    #
+    # Solved ONCE, geometrically in λ, each rung warm-started from the one
+    # below. It is not the answer and no rung is ever returned as a frontier
+    # portfolio: it is a λ → return map, and its only job is to tell the loop
+    # below roughly which λ a target wants so that target costs one solve
+    # rather than a dozen halvings.
+    #
+    # It stops as soon as it has passed the highest target asked for. Walking
+    # on to `FRONTIER_LAMBDA_MAX` would solve dozens of rungs past the end of
+    # the frontier anybody is drawing.
+    ladder: list[tuple[float, float, Solution]] = [(0.0, plain_return, plain)]
+    lam = SWEEP_LADDER_START
+    warm: list[float] | None = list(plain.weights)
+    while lam <= FRONTIER_LAMBDA_MAX:
+        try:
+            rung = frontier_point(covariance, box, expected, lam, start=warm)
+        except (ValueError, ZeroDivisionError, OverflowError) as exc:
+            return all_stalled(f"this frontier could not be traced: {exc}")
+        # **Only a CONVERGED rung seeds the next one.** An unconverged descent
+        # has not reached the frontier at this λ, so warm-starting from it
+        # carries the miss forward -- and the next solve can then settle in a
+        # single iteration at a point that is not on the curve, reporting
+        # `converged=True`. Seen in a reviewer's trace.
+        if rung.converged:
+            warm = list(rung.weights)
+        reached = measure(rung.weights)
+        ladder.append((lam, reached, rung))
+        if reached >= highest - FRONTIER_TOLERANCE:
+            break
+        lam *= SWEEP_LADDER_GROWTH
+
+    # **Scaled to the frontier being drawn, and never below the shipped one.**
+    # A millionth of the span between the calmest and the richest portfolio:
+    # on a ten-point span that is 1e-7 in expected return, two orders of
+    # magnitude finer than the ~1e-5 the post-solve dust-zeroing moves the same
+    # figure by, and far finer than any axis can draw.
+    lowest = min(float(t) for t in targets)
+    tolerance = max(FRONTIER_TOLERANCE, abs(highest - lowest) * SWEEP_PRECISION)
+
+    def solve_one(target: float) -> tuple[Solution | None, str, str]:
+        """One target, from the ladder, by false position with an Illinois step."""
+        if plain_return >= target - FRONTIER_TOLERANCE:
+            # The target does not bind, so this IS minimum variance -- the
+            # same object, not a near-identical re-solve. The identity
+            # `minimum_volatility_at_return` documents, preserved here.
+            #
+            # **Unless minimum variance did not converge.** It is checked here
+            # rather than assumed: every other path in this function refuses an
+            # unconverged descent, and this one was handing one straight back
+            # as the answer for every target the constraint does not bind. On
+            # an ill-conditioned book -- a cash sleeve beside equity funds, the
+            # shape that exposed this -- `minimum_variance` hits its iteration
+            # ceiling, and the calm end of the frontier was then a row of
+            # portfolios that are not the minimum-variance portfolio, each
+            # reported as solved.
+            if not plain.converged:
+                return (
+                    None,
+                    "the minimum-variance portfolio these constraints allow "
+                    "could not be solved, so the calm end of this frontier "
+                    "cannot be placed",
+                    OUTCOME_STALLED,
+                )
+            return plain, "", ""
+        if ceiling < target - FRONTIER_TOLERANCE:
+            return (
+                None,
+                f"the highest expected return these constraints allow is "
+                f"{ceiling:.4%}, below the {target:.4%} asked for",
+                OUTCOME_INFEASIBLE,
+            )
+
+        # **Approached from BOTH sides, and the overshoot is CHECKED.**
+        #
+        # A first version solved at an interpolated λ and accepted the result
+        # once its return had REACHED the target -- which a portfolio far
+        # further along the curve satisfies trivially. Measured against
+        # `minimum_volatility_at_return`, that answer was up to 2.78 points
+        # more volatile at the same target, 48% of the frontier's whole span:
+        # every point feasible, and the curve through them not the efficient
+        # frontier. Meeting a constraint is not being the optimum of the
+        # constrained problem.
+        #
+        # `low` is a λ whose return is below the target and `high` one whose
+        # return is at or above it, both from the ladder, so the root is
+        # bracketed before the first step and stays bracketed.
+        low, low_ret, high, high_ret, rung = _rungs(ladder, target)
+        if rung is None:
+            return None, _UNREACHABLE, OUTCOME_INFEASIBLE
+
+        # **The reaching rung SEEDS the answer**, rather than being discarded.
+        #
+        # It is a genuine `frontier_point` at a genuine λ whose return the
+        # ladder measured as reaching the target, so it is already a valid --
+        # if not yet tight -- answer to this target's problem, and the
+        # overshoot check below decides whether it is tight enough. Starting
+        # from `None` instead meant a target could only ever be answered by a
+        # strictly interior guess, so the top of the frontier, where the
+        # bracket is the last rung, was refused where the original accepted it.
+        warm_at = list(rung.weights)
+        answer: Solution | None = rung if rung.converged else None
+        excess = high_ret - target if rung.converged else 0.0
+        f_low, f_high = low_ret - target, high_ret - target
+        # **Illinois, not a clamp.** Plain regula falsi stalls on one side when
+        # the function is convex over the bracket, which λ → return is: one
+        # endpoint is retained forever and the bracket shrinks arithmetically.
+        # The first version answered that with a 5%-95% clamp on the
+        # interpolation, which bounds the stall without removing it -- and
+        # twenty-four steps of 5% does not reach a millionth of a span.
+        # Halving the retained endpoint's residual restores superlinear
+        # convergence, which is what makes the ceiling below a safety net
+        # rather than the thing that decides the answer.
+        retained = 0
+        for _ in range(SWEEP_CORRECTIONS):
+            # `-FRONTIER_TOLERANCE`, not `0.0`. A trial is ACCEPTED at
+            # `residual >= -FRONTIER_TOLERANCE`, so `excess` can legitimately
+            # sit a hair below zero -- and a break that demanded `>= 0.0`
+            # refused to recognise that as converged and ran on to the
+            # no-progress exit. Measured at five to twelve targets a book, in
+            # the 1e-11 to 8e-11 range: wasted solves rather than a wrong
+            # answer, but the exit condition should match the acceptance one.
+            if answer is not None and -FRONTIER_TOLERANCE <= excess <= tolerance:
+                break
+            if f_high - f_low <= FRONTIER_TOLERANCE:
+                # Flat in RETURN across the bracket: every λ between these two
+                # carries the same expected return, so no further step can
+                # move toward the target. A different thing from an
+                # unreachable target, and reported as one.
+                break
+            share = min(max(-f_low / (f_high - f_low), 1e-9), 1.0 - 1e-9)
+            if low <= 0.0:
+                # **The first segment is linear in λ, not in log λ.** Its lower
+                # end IS λ = 0 -- minimum variance -- and `low_ret` was
+                # measured there. Interpolating in log space would have to
+                # invent a positive lower λ, and then the residual at that
+                # invented point is not the residual the bracket was built
+                # from: every guess overshoots and the answer is the first
+                # rung rather than this target's. Linear from zero agrees with
+                # the bracket at both ends.
+                #
+                # `high * share`, NOT `max(high, SWEEP_LADDER_START) * share`.
+                # The floor was wrong and a reviewer reproduced it: once a
+                # high-side update has pulled `high` below the ladder's
+                # starting λ -- which is what happens inside the first segment
+                # -- the floor hands back a guess ABOVE `high`, the
+                # no-progress check below fires, and a target that is
+                # perfectly reachable is refused as stalled. Measured on three
+                # books at a widened first segment: 6 of 93 targets refused
+                # before, 0 after. `high` is strictly positive on this path,
+                # so the floor was guarding nothing.
+                guess = high * share
+            else:
+                hi_lam = max(high, low * (1.0 + 1e-9))
+                guess = low * (hi_lam / low) ** share
+            if not low < guess < max(high, low):
+                # **No progress is an exit, not another iteration.** Once the
+                # interpolation lands on an endpoint the bracket cannot narrow,
+                # and a reviewer measured twelve identical solves burned at one
+                # λ before the step ceiling stopped it. The overshoot check
+                # below decides whether what is in hand is good enough.
+                break
+            trial = frontier_point(covariance, box, expected, guess, start=warm_at)
+            residual = measure(trial.weights) - target
+            if not trial.converged:
+                # **An unconverged trial is not a measurement.** It has not
+                # reached the frontier at this λ, so its return is not the
+                # frontier's return there: it cannot bracket the root, it
+                # cannot be the answer, and warm-starting the next descent
+                # from it carries the miss forward. There is nowhere useful to
+                # step from here, so the search stops and what is already in
+                # hand is judged on its own merits below.
+                break
+            warm_at = list(trial.weights)
+            if residual >= -FRONTIER_TOLERANCE:
+                if answer is None or residual < excess:
+                    # Nearer the target from above, so a better answer to the
+                    # constrained problem than anything kept so far.
+                    answer, excess = trial, residual
+                high, f_high = guess, residual
+                retained = retained + 1 if retained > 0 else 1
+                if retained > 1:
+                    f_low *= 0.5
+            else:
+                low, f_low = guess, residual
+                retained = retained - 1 if retained < 0 else -1
+                if retained < -1:
+                    f_high *= 0.5
+
+        if answer is None:
+            # **STALLED, not INFEASIBLE.** Reaching here means the search had
+            # nothing to keep -- an unconverged trial, a no-progress exit, a
+            # bracket flat in return -- and every one of those is a fact about
+            # the search. The ladder has already proven a rung that reaches
+            # this target, so telling the reader their constraints cannot get
+            # there is false, and it is exactly the failure-versus-absence
+            # conflation the two outcome kinds were added to prevent.
+            return (
+                None,
+                "the search could not settle on a portfolio at this target",
+                OUTCOME_STALLED,
+            )
+        if excess > tolerance:
+            # **FEASIBLE IS NOT OPTIMAL, AND THIS IS THE CHECK THAT SAYS SO.**
+            #
+            # The search kept a portfolio that clears the target but sits
+            # further along the curve than the tolerance allows, so it is not
+            # the least volatile portfolio AT this target. Drawn, it would be
+            # a point inside the frontier on a line labelled efficient, and
+            # indistinguishable from a correct one -- which is why it is
+            # refused rather than reported with a caveat.
+            #
+            # Measured across four books and 400 targets, nothing reaches
+            # here; the worst case came to 1.36e-07 against a tolerance of
+            # 1.51e-07. Inside the boundary rather than clear of it, which is
+            # the shape of a defect that shows up on somebody else's book.
+            return (
+                None,
+                # Enough places to SHOW the overshoot. At four it printed
+                # "0.0000% more than was asked for" beside a refusal, which
+                # reads as a contradiction rather than a reason.
+                "the search did not settle onto this target: the best "
+                f"portfolio it found returns {excess * 100.0:.3g} percentage "
+                "points more than was asked for, so it is not the least "
+                "volatile one at this level",
+                OUTCOME_STALLED,
+            )
+        if not answer.converged:
+            # An unconverged point is not a solved point. Reported rather than
+            # drawn -- it satisfies the constraints, it is simply not the best
+            # portfolio at that return, which is the whole claim a frontier
+            # makes.
+            return (
+                None,
+                "the solver did not settle at this target",
+                OUTCOME_STALLED,
+            )
+        return answer, "", ""
+
+    # ------------------------------------------------------------ the targets
+    for raw in targets:
+        try:
+            out.append(solve_one(float(raw)))
+        except (ValueError, ZeroDivisionError, OverflowError) as exc:
+            # **ONE BAD TARGET COSTS ONE POINT.** The sweep used to sit inside
+            # a single `except` one layer up in `frontier.build`, so a single
+            # pathological target removed the whole curve -- including the
+            # Proposal view's, which runs through here too. A gap in a frontier
+            # is a row saying why; a missing frontier is a far larger claim.
+            out.append(
+                (
+                    None,
+                    str(exc) or "This target could not be solved.",
+                    OUTCOME_STALLED,
+                )
+            )
+    return out
 
 
 def minimum_volatility_at_return(

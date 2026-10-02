@@ -4303,3 +4303,135 @@ a.chip:focus-visible {
 @media (max-width: 720px) {
   .fr-legend { gap: var(--s-1) var(--s-3); }
 }
+
+
+/* ======================================================= RC16 Part 6
+   THE FRONTIER LABORATORY.
+
+   Three additions to the frontier figure above and one new figure. No
+   animation and no transition anywhere in this block, so a reduced-motion
+   preference has nothing to suppress. */
+
+/* A vertex per SOLVED frontier portfolio. Small, hollow and in the curve's own
+   hue: it has to be landable by a pointer without becoming a second visual
+   layer competing with the four named markers, which are the things a reader
+   is looking for. `cursor: help` is the same invitation `design.absent` uses
+   for a figure that carries an explanation. */
+.fr-vertex {
+  fill: var(--surface);
+  stroke: var(--accent);
+  stroke-width: 1.5;
+  cursor: help;
+}
+
+/* SECURITY DOTS. The colour is the security's canonical hue, handed in as
+   `--dot` by `charts.frontier_chart` -- one map for the whole page, so a dot
+   here and a band in the transition map are the same holding.
+
+   The ring is `--surface` rather than none: dots overlap, and without a gap
+   between two adjacent hues the pair reads as one larger mark. The same 2px
+   surface ring the allocation rings already use for the same reason. Colour is
+   never the only carrier -- every dot has its ticker in its own tooltip and a
+   row of its own in the table beneath. */
+.fr-dot circle {
+  fill: var(--dot, var(--ink-2));
+  stroke: var(--surface);
+  stroke-width: 2;
+  cursor: help;
+}
+
+/* ------------------------------------------------------- transition map */
+.tr { margin: 0; }
+.tr-svg { width: 100%; height: auto; display: block; }
+
+/* One rect per non-zero weight. `--band` is the security's canonical hue; the
+   hairline stroke in the surface colour is what keeps two adjacent bands of
+   similar hue from reading as one, which at a hundred columns matters more
+   than it does on a ring. `shape-rendering: crispEdges` stops a column a
+   fraction of a pixel wide being antialiased into a smear. */
+.tr-band {
+  fill: var(--band, var(--ink-2));
+  stroke: var(--surface);
+  stroke-width: 0.4;
+  shape-rendering: crispEdges;
+  cursor: help;
+}
+/* Cash is not a security and takes no categorical hue -- it reads as the
+   absence of a holding, which is what a recessive surface says. Matches
+   `palette.CASH_TONE`.
+
+   It carries a visible stroke because `--sunken` against `--surface` measures
+   about 1.1:1 in both themes: filled alone the band is indistinguishable from
+   a gap in the column, which is the one thing this chart must not say by
+   accident. The stroke is the band's own edge, not a second fill, so cash
+   still reads as quieter than every holding beside it. */
+.tr-cash { fill: var(--sunken); stroke: var(--ink-2); stroke-width: 0.6; }
+
+/* The legend that names a band or a dot. A swatch plus the ticker, because a
+   colour on its own identifies nothing -- and the ticker is the accessible
+   name, with the swatch `aria-hidden` so it is not announced as an image. */
+.fl-legend {
+  list-style: none;
+  margin: var(--s-2) 0 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s-1) var(--s-3);
+  font-size: var(--t-micro);
+  color: var(--muted);
+}
+.fl-key { display: flex; align-items: center; gap: var(--s-1); }
+.fl-swatch {
+  flex: none;
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  background: var(--tone, var(--ink-2));
+  box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--ink) 18%, transparent);
+}
+/* Cash takes no categorical hue -- it reads as the absence of a holding, which
+   is what `palette.CASH_TONE` says. Its swatch needs a visible edge for the
+   same reason its BAND does: `--sunken` against `--surface` is about 1.1:1, so
+   without a border the chip is invisible and the legend row reads as a label
+   with nothing beside it. */
+.fl-cash {
+  background: var(--sunken);
+  box-shadow: inset 0 0 0 1px var(--ink-2);
+}
+
+/* The ticker beside a security dot. Drawn rather than left to the tooltip,
+   because a tooltip is a mouse affordance: without it a sighted keyboard or
+   touch reader identified a security by hue alone, and three of the ten
+   validated hues sit below 3:1 against the surface -- which the palette is
+   allowed to do precisely BECAUSE every mark is also labelled. Placed by
+   `charts._sc_labels`, so labels that would collide are dropped; the dot and
+   its table row never are. */
+.fr-dot-label {
+  font-size: 11px;
+  fill: var(--muted);
+  paint-order: stroke;
+  stroke: var(--surface);
+  stroke-width: 3px;
+  stroke-linejoin: round;
+}
+
+/* The hundred-row table scrolls in both directions on anything narrow, so it
+   is a focusable region -- without `tabindex` a keyboard-only reader cannot
+   scroll it, and it is the authoritative reading of three of this page's five
+   sections. */
+/* `.fl-wide` is applied TO `.table-wrap`, not around it -- see
+   `frontier_ui.portfolios_table`. Wrapped around it, the outer div never
+   overflowed (the inner one has the smaller max-height), so it was a tab stop
+   where the arrow keys did nothing while the element that actually scrolls
+   had none. So no `overflow` or `max-height` here: `.table-wrap` owns both. */
+.fl-wide table { font-size: var(--t-micro); }
+.fl-wide thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--surface);
+}
+
+@media (max-width: 720px) {
+  .fl-legend { gap: var(--s-1) var(--s-2); }
+}

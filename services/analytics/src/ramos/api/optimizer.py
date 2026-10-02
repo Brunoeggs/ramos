@@ -23,7 +23,7 @@ from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 
 from ramos.api import design as d
-from ramos.api import charts, strategies_ui, workspace
+from ramos.api import charts, frontier_ui, strategies_ui, workspace
 from ramos.api.design import esc, icon
 from ramos.api.security import request_id_of, require_principal
 from ramos.db import portfolios as portfolio_store
@@ -91,10 +91,23 @@ def strategies_screen(
     # rather than a toggle, so the view works with scripting off and a
     # particular picture is a link somebody can send.
     scale: str = "normal",
+    # RC16 Part 6. Which of the Strategies views to draw. A query parameter on
+    # the EXISTING route rather than a route of its own, and that is an
+    # authorization decision rather than a convenience: `/models/{id}/strategies`
+    # is already classified `OPTIMIZER_RUN` in `platform.routes.ACCESS`, so the
+    # Frontier laboratory inherits exactly that permission and there is no new
+    # path for a classification to be forgotten on. An unclassified route is
+    # refused at runtime; one that nobody adds is not a route at all.
+    view: str = "proposal",
     error: str = "",
     done: str = "",
 ) -> Response:
     require_principal(request)
+
+    # Anything unrecognised is the proposal, not an error. A view name is not
+    # something a reader types, so a bad one means a stale link rather than a
+    # mistake worth refusing.
+    view = "frontier" if str(view).lower() == "frontier" else "proposal"
 
     # Parsed BEFORE the session, and a bad field is answered inline rather than
     # by a redirect. The redirect this replaces carried only the error back, so
@@ -160,6 +173,12 @@ def strategies_screen(
                         risk_free_rate=rate,
                         parameters=parameters,
                     ),
+                    # The hundred-point laboratory is built only for the view
+                    # that reads it. Solving a hundred targets to render a page
+                    # that draws twenty-one would be paying for an answer
+                    # nobody looks at -- and the Frontier view is reached by a
+                    # link, so a reader who does not want it never pays.
+                    with_lab=view == "frontier",
                 )
                 proposal = outcome.proposal
     except pipeline.PortfolioNotFound:
@@ -206,10 +225,23 @@ def strategies_screen(
     if done:
         body += d.callout(esc(done), icon_name="check")
 
+    # The secondary navigation. Links, so both views work with scripting off
+    # and a particular one is a URL somebody can send -- and so that moving
+    # between them preserves the objective, every constraint and every method
+    # parameter rather than silently resetting them, which is the defect
+    # `api/stats.py::_href` records one screen over.
+    body += d.segmented(
+        [
+            (_view_href(request, "proposal"), "Proposal", view == "proposal"),
+            (_view_href(request, "frontier"), "Frontier", view == "frontier"),
+        ],
+        label="Strategies view",
+    )
+
     body += d.section(
         _form(portfolios, chosen, objective, max_weight, min_weight, cash_floor,
               long_only, locked, min_return, max_volatility, cvar_confidence,
-              max_cvar, max_tracking_error, omega_threshold),
+              max_cvar, max_tracking_error, omega_threshold, view=view),
         heading="Portfolio Optimization",
     )
 
@@ -227,8 +259,17 @@ def strategies_screen(
             icon_name="alert",
             alert=True,
         )
+        # The objective refused, so there is no Optimized marker -- but the
+        # efficient frontier does not depend on the objective, and the reader
+        # came to this tab to see it. The refusal above says what is missing.
+        if view == "frontier" and outcome is not None:
+            body += _laboratory(outcome)
     elif outcome is not None:
-        body += _answer(request, outcome, chosen)
+        body += (
+            _laboratory(outcome)
+            if view == "frontier"
+            else _answer(request, outcome, chosen)
+        )
 
     return HTMLResponse(
         d.page(
@@ -418,6 +459,7 @@ def _form(
     max_cvar: str = "",
     max_tracking_error: str = "",
     omega_threshold: str = "",
+    view: str = "proposal",
 ) -> str:
     options = "".join(
         f'<option value="{esc(str(p["id"]))}"'
@@ -564,9 +606,15 @@ def _form(
         "</div>"
     )
 
+    # The hidden `view` field below carries which tab the reader is on
+    # through the submit. Without it, changing the objective from the Frontier
+    # tab would answer on the Proposal tab -- the selection honoured and the
+    # page silently somewhere else. A Python comment rather than an HTML one,
+    # because implementation commentary has no business in a served document.
     return f"""
 <form method="get" action="{action}" class="stack" data-strategies
       data-pending-message="Optimising. This reads the whole analysis window.">
+  <input type="hidden" name="view" value="{esc(view)}">
   <div class="field-row">
     {portfolio_field}
   </div>
@@ -614,6 +662,116 @@ def _form(
   <p class="hint" data-pending-status role="status"></p>
 </form>
 """
+
+
+def _view_href(request: Request, view: str) -> str:
+    """The current URL with the Strategies view swapped, and nothing else.
+
+    Every other choice on the page is preserved. Moving to the Frontier tab
+    must not reset the objective, the weight caps or the method parameter --
+    the whole point of the tab is to look at the same analysis another way.
+    """
+    # `error` and `done` go with it. They describe something that happened on
+    # the view being left -- a refused field, an adopted proposal -- and
+    # carrying them across re-shows a banner about an action the reader has
+    # already moved on from. `_growth_href` has the same shape and the same
+    # argument applies to it.
+    drop = {"view", "error", "done"}
+    params = {k: v for k, v in request.query_params.items() if k not in drop}
+    params["view"] = view
+    return f"{request.url.path}?{urlencode(params)}"
+
+
+def _laboratory(run: Any) -> str:
+    """The five Part-6 sections, in the order the roadmap names them.
+
+    Assets, correlations, the frontier, the transition map, the hundred
+    portfolios. **Every one reads the same `FrontierLab`**, which was built
+    from the same context as the proposal above it and carries the same
+    `context_hash`, so no section on this page can be describing a different
+    window, a different covariance or a different set of constraints from the
+    section beside it.
+    """
+    lab = getattr(run, "lab", None)
+    if lab is None:
+        # Reachable only if the view was rendered without the laboratory being
+        # asked for. A sentence rather than an empty page, for the reason
+        # `design.absent` exists: a reader who finds nothing cannot tell
+        # whether they missed it or the product lacks it.
+        return d.section(
+            d.callout(
+                "<p>The frontier laboratory was not built for this run.</p>",
+                icon_name="info",
+            ),
+            heading="Efficient Frontier",
+            meta="Not available",
+        )
+    if not lab.ok:
+        # **ONE refusal, not five empty sections.** The five surfaces describe
+        # one analysis; if that analysis has no frontier, five headings each
+        # reporting their own absence would read as five separate faults.
+        return d.section(
+            d.callout(
+                f"<p><strong>No efficient frontier could be built for this "
+                f"analysis.</strong> {esc(lab.message)}</p>",
+                icon_name="info",
+            ),
+            heading="Efficient Frontier Laboratory",
+            meta="Not available for this analysis",
+        )
+
+    window = ""
+    comparison = getattr(run, "comparison", None)
+    if comparison is not None and comparison.observations:
+        window = f"{d.count(comparison.observations)} sessions"
+
+    body = d.section(
+        frontier_ui.assets_table(lab),
+        heading="Efficient Frontier Assets",
+        meta=f"{d.count(len(lab.assets))} eligible securities",
+    )
+    body += d.section(
+        frontier_ui.correlations(lab),
+        heading="Asset Correlations",
+        meta="From the same covariance the frontier was swept over",
+    )
+    body += d.section(
+        frontier_ui.frontier_figure(lab, window_text=window),
+        heading="Efficient Frontier",
+        meta=f"{lab.solved} of {lab.requested} portfolios solved",
+    )
+    body += d.section(
+        frontier_ui.transition_map(lab),
+        heading="Transition Map",
+        meta="Lower risk on the left, higher risk on the right",
+    )
+
+    # **The count is stated before the table, not only inside it.** A section
+    # headed with a round number and showing fewer rows than it promises is
+    # the quietest way to overstate a frontier, so an incomplete sweep says so
+    # above the table as well as in its caption.
+    incomplete = ""
+    if not lab.complete:
+        incomplete = d.callout(
+            f"<p><strong>{lab.solved} of {lab.requested} frontier portfolios "
+            "could be solved.</strong> The targets that could not be are "
+            "listed below at their own numbers, each with the reason, rather "
+            "than left out of the table. No point here is interpolated or "
+            "substituted.</p>",
+            tone="warn",
+            icon_name="alert",
+        )
+    body += d.section(
+        incomplete + frontier_ui.portfolios_table(lab),
+        heading=frontier_ui.TABLE_HEADING,
+        meta=f"{lab.solved} solved of {lab.requested} requested",
+    )
+    body += d.section(
+        frontier_ui.provenance(lab),
+        heading="What This Frontier Assumes",
+        meta="The one analysis every section above was read from",
+    )
+    return body
 
 
 def _growth_href(request: Request, scale: str) -> str:
@@ -781,7 +939,13 @@ def _frontier(run: Any) -> str:
         return ""
     if not curve.ok:
         return d.section(
-            d.callout(curve.message, kind="info", icon_name="info"),
+            # `tone=`, not `kind=`. `design.callout` has no `kind`
+            # parameter and never has, so this raised `TypeError` on every
+            # frontier refusal -- a 500 on a page whose proposal was fine, in
+            # the one branch that exists to explain why there is no curve. And
+            # the message is escaped: `callout`'s body is raw HTML, and
+            # `esc` is manual in this application.
+            d.callout(esc(curve.message), icon_name="info"),
             heading="Efficient Frontier",
             meta="Not available for this analysis",
         )

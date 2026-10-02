@@ -1296,6 +1296,179 @@ def scatter_chart(
 #: Proposed are told apart without colour. WCAG 1.4.1 is the rule; the practical
 #: reason is that these two sit on the same curve and a reader comparing them is
 #: doing the one task colour-blindness makes hardest.
+#: How wide the transition map's plot is, and how tall. Its own box rather
+#: than the scatter's, because it is read left-to-right as a progression and
+#: wants to be wider than it is tall.
+TRANS_W = 1000.0
+TRANS_H = 300.0
+TR_PAD_L = 54.0
+TR_PAD_R = 16.0
+TR_PAD_T = 12.0
+TR_PAD_B = 46.0
+
+
+def transition_chart(
+    columns: Sequence[Mapping[str, Any]],
+    assets: Sequence[Mapping[str, Any]],
+    *,
+    id: str,
+    caption: str = "",
+    total_requested: int = 0,
+) -> str:
+    """How the efficient allocation changes from low risk to high risk.
+
+    **One column per SOLVED frontier portfolio, and nothing between them.**
+    The obvious drawing is a smooth stacked area, and it is the wrong one: the
+    band between portfolio 12 and portfolio 13 would be an allocation nobody
+    solved, interpolated to look continuous, and a reader tracing a security's
+    edge would be reading weights this system never computed. Columns say
+    exactly what was solved and no more -- and where a target failed, the gap
+    is visible rather than spanned.
+
+    `columns` is `(number, weights, cash)` per solved portfolio, already in
+    frontier order. `assets` is the stacking order and the colours, which is
+    the SAME order and the same colours every other Part-6 surface uses, so a
+    band here and a dot on the frontier chart are the same security.
+
+    **Zero-weight segments are skipped, and that drops nothing.** A frontier
+    portfolio typically holds a handful of its universe, so emitting a
+    zero-height rect for every security in every column would be most of the
+    elements on the page representing nothing. An exact zero has no height to
+    draw; every non-zero weight is drawn.
+
+    The SVG is `aria-hidden` and the accessible reading is the summary table
+    the caller renders beside it, plus the hundred-portfolio table that carries
+    every weight. A third copy of those numbers here would be two tables to
+    keep in agreement.
+    """
+    usable = [
+        c
+        for c in columns
+        if isinstance(c.get("weights"), Mapping) and c.get("number") is not None
+    ]
+    if len(usable) < 2 or not assets:
+        return ""
+
+    plot_w = TRANS_W - TR_PAD_L - TR_PAD_R
+    plot_h = TRANS_H - TR_PAD_T - TR_PAD_B
+    # **A column stands at its own portfolio NUMBER, not at its rank among the
+    # survivors.** Packing the solved ones side by side draws #11 touching #13
+    # and the band reads as continuous across a portfolio that does not exist
+    # -- while the caption claims a gap is left rather than spanned. One of
+    # those two had to change, and the honest one is the geometry.
+    span = max(int(total_requested or 0), len(usable))
+    slot = plot_w / float(span)
+
+    def column_x(number: int) -> float:
+        place = min(max(int(number) - 1, 0), span - 1)
+        return TR_PAD_L + place * slot
+    # A hairline between columns, but never more than a fifth of one: at a
+    # hundred columns the gap would otherwise be most of the width.
+    gap = min(1.0, slot * 0.2)
+    bar = max(slot - gap, 0.5)
+
+    bands: list[str] = []
+    for column in usable:
+        weights = column["weights"]
+        x = column_x(column["number"])
+        # **Stacked by MAGNITUDE, from the baseline up.** A short cannot be a
+        # segment of a stack any more than it can be a sector of a circle, so
+        # its magnitude is drawn and its sign is carried by the table and the
+        # tooltip. Stacking the signed value instead would put a hedge below
+        # the axis and make the column total read as the net rather than as
+        # the book.
+        offset = 0.0
+        total = math.fsum(
+            abs(float(weights.get(str(a.get("ticker")), 0.0) or 0.0))
+            for a in assets
+        ) + abs(float(column.get("cash") or 0.0))
+        if total <= 0.0:
+            continue
+        for a in assets:
+            ticker = str(a.get("ticker") or "")
+            raw = weights.get(ticker)
+            if raw is None:
+                continue
+            value = abs(float(raw))
+            if value <= 0.0:
+                continue
+            share = value / total
+            height = share * plot_h
+            y = TR_PAD_T + plot_h - offset - height
+            tone = str(a.get("tone") or "")
+            style = f' style="--band:{esc(tone)}"' if tone else ""
+            bands.append(
+                f'<rect class="tr-band"{style} x="{x:.2f}" y="{y:.2f}" '
+                f'width="{bar:.2f}" height="{height:.3f}">'
+                f"<title>{esc(ticker)} \u2014 portfolio "
+                f"{esc(str(column['number']))}, "
+                f"{esc(d.pct(float(raw)))}</title></rect>"
+            )
+            offset += height
+        cash = abs(float(column.get("cash") or 0.0))
+        if cash > 0.0 and cash * plot_h / total >= 0.5:
+            height = cash / total * plot_h
+            y = TR_PAD_T + plot_h - offset - height
+            bands.append(
+                f'<rect class="tr-band tr-cash" x="{x:.2f}" y="{y:.2f}" '
+                f'width="{bar:.2f}" height="{height:.3f}">'
+                f"<title>Cash \u2014 portfolio {esc(str(column['number']))}, "
+                f"{esc(d.pct(cash))}</title></rect>"
+            )
+
+    first, last = usable[0], usable[-1]
+    axis = (
+        f'<text class="sc-tick sc-tick-x" x="{TR_PAD_L:.1f}" '
+        f'y="{TRANS_H - TR_PAD_B + 20:.1f}" text-anchor="start">'
+        f"Lower risk \u00b7 #{esc(str(first['number']))}</text>"
+        f'<text class="sc-tick sc-tick-x" x="{TRANS_W - TR_PAD_R:.1f}" '
+        f'y="{TRANS_H - TR_PAD_B + 20:.1f}" text-anchor="end">'
+        f"Higher risk \u00b7 #{esc(str(last['number']))}</text>"
+    )
+    # **The axis is a share of GROSS exposure, and says so.** Each column is
+    # normalised by the sum of the magnitudes plus cash, because a short cannot
+    # be a segment of a stack any more than it can be a sector of a circle. For
+    # a long-only book gross is one and the two readings coincide; where shorts
+    # are permitted they do not, and an axis labelled "weight" would show a
+    # 30% holding as 23% with nothing to explain it.
+    scale = "".join(
+        f'<text class="sc-tick sc-tick-y" x="{TR_PAD_L - 10:.1f}" '
+        f'y="{TR_PAD_T + plot_h * (1.0 - frac):.2f}" text-anchor="end" '
+        f'dominant-baseline="middle">{esc(d.pct(frac, 0))}</text>'
+        for frac in (0.0, 0.25, 0.5, 0.75, 1.0)
+    ) + (
+        f'<text class="sc-axis sc-axis-y" transform="translate(14,'
+        f'{TRANS_H / 2:.0f}) rotate(-90)" text-anchor="middle">'
+        "Share of gross exposure</text>"
+    )
+
+    note = ""
+    if total_requested and len(usable) < total_requested:
+        note = (
+            f"Drawn from the {len(usable)} of {total_requested} frontier "
+            "portfolios that could be solved. A target that could not be "
+            "solved leaves a gap rather than being spanned."
+        )
+
+    return (
+        f'<figure class="tr" id="{esc(id)}">'
+        f'<svg class="tr-svg" viewBox="0 0 {TRANS_W:.0f} {TRANS_H:.0f}" '
+        'preserveAspectRatio="xMidYMid meet" aria-hidden="true" focusable="false">'
+        + scale
+        + "".join(bands)
+        + axis
+        + "</svg>"
+        + (
+            f'<figcaption class="hint">{esc(caption)}'
+            + (f" {esc(note)}" if note else "")
+            + "</figcaption>"
+            if caption or note
+            else ""
+        )
+        + "</figure>"
+    )
+
+
 FRONTIER_SHAPES: dict[str, str] = {
     "provided": "square",
     "proposed": "diamond",
@@ -1337,6 +1510,9 @@ def frontier_chart(
     id: str,
     caption: str = "",
     window_text: str = "",
+    securities: Sequence[Mapping[str, Any]] = (),
+    point_notes: Sequence[str] = (),
+    points_elsewhere: str = "",
 ) -> str:
     """Expected return against volatility, with the named portfolios on it.
 
@@ -1350,6 +1526,30 @@ def frontier_chart(
     Nothing is clipped. `_sc_axis` bounds contain the data by construction, and
     the volatility axis starts at the origin because a volatility cannot be
     negative and the distance from zero is the thing being read.
+
+    RC16 Part 6 adds three optional arguments, all of them inert for the
+    callers that predate them:
+
+    `securities` plots one dot per eligible holding at its OWN expected return
+    and volatility -- the same two assumptions the assets table prints, read
+    off the same vector and the same matrix diagonal. The dots widen the axes,
+    which is correct and is the point: a single security is usually far more
+    volatile than any portfolio of them, and compressing the chart to hide that
+    would be the visual manipulation the frontier exists to avoid. Each one
+    wears its canonical colour, and **colour is never its only carrier** -- the
+    ticker is in the dot's own tooltip and in the table.
+
+    `point_notes` is one hover sentence per requested target, aligned with
+    `points`. The caller builds it, because it is the caller that knows the
+    portfolio numbering and the weights; this function will not compute a
+    figure to put in a tooltip.
+
+    `points_elsewhere` suppresses the hundred frontier rows from THIS table and
+    says where they are instead. Without it a page carrying both this chart and
+    a full hundred-portfolio table would state every weight twice, and two
+    tables of the same numbers is how they come to disagree. The markers and
+    the security dots are still listed here in full, because nothing else on
+    the page lists them.
 
     No animation and no transition, so there is nothing for a reduced-motion
     preference to suppress.
@@ -1367,12 +1567,27 @@ def frontier_chart(
     if len(drawn) < 2:
         return ""
 
-    xs = [float(p["volatility"]) for p in drawn] + [
-        float(m["volatility"]) for m in shown
+    dots = [
+        q
+        for q in securities
+        if q.get("volatility") is not None
+        and q.get("expected_return") is not None
     ]
-    ys = [float(p["expected_return"]) for p in drawn] + [
-        float(m["expected_return"]) for m in shown
-    ]
+
+    # **EVERY plotted mark widens the axes.** A dot drawn outside the bounds
+    # would be clipped to the frame and land on a coordinate it does not have,
+    # which is worse than not drawing it: a clipped mark is indistinguishable
+    # from a real one sitting at the edge.
+    xs = (
+        [float(p["volatility"]) for p in drawn]
+        + [float(m["volatility"]) for m in shown]
+        + [float(q["volatility"]) for q in dots]
+    )
+    ys = (
+        [float(p["expected_return"]) for p in drawn]
+        + [float(m["expected_return"]) for m in shown]
+        + [float(q["expected_return"]) for q in dots]
+    )
     x_lo, x_hi, x_ticks = _sc_axis(
         min(xs), max(xs), target=SC_X_TICKS, include_zero=True
     )
@@ -1420,6 +1635,76 @@ def frontier_chart(
         f"{px(float(p['volatility'])):.2f},{py(float(p['expected_return'])):.2f}"
         for p in drawn
     )
+
+    # One small circle per SOLVED point, carrying its own hover text. The
+    # polyline above is the shape; these are what a pointer can land on, and
+    # what makes a frontier portfolio inspectable without client-side code.
+    #
+    # `notes` is indexed by the point's position in `points` -- the REQUESTED
+    # list -- not by its position among the solved ones, so an unsolved target
+    # does not shift every later tooltip onto the wrong portfolio.
+    notes = list(point_notes)
+    vertices = []
+    for i, p in enumerate(points):
+        if (
+            p.get("volatility") is None
+            or p.get("expected_return") is None
+        ):
+            continue
+        note = notes[i] if i < len(notes) else ""
+        if not note:
+            # **No note, no vertex.** `.fr-vertex` carries `cursor: help`,
+            # which promises a tooltip -- so drawing one for a caller that
+            # passed no `point_notes` put a help cursor on a mark that answers
+            # nothing. The Proposal view is exactly that caller, which is why
+            # the claim that these arguments are inert for it has to be true
+            # rather than nearly true.
+            continue
+        vertices.append(
+            '<circle class="fr-vertex" '
+            f'cx="{px(float(p["volatility"])):.2f}" '
+            f'cy="{py(float(p["expected_return"])):.2f}" r="4.5">'
+            f"<title>{esc(note)}</title></circle>"
+        )
+
+    # Security dots. Drawn UNDER the curve in document order so a frontier
+    # vertex is never hidden behind a holding, and each carries its ticker in
+    # its own tooltip because a colour alone identifies nothing.
+    # **The ticker is drawn beside the dot**, not only in its tooltip. A
+    # tooltip is a mouse affordance, so without a label a sighted keyboard or
+    # touch reader identified a security by its hue alone -- and three of the
+    # ten validated hues sit below 3:1 against the surface, which the palette
+    # is allowed to do precisely because every mark is also labelled. Placed
+    # by `_sc_labels`, the same greedy largest-first rule the risk scatter
+    # uses, so labels that would collide are dropped rather than overlaid. A
+    # dropped LABEL never drops its dot, and the table below carries every one.
+    placed = [
+        (
+            px(float(q["volatility"])),
+            py(float(q["expected_return"])),
+            0.0,
+            str(q.get("ticker") or ""),
+        )
+        for q in dots
+    ]
+    labelled = _sc_labels(placed)
+    dot_marks = []
+    for q, (dx, dy, _r, ticker) in zip(dots, placed):
+        tone = str(q.get("tone") or "")
+        style = f' style="--dot:{esc(tone)}"' if tone else ""
+        label = (
+            f'<text class="fr-dot-label" x="{dx + 10.0:.2f}" '
+            f'y="{dy + 4.0:.2f}">{esc(ticker)}</text>'
+            if ticker in labelled
+            else ""
+        )
+        dot_marks.append(
+            f'<g class="fr-dot"{style}>'
+            f'<circle cx="{dx:.2f}" cy="{dy:.2f}" r="6.5">'
+            f"<title>{esc(str(q.get('note') or ticker))}</title>"
+            f"</circle>{label}</g>"
+        )
+
     glyphs = "".join(
         f'<g class="fr-mark fr-{esc(str(m.get("key") or "other"))}">'
         + _fr_mark(
@@ -1435,7 +1720,9 @@ def frontier_chart(
         f'<svg class="fr-svg" viewBox="0 0 {SCATTER_W:.0f} {SCATTER_H:.0f}" '
         f'preserveAspectRatio="xMidYMid meet" aria-hidden="true" focusable="false">'
         + "".join(grid)
+        + "".join(dot_marks)
         + f'<polyline class="fr-curve" points="{curve}"></polyline>'
+        + "".join(vertices)
         + glyphs
         + f'<text class="sc-axis sc-axis-x" x="{SCATTER_W / 2:.0f}" '
         f'y="{SCATTER_H - 12:.0f}" text-anchor="middle">Volatility (annual)</text>'
@@ -1519,7 +1806,37 @@ def frontier_chart(
             + esc(note)
             + "</td></tr>"
         )
+    for q in dots:
+        # **Every security dot gets a row.** The dots are the one mark on this
+        # chart whose identity is carried by colour, so the table is not a
+        # convenience for them -- it is the only reading a person who cannot
+        # separate two hues has. "Individual security" rather than a blank
+        # note, because a bare row beside the frontier rows would read as a
+        # claim that a single holding is an efficient portfolio.
+        rows.append(
+            '<tr><th scope="row">'
+            + esc(str(q.get("ticker") or ""))
+            + '</th><td class="num">'
+            + d.pct(q.get("volatility"))
+            + '</td><td class="num">'
+            + d.signed_pct(q.get("expected_return"))
+            + "</td><td>Individual security, not a portfolio</td></tr>"
+        )
+
+    if points_elsewhere:
+        # The hundred rows live in their own section. Said here, in the table
+        # itself, because a reader who reaches this table and finds no frontier
+        # portfolios in it must not conclude there are none -- and said as a
+        # LINK, because the destination is two sections further down and
+        # "below" is not a route for somebody navigating by keyboard.
+        rows.append(
+            '<tr><th scope="row">Efficient frontier portfolios</th>'
+            f'<td colspan="3"><a href="#fl-portfolios">'
+            f"{esc(points_elsewhere)}</a></td></tr>"
+        )
     for i, point in enumerate(points, start=1):
+        if points_elsewhere:
+            break
         # Named by its TARGET, so a reader can locate a gap in the curve
         # rather than being told that an unnumbered point is missing.
         target = point.get("target")

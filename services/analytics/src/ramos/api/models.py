@@ -1156,6 +1156,13 @@ def ws_strategies(
     # delegate's own default silently wins -- which is exactly how
     # `cvar_confidence` came to pin every in-app CVaR run at 95%.
     scale: str = "normal",
+    # RC16 Part 6. Declared HERE too, for the reason the comment above gives:
+    # the Strategies form posts to THIS route, so a parameter missing from
+    # this signature is dropped by Starlette and the delegate's own default
+    # wins silently. Left off, every submission from the Frontier tab would
+    # answer on the Proposal tab -- the selection honoured, the page quietly
+    # somewhere else.
+    view: str = "proposal",
     error: str = "",
     done: str = "",
 ) -> Response:
@@ -1181,6 +1188,7 @@ def ws_strategies(
             max_tracking_error=max_tracking_error,
             omega_threshold=omega_threshold,
             scale=scale,
+            view=view,
             error=error,
             done=done,
         ),

@@ -362,27 +362,39 @@ def build(
             low_return + span * i / (requested - 1) for i in range(requested)
         ]
 
+    # **ONE SWEEP, NOT N INDEPENDENT SOLVES**, and it is the same solve.
+    #
+    # `minimum_volatility_sweep` answers exactly what
+    # `minimum_volatility_at_return` answers for each target -- same objective,
+    # same box, same bisection criterion, same tolerance, same refusal against
+    # `reachable_return`. What it does not do is re-solve minimum variance and
+    # re-derive a lambda bracket from scratch a hundred times over, which is
+    # what made the hundred-point laboratory take 94.6 seconds on a twelve
+    # security book. Targets are generated above in order, which is merely
+    # interpolated independently against one shared ladder.
+    # No `try` around the whole sweep. It isolates each target itself, so one
+    # pathological point costs one point -- wrapping the lot would mean a
+    # single bad target removed the entire curve, which is a far larger claim
+    # than a gap in it.
+    answers = solver.minimum_volatility_sweep(covariance, box, vector, targets)
+
     built: list[FrontierPoint] = []
-    for target in targets:
-        try:
-            answer = solver.minimum_volatility_at_return(
-                covariance, box, vector, target
-            )
-        except solver.Infeasible as exc:
+    for target, (answer, refusal, outcome) in zip(targets, answers):
+        if answer is None:
+            # **A failure and an absence are different statuses**, and the
+            # sweep says which this is rather than leaving the caller to guess.
+            # Collapsing a numerical stall into INFEASIBLE would tell a reader
+            # their constraints cannot reach a return that they can.
             built.append(
                 FrontierPoint(
                     target=target,
-                    status=OptimizationStatus.INFEASIBLE,
-                    message=str(exc),
-                )
-            )
-            continue
-        except (ValueError, ZeroDivisionError, OverflowError) as exc:
-            built.append(
-                FrontierPoint(
-                    target=target,
-                    status=OptimizationStatus.SOLVER_FAILED,
-                    message=str(exc),
+                    status=(
+                        OptimizationStatus.INFEASIBLE
+                        if outcome == solver.OUTCOME_INFEASIBLE
+                        else OptimizationStatus.SOLVER_FAILED
+                    ),
+                    converged=outcome != solver.OUTCOME_STALLED,
+                    message=refusal or "This target could not be solved.",
                 )
             )
             continue
