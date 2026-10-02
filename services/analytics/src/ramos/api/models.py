@@ -1162,7 +1162,12 @@ def ws_strategies(
     # wins silently. Left off, every submission from the Frontier tab would
     # answer on the Proposal tab -- the selection honoured, the page quietly
     # somewhere else.
-    view: str = "proposal",
+    view: str = "overview",
+    # RC16 Part 7. Declared HERE too, for the reason the comment above gives:
+    # the Strategies form posts to THIS route, so a parameter missing from
+    # this signature is dropped by Starlette and the delegate's default wins
+    # silently. Left off, every monthly page link would answer on page one.
+    page: str = "1",
     error: str = "",
     done: str = "",
 ) -> Response:
@@ -1189,6 +1194,7 @@ def ws_strategies(
             omega_threshold=omega_threshold,
             scale=scale,
             view=view,
+            page=page,
             error=error,
             done=done,
         ),

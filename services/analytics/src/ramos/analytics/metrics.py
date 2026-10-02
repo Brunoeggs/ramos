@@ -110,13 +110,19 @@ def _group(
     return out
 
 
-def calendar_years(series: PortfolioSeries) -> list[PeriodReturn]:
-    """Per-year compounded returns, with partial years marked as partial.
+def calendar_years_of(
+    days: Sequence[date], returns: Sequence[float]
+) -> list[PeriodReturn]:
+    """The calendar-year convention, over any aligned day/return pair.
 
-    A year is complete when the window covers both its first and its last day —
-    which for the first and last year of an analysis it usually does not.
+    Extracted from `calendar_years` for exactly the reason `calendar_months_of`
+    was extracted from `calendar_months`: a *column* -- one security's own
+    returns, a proposed portfolio's -- must be bucketed and marked complete by
+    the rule the portfolio's own annual figures already use. A second grouping
+    written somewhere else is how an annual table and the summary above it come
+    to disagree about whether 2026 is a full year.
     """
-    grouped = _group(series.days, series.returns, lambda d: d.year, lambda y: str(y))
+    grouped = _group(days, returns, lambda d: d.year, lambda y: str(y))
     if not grouped:
         return []
     out = []
@@ -138,6 +144,15 @@ def calendar_years(series: PortfolioSeries) -> list[PeriodReturn]:
             )
         )
     return out
+
+
+def calendar_years(series: PortfolioSeries) -> list[PeriodReturn]:
+    """Per-year compounded returns, with partial years marked as partial.
+
+    A year is complete when the window covers both its first and its last day —
+    which for the first and last year of an analysis it usually does not.
+    """
+    return calendar_years_of(series.days, series.returns)
 
 
 def calendar_months_of(

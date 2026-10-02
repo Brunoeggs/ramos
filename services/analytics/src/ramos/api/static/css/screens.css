@@ -4435,3 +4435,54 @@ a.chip:focus-visible {
 @media (max-width: 720px) {
   .fl-legend { gap: var(--s-1) var(--s-2); }
 }
+
+
+/* ======================================================= RC16 Part 7
+   MONTHLY RETURNS PAGINATION.
+
+   `.btn.sm` and the `[aria-disabled="true"]` appearance are already declared
+   in components.css; this is layout only. A control that cannot act is a
+   `<span aria-disabled="true">` rather than a dead link -- a disabled anchor
+   is still focusable and still announces as a link, which invites a reader to
+   press something that will not move. No animation, so a reduced-motion
+   preference has nothing to suppress. */
+.pager {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s-2);
+  margin-top: var(--s-3);
+}
+.pg-at {
+  font-size: var(--t-micro);
+  color: var(--muted);
+  margin: 0 var(--s-2);
+}
+
+/* A disabled pager control is a span, so `:disabled` never matches it and the
+   base `.btn:hover:not(:disabled)` and `:active:not(:disabled)` rules still
+   fire -- a control that cannot act was lighting up and playing the press
+   scale. Specificity beats both. */
+.pager .btn[aria-disabled="true"]:hover,
+.pager .btn[aria-disabled="true"]:active {
+  background: var(--surface);
+  border-color: var(--line);
+  transform: none;
+}
+
+/* `.u-sub` is declared only under `.perf-table`, so the partial markers, the
+   unit suffixes in the drawdown headers and the stress table's measured-dates
+   line rendered at full body size and colour. Scoped to the Part 7 tables
+   rather than made global, which would restyle every screen that has one. */
+#hist-annual .u-sub,
+#hist-monthly .u-sub,
+#hist-stress .u-sub,
+[id^="hist-dd-"] .u-sub {
+  font-size: var(--t-micro);
+  color: var(--muted);
+}
+
+@media (max-width: 720px) {
+  .pager { gap: var(--s-1); }
+  .pg-at { flex-basis: 100%; margin: 0; order: -1; }
+}

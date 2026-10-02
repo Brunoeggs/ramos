@@ -23,13 +23,14 @@ from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 
 from ramos.api import design as d
-from ramos.api import charts, frontier_ui, strategies_ui, workspace
+from ramos.api import charts, frontier_ui, history_ui, strategies_ui, workspace
 from ramos.api.design import esc, icon
 from ramos.api.security import request_id_of, require_principal
 from ramos.db import portfolios as portfolio_store
 from ramos.db.engine import DatabaseNotConfigured, session
 from ramos.deliverables.format import NotANumber, require_number
 from ramos.deliverables.types import ActivityKind
+from ramos.optimize import history as history_engine
 from ramos.optimize.request import REQUIRED_PARAMETERS, OptimizationRequest
 from ramos.optimize.types import (
     PARAM_CVAR_CONFIDENCE,
@@ -98,16 +99,24 @@ def strategies_screen(
     # Frontier laboratory inherits exactly that permission and there is no new
     # path for a classification to be forgotten on. An unclassified route is
     # refused at runtime; one that nobody adds is not a route at all.
-    view: str = "proposal",
+    view: str = "overview",
+    # RC16 Part 7. Which page of Monthly Returns. Declared HERE and on
+    # `api.models.ws_strategies`, or Starlette drops it and the delegate's own
+    # default silently wins -- the documented `cvar_confidence` trap.
+    page: str = "1",
     error: str = "",
     done: str = "",
 ) -> Response:
     require_principal(request)
 
-    # Anything unrecognised is the proposal, not an error. A view name is not
-    # something a reader types, so a bad one means a stale link rather than a
-    # mistake worth refusing.
-    view = "frontier" if str(view).lower() == "frontier" else "proposal"
+    # Anything unrecognised is the overview, not an error: a view name is not
+    # something a reader types, so a bad one means a stale link. `proposal` is
+    # the name this tab shipped under in Part 6 and is kept as an alias, so
+    # links already sent still land where they did.
+    wanted_view = str(view).lower()
+    if wanted_view == "proposal":
+        wanted_view = "overview"
+    view = wanted_view if wanted_view in VIEWS else "overview"
 
     # Parsed BEFORE the session, and a bad field is answered inline rather than
     # by a redirect. The redirect this replaces carried only the error back, so
@@ -184,13 +193,24 @@ def strategies_screen(
                 )
         # The session is closed. The expensive part runs out here.
         #
-        # The hundred-point laboratory is built only for the view that reads
-        # it: solving a hundred targets to render a page that draws twenty-one
-        # would be paying for an answer nobody looks at, and the Frontier view
-        # is reached by a link, so a reader who does not want it never pays.
+        # **Each view pays for what it draws and nothing else.** The
+        # hundred-point laboratory belongs to Frontier, the twenty-one point
+        # curve to Overview, and Performance and Risk read the historical
+        # series and need no frontier at all -- so they build none rather than
+        # solving one to throw it away.
+        surfaces = ""
         if prepared is not None:
-            outcome = pipeline.complete(prepared, with_lab=view == "frontier")
+            outcome = pipeline.complete(
+                prepared,
+                with_lab=view == "frontier",
+                with_frontier=view in ("overview", "frontier"),
+            )
             proposal = outcome.proposal
+            if proposal.is_ok and view in ("performance", "risk"):
+                # Built inside the `try`: a fault here is a fault on this
+                # screen, and deserves the same reference id as any other
+                # rather than a bare 500 with nothing to look it up by.
+                surfaces = _history(request, outcome, view, page)
     except pipeline.PortfolioNotFound:
         return HTMLResponse(_empty(unknown=True), status_code=404)
     except Exception as exc:  # noqa: BLE001
@@ -242,8 +262,8 @@ def strategies_screen(
     # `api/stats.py::_href` records one screen over.
     body += d.segmented(
         [
-            (_view_href(request, "proposal"), "Proposal", view == "proposal"),
-            (_view_href(request, "frontier"), "Frontier", view == "frontier"),
+            (_view_href(request, key), label, view == key)
+            for key, label in VIEWS.items()
         ],
         label="Strategies view",
     )
@@ -275,20 +295,36 @@ def strategies_screen(
         if view == "frontier" and outcome is not None:
             body += _laboratory(outcome)
     elif outcome is not None:
-        body += (
-            _laboratory(outcome)
-            if view == "frontier"
-            else _answer(request, outcome, chosen)
-        )
+        if view == "frontier":
+            body += _laboratory(outcome)
+        elif view in ("performance", "risk"):
+            body += surfaces
+        else:
+            body += _answer(request, outcome, chosen)
 
+    titles = {
+        "overview": "Strategies",
+        "frontier": "Strategies: Frontier",
+        "performance": "Strategies: Performance",
+        "risk": "Strategies: Risk",
+    }
     return HTMLResponse(
         d.page(
             body,
-            title="Strategies · Ramos",
+            # A full page load announces the title, so four views sharing one
+            # was four destinations a screen reader could not tell apart.
+            title=f"{titles.get(view, 'Strategies')} · Ramos",
             section=SECTION,
             # `js/strategies.js` only, never `js/app.js`: `page()` already emits
             # that one, and naming it here is what loaded it twice -- see below.
-            scripts=("js/strategies.js",),
+            # `js/chart.js` too, since Part 7 draws a `line_chart` on the
+            # Risk view and Part 5 draws one on Overview. `d.page` merges no
+            # scripts in, so a screen that emits the `data-lc` contract and
+            # does not name this file gets a chart whose crosshair, tooltip,
+            # scrubber and legend are all inert -- while the SVG still draws,
+            # so nothing looks broken. CLAUDE.md records the Stats screen
+            # shipping exactly that.
+            scripts=("js/strategies.js", "js/chart.js"),
             # Both of these were wrong and both were copied from the options
             # screen. `crumb="Strategies"` was a bare string where every other
             # caller passes `d.crumbs(...)`, so it put a word in the topbar with no
@@ -469,7 +505,7 @@ def _form(
     max_cvar: str = "",
     max_tracking_error: str = "",
     omega_threshold: str = "",
-    view: str = "proposal",
+    view: str = "overview",
 ) -> str:
     options = "".join(
         f'<option value="{esc(str(p["id"]))}"'
@@ -674,6 +710,80 @@ def _form(
 """
 
 
+#: The Strategies secondary navigation, in the roadmap's order.
+#:
+#: `assets` is deliberately absent: that surface belongs to Part 8, and a tab
+#: leading to an empty page is worse than one a reader has not been offered.
+VIEWS: Mapping[str, str] = {
+    "overview": "Overview",
+    "frontier": "Frontier",
+    "performance": "Performance",
+    "risk": "Risk",
+}
+
+
+def _history(request: Request, run: Any, view: str, page: str) -> str:
+    """The Part-7 Performance and Risk surfaces, from one historical reading.
+
+    **One `PortfolioHistory` per request, whichever surface is drawn.** The
+    annual table, the monthly table, the drawdown chart, both episode tables
+    and the stress periods all read it, so none can describe a different
+    window from the one beside it.
+    """
+    history = history_engine.build(run)
+    if not history.available:
+        return d.section(
+            d.callout(f"<p>{esc(history.message)}</p>", icon_name="info"),
+            heading="Performance" if view == "performance" else "Risk",
+            meta="Not available for this analysis",
+        )
+    # **THE CAVEATS TRAVEL WITH THE FIGURES.**
+    #
+    # These two surfaces are the most backtest-looking thing in the product:
+    # a table of what the Optimized weights "would have returned" each year,
+    # and its drawdowns through the COVID crash. Those weights were chosen by
+    # reading this very window, which is what `IN_SAMPLE_NOTE` says in as many
+    # words -- and it, along with every context diagnostic (short history, an
+    # unstable covariance, a basis not pinned to the cutoff), was rendered
+    # only on Overview. A reader who optimised and clicked straight to Risk
+    # saw the evidence and none of the warnings.
+    comparison = getattr(run, "comparison", None)
+    caveats = ""
+    if comparison is not None:
+        caveats = (
+            f'<p class="hint">{esc(comparison.note)}</p>'
+            if comparison.note
+            else ""
+        ) + strategies_ui.caveats(comparison, run.proposal.warnings)
+
+    if view == "risk":
+        return history_ui.risk(history, caveats)
+    try:
+        wanted = int(page)
+    except (TypeError, ValueError):
+        # A page number is not something a reader types; a bad one means a
+        # stale link, so it lands on the first page rather than refusing.
+        wanted = 1
+    return history_ui.performance(
+        history, wanted, lambda n: _page_href(request, n), caveats
+    )
+
+
+def _page_href(request: Request, page: int) -> str:
+    """The current URL with the monthly page swapped, and nothing else.
+
+    Every other choice survives -- the objective, the constraints, the view --
+    because turning a page must not quietly re-answer a different question.
+    """
+    params = {
+        k: v
+        for k, v in request.query_params.items()
+        if k not in {"page", "error", "done"}
+    }
+    params["page"] = str(page)
+    return f"{request.url.path}?{urlencode(params)}"
+
+
 def _view_href(request: Request, view: str) -> str:
     """The current URL with the Strategies view swapped, and nothing else.
 
@@ -686,7 +796,10 @@ def _view_href(request: Request, view: str) -> str:
     # carrying them across re-shows a banner about an action the reader has
     # already moved on from. `_growth_href` has the same shape and the same
     # argument applies to it.
-    drop = {"view", "error", "done"}
+    # `page` goes too: a monthly page number means nothing on Risk, and
+    # carrying it would drop a reader on page four of a table they have not
+    # opened when they come back to Performance.
+    drop = {"view", "page", "error", "done"}
     params = {k: v for k, v in request.query_params.items() if k not in drop}
     params["view"] = view
     return f"{request.url.path}?{urlencode(params)}"
