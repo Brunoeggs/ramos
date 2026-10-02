@@ -29,15 +29,17 @@ import dataclasses
 import logging
 import math
 import time
-from collections.abc import Sequence
-from dataclasses import dataclass
-from datetime import date
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import date, datetime
 from typing import Any
 
 from ramos.analytics.engine import Diagnostic
 from ramos.db import analytics as analytics_store
+from ramos.db import funds as fund_store
 from ramos.db import portfolios as portfolio_store
 from ramos.optimize import allocation, engine
+from ramos.optimize import assets as assets_engine
 from ramos.optimize import comparison as comparison_engine
 from ramos.optimize import expected as expected_returns
 from ramos.optimize import frontier as frontier_engine
@@ -982,6 +984,16 @@ class StrategyRun:
     #: point at the same `Frontier`. There is no arrangement in which the
     #: chart and the hundred-row table come from different calls.
     lab: lab_engine.FrontierLab | None = None
+    #: RC16 Part 8. The stored fund reference `prepare` read, carried through
+    #: so `optimize.assets` can report a fee without reaching for a
+    #: connection that is already closed. Empty unless the Assets view asked
+    #: for it, and an absence here is an absent column rather than a zero.
+    reference: Mapping[str, assets_engine.FundReference] = field(
+        default_factory=dict
+    )
+    #: Whether that read failed, as opposed to finding nothing. See
+    #: `PreparedRun.reference_failed`.
+    reference_failed: bool = False
 
     @property
     def ok(self) -> bool:
@@ -1080,6 +1092,18 @@ class PreparedRun:
     context: OptimizationAnalysisContext
     #: The caller's request, re-scoped to the identity the context resolved.
     request: OptimizationRequest
+    #: RC16 Part 8. Stored fund reference data for the book's own tickers,
+    #: keyed by ticker. Read HERE, with the connection, because this is the
+    #: only half of a run that holds one -- an Assets table reaching for an
+    #: expense ratio after the session closed is the defect the split exists
+    #: to prevent. Empty unless the caller asked for it.
+    reference: Mapping[str, assets_engine.FundReference] = field(
+        default_factory=dict
+    )
+    #: **A read that FAILED, as distinct from a book with no fee on record.**
+    #: Both leave `reference` empty, and on screen that is the difference
+    #: between "this fund publishes none" and "Ramos could not look".
+    reference_failed: bool = False
 
 
 def prepare(
@@ -1088,6 +1112,7 @@ def prepare(
     request: OptimizationRequest,
     *,
     version_no: int | None = None,
+    with_reference: bool = False,
 ) -> PreparedRun:
     """Read everything a run needs. **The only half that touches the database.**
 
@@ -1115,7 +1140,55 @@ def prepare(
             portfolio_id=context.identity.portfolio_id,
             version_no=context.identity.version_no,
         ),
+        # Only the view that draws the column pays for the query. One indexed
+        # read over the book's own tickers, and the fee is reproduced exactly
+        # as stored -- `assets.EXPENSE_BASIS` decides which column, if any,
+        # the stored field is entitled to appear in.
+        **(
+            dict(zip(("reference", "reference_failed"),
+                     _fund_reference(conn, context.tickers)))
+            if with_reference
+            else {}
+        ),
     )
+
+
+def _fund_reference(
+    conn: Any, tickers: Sequence[str]
+) -> tuple[dict[str, assets_engine.FundReference], bool]:
+    """Stored expense ratios for these tickers, with their provenance.
+
+    `db.funds.fund_profiles` is the one reader of that column and is reused
+    rather than re-queried: the fee the Assets table shows and the fee the
+    fund drill-down shows are then the same row.
+
+    A read that fails costs the two fee columns and nothing else -- it runs in
+    its own transaction so a fault here cannot abort the caller's, which on
+    this path is the connection the whole context was just read on.
+    """
+    if not tickers:
+        return {}, False
+    try:
+        with conn.transaction():
+            records = fund_store.fund_profiles(conn, list(tickers))
+    except Exception:  # noqa: BLE001 - a fee is never worth failing a run for
+        log.exception("could not read fund reference data for the assets view")
+        return {}, True
+    out: dict[str, assets_engine.FundReference] = {}
+    for ticker, record in records.items():
+        as_of = record.get("expense_ratio_at")
+        out[ticker] = assets_engine.FundReference(
+            ticker=ticker,
+            published=record.get("expense_ratio"),
+            source=str(record.get("expense_ratio_source") or ""),
+            field_name=str(record.get("expense_ratio_field") or ""),
+            # `datetime` is a subclass of `date`, so the order matters: a
+            # timestamp becomes its date and a date passes through. The
+            # earlier `getattr(..., lambda: as_of)()` form had a dead default
+            # and would have let a string through a `date | None` field.
+            as_of=as_of.date() if isinstance(as_of, datetime) else as_of,
+        )
+    return out, False
 
 
 def complete(
@@ -1181,7 +1254,12 @@ def complete(
         # The marker goes, because there is no proposal to mark. Everything
         # else is built from the same context as always.
         if not with_lab:
-            return StrategyRun(context=context, proposal=proposal)
+            return StrategyRun(
+                context=context,
+                proposal=proposal,
+                reference=prepared.reference,
+                reference_failed=prepared.reference_failed,
+            )
         refused_lab = lab_engine.build(
             context.state,
             scoped.constraints,
@@ -1214,6 +1292,8 @@ def complete(
             proposal=proposal,
             frontier=curve,
             lab=refused_lab,
+            reference=prepared.reference,
+            reference_failed=prepared.reference_failed,
         )
 
     label = proposal.objective.label
@@ -1335,6 +1415,8 @@ def complete(
     return StrategyRun(
         context=context,
         proposal=proposal,
+        reference=prepared.reference,
+        reference_failed=prepared.reference_failed,
         comparison=summary,
         provided_ring=left,
         optimized_ring=right,

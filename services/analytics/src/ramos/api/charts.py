@@ -1890,3 +1890,200 @@ def frontier_chart(
         + table
         + "</figure>"
     )
+
+
+# ============================================================ RC16 Part 8
+#
+# Grouped bars, for Annual Asset Returns. A fifth primitive rather than a
+# caller of `line_chart`: a line chart's x axis is a session index and its
+# marks are a path, and an annual return is a magnitude against a CATEGORY
+# with a meaningful zero. Forcing one through the other would have meant
+# inventing a time axis for a bar chart.
+
+#: The bar plot's own box. Shorter than the scatter because a category axis
+#: reads left to right and does not need vertical room for a cumulative range.
+BAR_W = 1000.0
+BAR_H = 360.0
+BR_PAD_L = 72.0
+BR_PAD_R = 18.0
+BR_PAD_T = 16.0
+BR_PAD_B = 68.0
+
+#: Gap between one category's group of bars and the next, as a share of the
+#: slot, and between bars inside a group.
+BR_GROUP_GAP = 0.34
+BR_BAR_GAP = 2.0
+
+#: Past this many categories the tick labels are rotated rather than dropped.
+#: A label nobody can read is better than a category nobody can name.
+BR_ROTATE_AT = 9
+
+
+def grouped_bar_chart(
+    groups: Sequence[Mapping[str, Any]],
+    series: Sequence[Mapping[str, Any]],
+    *,
+    title: str,
+    caption: str = "",
+    unit: str = DEFAULT_UNIT,
+    id: str = "bars",
+    note: str = "",
+) -> str:
+    """Bars grouped by category, with an absence that is not a zero.
+
+    `groups` are the categories -- for Part 8 the securities -- each
+    `{"key", "label", "tone"}`. `series` are the bars within each group, each
+    `{"key", "label", "values": {group_key: float | None}}`.
+
+    **A missing value draws NO BAR.** Not a zero-height one, which sits
+    exactly on the axis and reads as a year the security went nowhere --
+    indistinguishable from a real 0.00% and wrong in the one way a reader
+    cannot detect. The category keeps its slot, its label and a marked
+    absence, and the table below says why.
+
+    **Colour belongs to the category, not to the bar's position.** A security
+    keeps the tone `ramos.palette` gave it, so a ticker is the same colour
+    here as on the Part 6 asset dots and transition map. Identity never rests
+    on it: every bar is labelled in the table, and the groups are named on the
+    axis.
+
+    The figure is `aria-hidden`; the table underneath is the accessible
+    reading, which is the pattern the chord diagram and the donut already use.
+    """
+    cats = [g for g in groups if g.get("key")]
+    fmt = unit_formatter(unit)
+    if not cats or not series:
+        return d.callout(f"<p>{esc(note or 'Nothing to chart.')}</p>", icon_name="info")
+
+    values: list[float] = []
+    for item in series:
+        for cat in cats:
+            v = (item.get("values") or {}).get(cat["key"])
+            if v is not None and math.isfinite(float(v)):
+                values.append(float(v))
+    if not values:
+        return d.callout(
+            f"<p>{esc(note or 'No measured return for this period.')}</p>",
+            icon_name="info",
+        )
+
+    # **Zero is always on the axis.** A bar chart of returns whose range runs
+    # 4% to 9% and omits the baseline exaggerates every difference on it, and
+    # a negative year has nowhere to go.
+    low = min(0.0, min(values))
+    high = max(0.0, max(values))
+    if low == high:
+        low, high = low - 0.01, high + 0.01
+    ticks = _nice_ticks(low, high)
+    axis_low, axis_high = min(ticks[0], low), max(ticks[-1], high)
+    span = axis_high - axis_low or 1.0
+
+    plot_w = BAR_W - BR_PAD_L - BR_PAD_R
+    plot_h = BAR_H - BR_PAD_T - BR_PAD_B
+
+    def y_of(value: float) -> float:
+        return BR_PAD_T + (axis_high - value) / span * plot_h
+
+    zero_y = y_of(0.0)
+    slot = plot_w / len(cats)
+    inner = slot * (1.0 - BR_GROUP_GAP)
+    bar_w = max(3.0, (inner - BR_BAR_GAP * (len(series) - 1)) / len(series))
+
+    gridlines = "".join(
+        f'<line class="lc-grid" x1="{BR_PAD_L:.1f}" y1="{y_of(t):.2f}" '
+        f'x2="{BR_PAD_L + plot_w:.1f}" y2="{y_of(t):.2f}"></line>'
+        f'<text class="lc-ylab" x="{BR_PAD_L - 8:.1f}" y="{y_of(t) + 4:.2f}" '
+        f'text-anchor="end">{esc(fmt(t))}</text>'
+        for t in ticks
+    )
+
+    bars: list[str] = []
+    labels: list[str] = []
+    rotate = len(cats) > BR_ROTATE_AT
+    for index, cat in enumerate(cats):
+        left = BR_PAD_L + index * slot + (slot - inner) / 2.0
+        centre = BR_PAD_L + index * slot + slot / 2.0
+        tone = cat.get("tone") or palette.NEUTRAL_TONE
+        drawn = 0
+        for position, item in enumerate(series):
+            raw = (item.get("values") or {}).get(cat["key"])
+            if raw is None or not math.isfinite(float(raw)):
+                continue
+            value = float(raw)
+            x = left + position * (bar_w + BR_BAR_GAP)
+            top = y_of(max(value, 0.0))
+            height = abs(y_of(value) - zero_y)
+            bars.append(
+                f'<rect class="br-bar" x="{x:.2f}" y="{top:.2f}" '
+                f'width="{bar_w:.2f}" height="{max(height, 1.0):.2f}" '
+                f'fill="{esc(str(tone))}" rx="2"></rect>'
+            )
+            drawn += 1
+        if not drawn:
+            # The slot is kept and marked. A category that simply vanished
+            # would read as a security nobody asked about.
+            bars.append(
+                f'<text class="br-absent" x="{centre:.2f}" '
+                f'y="{zero_y - 6:.2f}" text-anchor="middle">n/a</text>'
+            )
+        # **The AXIS gets the short form, the table gets the name.**
+        # A 24-character fund name centred in a 110-unit slot overlaps its
+        # neighbours, and rotated -40 degrees it descends further than
+        # `BR_PAD_B` and paints over the legend, because `.br-svg` is
+        # `overflow: visible`. The legend and the table below both carry the
+        # full name, so nothing is lost by putting the ticker on the axis.
+        label = esc(str(cat.get("short") or cat.get("label") or cat["key"]))
+        if rotate:
+            labels.append(
+                f'<text class="lc-xlab" x="{centre:.2f}" y="{BR_PAD_T + plot_h + 14:.1f}" '
+                f'text-anchor="end" transform="rotate(-40 {centre:.2f} '
+                f'{BR_PAD_T + plot_h + 14:.1f})">{label}</text>'
+            )
+        else:
+            labels.append(
+                f'<text class="lc-xlab" x="{centre:.2f}" '
+                f'y="{BR_PAD_T + plot_h + 18:.1f}" text-anchor="middle">{label}</text>'
+            )
+
+    legend = "".join(
+        f'<span class="lc-key"><span class="br-swatch" '
+        f'style="background:{esc(str(c.get("tone") or palette.NEUTRAL_TONE))}" '
+        f'aria-hidden="true"></span>'
+        f'<span class="lc-name">{esc(str(c.get("label") or c["key"]))}</span></span>'
+        for c in cats
+    )
+
+    head = "<tr><th scope=\"col\">Asset</th>" + "".join(
+        f'<th scope="col" class="num">{esc(str(s.get("label") or s.get("key")))}</th>'
+        for s in series
+    ) + "</tr>"
+    body = ""
+    for cat in cats:
+        cells = ""
+        for item in series:
+            raw = (item.get("values") or {}).get(cat["key"])
+            why = (item.get("missing") or {}).get(cat["key"], "")
+            if raw is None or not math.isfinite(float(raw)):
+                cells += f'<td class="num">{d.absent(why or "Not measured.")}</td>'
+            else:
+                cells += f'<td class="num">{esc(fmt(float(raw)))}</td>'
+        body += (
+            f'<tr><th scope="row">{esc(str(cat.get("label") or cat["key"]))}</th>'
+            f"{cells}</tr>"
+        )
+
+    return (
+        f'<figure class="br-fig" id="{esc(id)}">'
+        f'<svg class="br-svg" viewBox="0 0 {BAR_W:.0f} {BAR_H:.0f}" '
+        f'role="img" aria-hidden="true" focusable="false">'
+        f"{gridlines}"
+        f'<line class="br-zero" x1="{BR_PAD_L:.1f}" y1="{zero_y:.2f}" '
+        f'x2="{BR_PAD_L + plot_w:.1f}" y2="{zero_y:.2f}"></line>'
+        f'<g class="br-bars">{"".join(bars)}</g>'
+        f'<g class="br-xlabs">{"".join(labels)}</g>'
+        "</svg>"
+        f'<div class="lc-legend br-legend" aria-hidden="true">{legend}</div>'
+        + (f'<p class="hint">{esc(note)}</p>' if note else "")
+        + d.table(head, body, caption=caption or title)
+        + "</figure>"
+    )

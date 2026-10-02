@@ -1168,6 +1168,13 @@ def ws_strategies(
     # this signature is dropped by Starlette and the delegate's default wins
     # silently. Left off, every monthly page link would answer on page one.
     page: str = "1",
+    # RC16 Part 8. Declared HERE too, same rule as every parameter above it:
+    # the Strategies form posts to THIS route, so one missing from this
+    # signature is dropped and the delegate's own default wins in silence.
+    # Left off, every year chip on Annual Asset Returns would answer on
+    # whatever year the delegate defaults to, with the chip showing the year
+    # the reader picked.
+    year: str = "",
     error: str = "",
     done: str = "",
 ) -> Response:
@@ -1195,6 +1202,7 @@ def ws_strategies(
             scale=scale,
             view=view,
             page=page,
+            year=year,
             error=error,
             done=done,
         ),

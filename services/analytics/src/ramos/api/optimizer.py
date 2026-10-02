@@ -23,13 +23,21 @@ from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 
 from ramos.api import design as d
-from ramos.api import charts, frontier_ui, history_ui, strategies_ui, workspace
+from ramos.api import (
+    assets_ui,
+    charts,
+    frontier_ui,
+    history_ui,
+    strategies_ui,
+    workspace,
+)
 from ramos.api.design import esc, icon
 from ramos.api.security import request_id_of, require_principal
 from ramos.db import portfolios as portfolio_store
 from ramos.db.engine import DatabaseNotConfigured, session
 from ramos.deliverables.format import NotANumber, require_number
 from ramos.deliverables.types import ActivityKind
+from ramos.optimize import assets as assets_engine
 from ramos.optimize import history as history_engine
 from ramos.optimize.request import REQUIRED_PARAMETERS, OptimizationRequest
 from ramos.optimize.types import (
@@ -104,6 +112,11 @@ def strategies_screen(
     # `api.models.ws_strategies`, or Starlette drops it and the delegate's own
     # default silently wins -- the documented `cvar_confidence` trap.
     page: str = "1",
+    # RC16 Part 8. Which calendar year the Annual Asset Returns bars show.
+    # Declared HERE and on `api.models.ws_strategies`, or Starlette drops it
+    # and this signature's default silently wins -- the documented
+    # `cvar_confidence` trap, which this parameter is the fifth to avoid.
+    year: str = "",
     error: str = "",
     done: str = "",
 ) -> Response:
@@ -190,6 +203,11 @@ def strategies_screen(
                         risk_free_rate=rate,
                         parameters=parameters,
                     ),
+                    # The stored fund fees, and only for the one view with a
+                    # column for them. Read here because this is the half
+                    # that holds the connection; the Assets table is built
+                    # after it closes and cannot reach for a row.
+                    with_reference=view == "assets",
                 )
         # The session is closed. The expensive part runs out here.
         #
@@ -206,7 +224,15 @@ def strategies_screen(
                 with_frontier=view in ("overview", "frontier"),
             )
             proposal = outcome.proposal
-            if proposal.is_ok and view in ("performance", "risk"):
+            if view == "assets":
+                # **Not gated on `proposal.is_ok`.** Assets describes the
+                # book the reader holds: its securities, their history, its
+                # own decomposition. An objective that refused says nothing
+                # about any of that, and blanking six sections because a
+                # dropdown could not be satisfied would be the Frontier tab's
+                # defect repeated. The Optimized column simply is not there.
+                surfaces = _assets(request, outcome, year)
+            elif proposal.is_ok and view in ("performance", "risk"):
                 # Built inside the `try`: a fault here is a fault on this
                 # screen, and deserves the same reference id as any other
                 # rather than a bare 500 with nothing to look it up by.
@@ -294,9 +320,15 @@ def strategies_screen(
         # came to this tab to see it. The refusal above says what is missing.
         if view == "frontier" and outcome is not None:
             body += _laboratory(outcome)
+        elif view == "assets" and outcome is not None:
+            # Same reasoning as the frontier above: the securities in this
+            # book and what they did are not the objective's to refuse.
+            body += surfaces
     elif outcome is not None:
         if view == "frontier":
             body += _laboratory(outcome)
+        elif view == "assets":
+            body += surfaces
         elif view in ("performance", "risk"):
             body += surfaces
         else:
@@ -307,6 +339,7 @@ def strategies_screen(
         "frontier": "Strategies: Frontier",
         "performance": "Strategies: Performance",
         "risk": "Strategies: Risk",
+        "assets": "Strategies: Assets",
     }
     return HTMLResponse(
         d.page(
@@ -711,14 +744,12 @@ def _form(
 
 
 #: The Strategies secondary navigation, in the roadmap's order.
-#:
-#: `assets` is deliberately absent: that surface belongs to Part 8, and a tab
-#: leading to an empty page is worse than one a reader has not been offered.
 VIEWS: Mapping[str, str] = {
     "overview": "Overview",
     "frontier": "Frontier",
     "performance": "Performance",
     "risk": "Risk",
+    "assets": "Assets",
 }
 
 
@@ -784,6 +815,77 @@ def _page_href(request: Request, page: int) -> str:
     return f"{request.url.path}?{urlencode(params)}"
 
 
+def _assets(request: Request, run: Any, year: str) -> str:
+    """The Part-8 Assets surface, from ONE asset-analytics result.
+
+    **One `AssetAnalytics` per request, and all six sections read it.** The
+    asset table, the trailing returns, the correlation grid, both
+    decompositions and the annual chart therefore cannot describe different
+    windows, universes or covariances from one another.
+
+    What that does NOT mean, and the first version of this docstring claimed
+    it did: a year chip is an ordinary GET, so the request that serves it runs
+    `prepare` and `complete` -- the database read and the solve -- exactly as
+    every other link on this screen does. Within one request nothing is
+    computed twice; across two requests everything is. Saying otherwise would
+    have told the next reader that a cheap path exists here when it does not,
+    and would have made the real consequence invisible: because `as_of` is
+    None, a vendor refresh between two clicks can move the window under a
+    reader who believes they only changed the year.
+    """
+    result = assets_engine.build(run)
+    comparison = getattr(run, "comparison", None)
+    # **The context's own diagnostics are rendered whether or not an objective
+    # succeeded.** This surface is deliberately shown on a refusal -- the
+    # securities in this book and what they did are not the objective's to
+    # withhold -- and a refusal carries no comparison, so building the caveats
+    # only from one meant the single case where figures appear without a
+    # proposal was the case where thin history, an unstable covariance and
+    # `basis_not_pinned_to_cutoff` stopped being disclosed.
+    caveats = ""
+    if comparison is not None:
+        caveats = (
+            f'<p class="hint">{esc(comparison.note)}</p>' if comparison.note else ""
+        ) + strategies_ui.caveats(comparison, run.proposal.warnings)
+    else:
+        warnings = tuple(getattr(run.context, "warnings", ()) or ())
+        if warnings:
+            caveats = d.callout(
+                "<ul>"
+                + "".join(f"<li>{esc(w.message)}</li>" for w in warnings)
+                + "</ul>",
+                tone="warn",
+                icon_name="alert",
+            )
+    wanted = year or (result.years[-1] if result.years else "")
+    return assets_ui.assets(
+        result, wanted, lambda label: _year_href(request, label), caveats
+    )
+
+
+def _year_href(request: Request, year: str) -> str:
+    """The current URL with the annual-returns year swapped, and nothing else.
+
+    A real link, so the selector works with scripting off. Every other choice
+    survives -- the objective, the constraints, the view -- because changing
+    which year a bar chart shows must not quietly re-answer a different
+    question. Nothing is written and nothing is adopted; it is a GET.
+
+    **The fragment is load-bearing.** The selector is the last of six
+    sections, so without it a keyboard or screen-reader reader who picks a
+    year lands back at the top of the document, in front of the rail, the
+    Strategies tabs and the optimisation form, and has to travel the whole
+    page again to see what they changed.
+    """
+    params = {
+        k: v
+        for k, v in request.query_params.items()
+        if k not in {"year", "error", "done"}
+    }
+    params["year"] = year
+    return f"{request.url.path}?{urlencode(params)}#annual-assets"
+
+
 def _view_href(request: Request, view: str) -> str:
     """The current URL with the Strategies view swapped, and nothing else.
 
@@ -798,8 +900,9 @@ def _view_href(request: Request, view: str) -> str:
     # argument applies to it.
     # `page` goes too: a monthly page number means nothing on Risk, and
     # carrying it would drop a reader on page four of a table they have not
-    # opened when they come back to Performance.
-    drop = {"view", "page", "error", "done"}
+    # opened when they come back to Performance. `year` is the same argument
+    # one tab over -- it names a bar chart only Assets draws.
+    drop = {"view", "page", "year", "error", "done"}
     params = {k: v for k, v in request.query_params.items() if k not in drop}
     params["view"] = view
     return f"{request.url.path}?{urlencode(params)}"

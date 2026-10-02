@@ -4486,3 +4486,120 @@ a.chip:focus-visible {
   .pager { gap: var(--s-1); }
   .pg-at { flex-basis: 100%; margin: 0; order: -1; }
 }
+
+/* ============================================================ RC16 Part 8
+   Assets: the grouped annual bars and the monthly correlation heatmap.
+
+   The bar chart reuses `.lc-grid`, `.lc-ylab`, `.lc-xlab`, `.lc-legend` and
+   `.lc-name` from the line chart rather than declaring its own: a tick label
+   is a tick label, and two sets of rules for one is how two charts on one
+   screen come to disagree about type size. Only what is genuinely new to a
+   bar is below. */
+
+.br-fig { margin: 0; }
+
+.br-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  overflow: visible;
+}
+
+.br-bar {
+  /* A hairline of surface between a bar and whatever is behind it, so two
+     adjacent bars of similar tone still read as two. `non-scaling-stroke`
+     because the viewBox is scaled to the column width and a 1-unit stroke
+     would otherwise thicken on a narrow screen and eat the bar. */
+  stroke: var(--surface);
+  stroke-width: 1;
+  vector-effect: non-scaling-stroke;
+}
+
+/* The zero line is not a gridline. A bar chart of returns is read against it
+   -- above is a gain and below is a loss -- so it carries more weight than
+   the intervals either side. */
+.br-zero {
+  stroke: var(--rule-2);
+  stroke-width: 1.5;
+  vector-effect: non-scaling-stroke;
+}
+
+/* A category with no measured value for this year. It keeps its slot and says
+   so; the alternative is a zero-height bar sitting on the axis, which reads
+   as a year the security went nowhere. */
+.br-absent {
+  fill: var(--muted);
+  font-size: var(--t-micro);
+  font-style: italic;
+}
+
+/* The same rescale `.lc-ylab` and `.lc-xlab` get. Without it this renders at
+   about 4px on a phone -- and it is the ONLY cue distinguishing a bar that is
+   missing from one that is a genuine 0.00%. */
+@media (max-width: 1000px) {
+  .br-absent { font-size: 19px; }
+}
+
+@media (max-width: 720px) {
+  .br-absent { font-size: 24px; }
+}
+
+/* A filled block rather than `.lc-swatch`'s 2.5px rule: that one is a line's
+   swatch and a bar is an area. */
+.br-swatch {
+  width: 12px;
+  height: 12px;
+  border-radius: 2px;
+  flex: none;
+}
+
+/* The legend is `aria-hidden` and inert -- the table names every bar -- so the
+   button affordances `.lc-key` carries must not survive onto it. */
+.br-legend { margin-top: var(--s-2); }
+
+.br-legend .lc-key {
+  cursor: default;
+  background: none;
+}
+
+.br-legend .lc-key:hover { background: none; }
+.br-legend .lc-key:active { transform: none; }
+
+/* No correlation-cell rules here: Monthly Correlations reuses `.corr-grid`,
+   which already owns the per-theme mix fraction, the hatched unmeasurable
+   cell, the `data-self` diagonal and the sticky row header. A second ramp
+   would have meant positive correlation reading orange on Stats and blue on
+   Assets. */
+
+/* `.u-sub` is declared per surface (see the note above the Part 7 block), so
+   the Part 8 tables need their own. Without it the ticker beside a name, the
+   Portfolio/Asset kind word and the year beside a best-year figure all render
+   at body size and colour, and read as content rather than as annotation. */
+#assets-correlations .u-sub,
+.asset-table .u-sub {
+  display: block;
+  font-size: var(--t-micro);
+  color: var(--muted);
+  font-weight: 400;
+}
+
+/* A total row is a summary of the rows above it and is separated from them,
+   rather than looking like one more security. */
+.asset-table tr.total > *,
+.asset-table tr.total th {
+  border-top: 2px solid var(--rule-2);
+  font-weight: 600;
+}
+
+/* The per-portfolio sub-heading inside a section. `h3` alone falls back to the
+   base scale, which is nearly the section's own h2. */
+h3.sub {
+  font-size: var(--t-body);
+  font-weight: 600;
+  margin: var(--s-4) 0 var(--s-2);
+}
+
+@media (forced-colors: active) {
+  .br-bar { forced-color-adjust: none; }
+  .br-swatch { forced-color-adjust: none; }
+}
