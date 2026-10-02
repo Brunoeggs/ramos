@@ -309,22 +309,60 @@ def monthly_correlations(grid: CorrelationGrid) -> str:
         if grid.first_month and grid.last_month
         else ""
     )
+    # **The caption carries n.** `d.table` renders it `u-sr`, which is exactly
+    # right for something announced when a reader ENTERS the table: somebody
+    # moving cell by cell would otherwise finish the whole matrix without ever
+    # learning how short the sample behind it is, because the notes sit after
+    # the table in reading order.
+    caption = (
+        "Every series against every other, in one stable order. "
+        f"n = {grid.months} paired monthly observations behind every cell."
+    )
+    if grid.rank_limited:
+        caption += " Short sample: these coefficients are constrained by it."
     table = d.table(
         head,
         rows,
-        caption="Every series against every other, in one stable order.",
+        caption=caption,
         tall=True,
     ).replace("<table", '<table class="corr-grid" id="assets-correlations"', 1)
     unmeasurable = any(c is None for row in grid.cells for c in row)
     return d.section(
         _scrollable(table, "Monthly correlations")
         + _note(
-            f"Correlation of MONTHLY total returns over {grid.months} complete "
-            f"months" + (f", {span}" if span else "") + ". This is correlation, "
-            "not covariance: a dimensionless number between -1 and 1. Each "
-            "series is labelled Portfolio or Asset, so the two portfolios are "
+            f"Correlation of MONTHLY total returns. n = {grid.months} paired "
+            "monthly observations behind every cell"
+            + (f", {span}" if span else "")
+            + " -- one number for the whole matrix, because every series is "
+            "measured over the same complete months. This is correlation, not "
+            "covariance: a dimensionless number between -1 and 1. Each series "
+            "is labelled Portfolio or Asset, so the two portfolios are "
             "identified without reading a colour, and every cell prints its "
             "own coefficient."
+        )
+        + (
+            # **Thin, not unavailable** -- and the stronger sentence is kept
+            # for the case that earns it. A uniform caveat from two months to
+            # fifty-five teaches a reader to skip it, and the two situations
+            # are not alike: a short history is weak evidence, while a sample
+            # too small to span the matrix produces coefficients that are
+            # partly arithmetic. No borrowed threshold decides which: the
+            # rank condition is a fact about the sample.
+            _note(
+                f"These {grid.months} observations cannot support "
+                f"{len(grid.labels)} independent series: a sample of "
+                f"{grid.months} months fixes part of this matrix whatever the "
+                "securities did, which is why so many coefficients sit near "
+                "plus or minus one. Read them as a consequence of the sample "
+                "length, not as a finding about these holdings."
+            )
+            if grid.rank_limited
+            else _note(
+                f"Every coefficient here rests on {grid.months} monthly "
+                "observations. A correlation estimated over a shorter history "
+                "carries less evidence than the same figure over a longer "
+                "one, and will move as the history lengthens."
+            )
         )
         + (
             _note(
@@ -337,7 +375,10 @@ def monthly_correlations(grid: CorrelationGrid) -> str:
             else ""
         ),
         heading="Monthly Correlations",
-        meta=f"{len(grid.labels)} series",
+        # n is in the heading too: a sighted reader meets it before the table,
+        # where a note below a scrolling region can sit under the fold.
+        meta=f"{len(grid.labels)} series · n = {grid.months}"
+        + (" · short sample" if grid.rank_limited else ""),
     )
 
 
@@ -588,6 +629,36 @@ def risk_decomposition(result: AssetAnalytics) -> str:
     )
 
 
+#: Where a year link lands. It must be an id that exists in EVERY branch of
+#: `annual_asset_returns` -- the earlier `#annual-assets` was the chart
+#: FIGURE's id, so it dangled entirely whenever the selected year had no data
+#: and, when it did, scrolled past the chips the reader came back to use.
+#: `tabindex="-1"` makes it a programmatic focus target, so the sequential
+#: focus starting point moves with the scroll rather than staying at the top
+#: of the document.
+ANNUAL_ANCHOR = "annual-returns"
+
+
+def _year_suffix(found: object) -> str:
+    """What a year chip says about itself beyond its number.
+
+    A year with nothing measured in it read exactly like a year full of data
+    until you clicked it, so every empty year was a discovery by navigation.
+    `(partial)` already existed for the other case and this is its counterpart.
+    """
+    if found is None or not getattr(found, "returns", None):
+        return " (no data)"
+    return "" if getattr(found, "complete", True) else " (partial)"
+
+
+def _anchored(markup: str) -> str:
+    return markup.replace(
+        '<section class="section"',
+        f'<section class="section" id="{ANNUAL_ANCHOR}" tabindex="-1"',
+        1,
+    )
+
+
 def annual_asset_returns(
     result: AssetAnalytics, selected: str, href: Callable[[str], str]
 ) -> str:
@@ -599,37 +670,56 @@ def annual_asset_returns(
     serving it re-runs the screen like any other. Nothing is written and
     nothing is adopted.
     """
-    if not result.annual:
-        return d.section(
-            d.callout(
-                "<p>This analysis reaches no calendar year it can report "
-                "returns for.</p>",
-                icon_name="info",
-            ),
-            heading="Annual Asset Returns",
-            meta="Not available",
-        )
-
-    year = result.year(selected) or result.annual[-1]
-    # `d.segmented`, not a hand-rolled `<nav>` of `.chip` links. `.chip` is
-    # declared after `.segmented > *` at equal specificity, so it won the
-    # padding and the radius and left the selected state resting on background
-    # alone -- a second active-state convention arrived by accident, which is
-    # exactly what reusing the primitive avoids. It also emits `aria-current`,
-    # which is right for a filter that is not a destination.
+    # **The selector is the three years the roadmap names, always.**
+    #
+    # `result.annual` still holds every calendar year the analysis reaches --
+    # that is the canonical annual-return engine and it is not narrowed -- and
+    # this control offers 2024, 2025 and 2026. A year with nothing measured in
+    # it KEEPS ITS CHIP and renders an honest unavailable state: dropping it
+    # would make a product requirement look like a product that lacks it, and
+    # would leave a reader unable to tell a year nobody asked for from one
+    # nothing could be measured in.
+    wanted = selected if selected in result.selector_years else result.default_year
+    year = result.year(wanted)
     selector = d.segmented(
         [
             (
-                href(item.label),
-                item.label + ("" if item.complete else " (partial)"),
-                item.label == year.label,
+                href(label),
+                label + _year_suffix(result.year(label)),
+                label == wanted,
             )
-            for item in result.annual
+            for label in result.selector_years
         ],
         label="Calendar year",
         wrap=True,
     )
 
+    if year is None or not year.returns:
+        # Never a zero bar and never a fabricated year. The chip stays current
+        # so the reader can see which year they asked for -- and the years
+        # that DO have something are named, because a reader told only that
+        # this year is empty has to click the others to find out.
+        why = (
+            f"This analysis reaches no part of {esc(wanted)}, so there is "
+            "nothing to report for it."
+            if year is None
+            else f"No security in this analysis has a measured return for "
+            f"{esc(wanted)}."
+        )
+        elsewhere = [
+            esc(item.label)
+            for item in result.annual
+            if item.returns and item.label in result.selector_years
+        ]
+        if elsewhere:
+            why += " Years with measured returns: " + ", ".join(elsewhere) + "."
+        return _anchored(
+            d.section(
+                selector + d.callout(f"<p>{why}</p>", icon_name="info"),
+                heading="Annual Asset Returns",
+                meta=f"{esc(wanted)} - not available",
+            )
+        )
     groups = [
         {
             "key": row.ticker,
@@ -685,10 +775,12 @@ def annual_asset_returns(
             "has distinct colours, so some tones repeat. Every bar is named "
             "in the table below the chart.</p>"
         )
-    return d.section(
-        selector + chart + repeat,
-        heading="Annual Asset Returns",
-        meta=esc(year.label) + ("" if year.complete else " (partial)"),
+    return _anchored(
+        d.section(
+            selector + chart + repeat,
+            heading="Annual Asset Returns",
+            meta=esc(year.label) + ("" if year.complete else " (partial)"),
+        )
     )
 
 

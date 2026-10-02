@@ -110,6 +110,19 @@ TRAILING_KEYS: tuple[str, ...] = ("3m", "ytd", "1y")
 PROVIDED_KEY = "provided"
 OPTIMIZED_KEY = "optimized"
 
+#: **The years the Annual Asset Returns selector offers, and only these.**
+#:
+#: A product decision rather than a data one: the roadmap asks this control for
+#: 2024, 2025 and 2026. `_annual` below still builds every calendar year the
+#: analysis reaches -- that is the canonical annual-return engine and it is not
+#: narrowed -- and the SELECTOR shows these three.
+#:
+#: A year with no measured return for any security keeps its chip and renders
+#: an honest unavailable state. Dropping it would make a product requirement
+#: look like a product that does not have it, and would leave a reader unable
+#: to tell a year nobody asked for from one nothing could be measured in.
+SELECTOR_YEARS: tuple[str, ...] = ("2024", "2025", "2026")
+
 #: Monthly observations are the unit here, so the covariance built from them
 #: annualizes by twelve and not by two hundred and fifty-two.
 MONTHS_PER_YEAR = 12
@@ -128,16 +141,29 @@ MONTHS_PER_YEAR = 12
 #: and is not what this is.
 MIN_SHARE_DENOMINATOR = 1e-4
 
-#: The fewest COMPLETE months a monthly correlation is reported from.
+#: **THERE IS NO PART-8 SAMPLE FLOOR. THERE WAS ONE AND IT WAS MINE.**
 #:
-#: `covariance_matrix` refuses only below two observations, and two months make
-#: every pair exactly +/-1.00 -- a degenerate matrix that renders exactly like
-#: a measurement. This codebase already floors a ratio's sample twice over
-#: (`risk.matrix.MIN_OBSERVATIONS`, `optimize.expected.MIN_OBSERVATIONS`, both
-#: 60 daily); monthly had no equivalent until now. Twenty-four is two years,
-#: which is the shortest window over which a monthly correlation is worth
-#: printing to two decimals.
-MIN_CORRELATION_MONTHS = 24
+#: An earlier pass shipped `MIN_CORRELATION_MONTHS = 24`, which refused a
+#: monthly correlation below two years. Nothing in Ramos asks for that. The
+#: canonical minimum-observation policy is `risk.matrix.minimum_observations`,
+#: `max(MIN_OBSERVATIONS, 2 * order)`, and it is enforced by
+#: `pipeline.risk.build_state` over *shared SESSIONS* -- its own message says
+#: "needs at least N shared sessions". It is a daily rule for the daily
+#: covariance the whole risk engine is built on, and there is no monthly
+#: counterpart anywhere.
+#:
+#: So a Part-8 invention was standing between a reader and a number that is
+#: perfectly well defined. **Statistical uncertainty is not mathematical
+#: unavailability**: a correlation over seventeen paired months exists, and
+#: the honest treatment is to compute it and say how many observations are
+#: behind it -- which is what `minimum_observations` is used for below, as the
+#: canonical statement of when a sample is THIN rather than as a gate.
+#:
+#: Availability is decided by mathematics alone, through the canonical helpers:
+#: `covariance_matrix` returns nothing below two paired observations (a
+#: Bessel-corrected variance is undefined at one), `matrix.validity` measures
+#: whether the result may be reported from at all, and `risk.pairs.measurable`
+#: excludes a series with no variance to correlate.
 
 #: **Which stored expense-ratio field is specifically NET, and which GROSS.**
 #:
@@ -246,7 +272,22 @@ class CorrelationGrid:
     #: without reading a colour.
     kinds: tuple[str, ...] = ()
     cells: tuple[tuple[float | None, ...], ...] = ()
+    #: Paired monthly observations behind EVERY cell. One number, because every
+    #: series is masked by the same complete-month list, so no pair is measured
+    #: over a different sample from any other.
     months: int = 0
+    #: **The sample cannot support a full-rank matrix.**
+    #:
+    #: Arithmetic, not a policy: `m` paired observations give a sample
+    #: covariance of rank at most `m - 1`, so with `m <= len(keys)` the
+    #: coefficients are partly determined by the sample size rather than by
+    #: what the securities did -- at two months every off-diagonal is exactly
+    #: +/-1 whatever happened. That is worth a stronger sentence than "this is
+    #: a short history", and it is the only threshold here that is a fact
+    #: rather than a judgement.
+    #:
+    #: It does NOT gate anything. The figures are real and are shown.
+    rank_limited: bool = False
     first_month: str = ""
     last_month: str = ""
 
@@ -367,7 +408,27 @@ class AssetAnalytics:
 
     @property
     def years(self) -> tuple[str, ...]:
+        """Every calendar year the analysis reaches. Not the selector's list."""
         return tuple(y.label for y in self.annual)
+
+    @property
+    def selector_years(self) -> tuple[str, ...]:
+        """The three the Part-8 control offers, whatever the engine holds."""
+        return SELECTOR_YEARS
+
+    @property
+    def default_year(self) -> str:
+        """The latest offered year this analysis actually measured something in.
+
+        Falling back to the last of the three rather than to a year outside
+        them: a selector that opens on a year it does not list cannot show the
+        reader which chip they are on.
+        """
+        measured = {y.label for y in self.annual if y.returns}
+        for label in reversed(SELECTOR_YEARS):
+            if label in measured:
+                return label
+        return SELECTOR_YEARS[-1]
 
     def year(self, label: str) -> AnnualYear | None:
         for item in self.annual:
@@ -653,31 +714,51 @@ def _correlations(
             "calendar, so no correlation is reported from them."
         )
 
-    # **A SAMPLE FLOOR, because a degenerate matrix renders like a finding.**
-    # `covariance_matrix` refuses only below two observations, and two months
-    # make every pair exactly +/-1.00 -- printed to two decimals, in a
-    # heatmap, with nothing to say it means nothing.
     months = len(keep)
-    if months < MIN_CORRELATION_MONTHS:
-        return CorrelationGrid(
-            message=(
-                f"This analysis holds {months} complete month(s). A monthly "
-                f"correlation is reported from {MIN_CORRELATION_MONTHS} or "
-                "more, because a handful of months produces coefficients "
-                "near plus or minus one whatever the securities did."
-            )
-        )
+    # Mathematical availability only. `covariance_matrix` yields nothing below
+    # two paired observations, which is where a Bessel-corrected variance stops
+    # being defined -- not a policy, an arithmetic fact.
     covariance = risk_matrix.covariance_matrix(
         columns, keys, periods_per_year=MONTHS_PER_YEAR
     )
     if covariance is None:
         return CorrelationGrid(
             message=(
-                f"{months} complete month(s) is too few to estimate a "
-                f"correlation across {len(keys)} series."
+                f"A correlation needs at least two paired monthly "
+                f"observations; this analysis holds {months}."
             )
         )
+
     correlation = risk_matrix.correlation_matrix(covariance)
+    # **Validity is measured on the CORRELATION, which is what this screen
+    # shows.** `MatrixValidity.usable` is the same predicate `RiskState.usable`
+    # asks -- symmetry, the spectrum, conditioning -- so the determination is
+    # canonical. Running it on the covariance instead would judge a matrix
+    # nobody is shown, and conditioning is scale-dependent: a Treasury-bill
+    # sleeve beside equities spans enough orders of magnitude to trip the
+    # condition limit on the covariance while the correlation it produces is
+    # perfectly well behaved. Correlation is dimensionless, so that cannot
+    # happen here.
+    #
+    # **Its NOTE is deliberately not forwarded.** `validity`'s wording is the
+    # daily risk engine's: it names the most-collinear pair through
+    # `_collided`, which at a short sample is an arbitrary choice among pairs
+    # that are all near +/-1; it says that pair "moved almost identically"
+    # even when the correlation is -1; it uses raw keys rather than the labels
+    # this grid shows; and it closes on how risk is SPLIT between holdings,
+    # which is a sentence about a decomposition this screen does not draw. A
+    # true cause stated in the wrong words is still a wrong cause, so the
+    # rank-deficiency case gets its own sentence from `rank_limited` below.
+    checked = risk_matrix.validity(correlation)
+    if not checked.usable:
+        return CorrelationGrid(
+            message=(
+                "The monthly correlations over these series do not form a "
+                "matrix that can be reported from -- its spectrum is not that "
+                "of a correlation matrix -- so none is shown rather than one "
+                "that would look settled."
+            )
+        )
 
     # **`risk.pairs.measurable` is the one detector, and it is reused.**
     # A security that never moved carries a zero diagonal rather than a one,
@@ -711,6 +792,7 @@ def _correlations(
         kinds=tuple(kinds),
         cells=tuple(cells),
         months=months,
+        rank_limited=months <= len(keys),
         first_month=monthly_assets.labels[keep[0]],
         last_month=monthly_assets.labels[keep[-1]],
     )

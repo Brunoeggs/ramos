@@ -857,7 +857,9 @@ def _assets(request: Request, run: Any, year: str) -> str:
                 tone="warn",
                 icon_name="alert",
             )
-    wanted = year or (result.years[-1] if result.years else "")
+    # The selector offers three years and nothing else, so a default from
+    # outside them would open on a chip the control does not show.
+    wanted = year or result.default_year
     return assets_ui.assets(
         result, wanted, lambda label: _year_href(request, label), caveats
     )
@@ -871,11 +873,14 @@ def _year_href(request: Request, year: str) -> str:
     which year a bar chart shows must not quietly re-answer a different
     question. Nothing is written and nothing is adopted; it is a GET.
 
-    **The fragment is load-bearing.** The selector is the last of six
-    sections, so without it a keyboard or screen-reader reader who picks a
-    year lands back at the top of the document, in front of the rail, the
-    Strategies tabs and the optimisation form, and has to travel the whole
-    page again to see what they changed.
+    **The fragment is load-bearing, and it names the SECTION.** The selector
+    is the last of six sections, so without it a keyboard or screen-reader
+    reader who picks a year lands back at the top of the document, in front of
+    the rail, the Strategies tabs and the optimisation form, and has to travel
+    the whole page again to see what they changed. It pointed at the chart
+    figure first, which is below the chips and -- when the chosen year has no
+    data -- is not rendered at all, so the fragment dangled in exactly the case
+    the three required years make reachable.
     """
     params = {
         k: v
@@ -883,7 +888,7 @@ def _year_href(request: Request, year: str) -> str:
         if k not in {"year", "error", "done"}
     }
     params["year"] = year
-    return f"{request.url.path}?{urlencode(params)}#annual-assets"
+    return f"{request.url.path}?{urlencode(params)}#{assets_ui.ANNUAL_ANCHOR}"
 
 
 def _view_href(request: Request, view: str) -> str:
