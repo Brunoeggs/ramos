@@ -1152,6 +1152,10 @@ def ws_strategies(
     max_cvar: str = "",
     max_tracking_error: str = "",
     omega_threshold: str = "",
+    # RC16 Part 5. Declared HERE as well, or Starlette drops it and the
+    # delegate's own default silently wins -- which is exactly how
+    # `cvar_confidence` came to pin every in-app CVaR run at 95%.
+    scale: str = "normal",
     error: str = "",
     done: str = "",
 ) -> Response:
@@ -1176,6 +1180,7 @@ def ws_strategies(
             max_cvar=max_cvar,
             max_tracking_error=max_tracking_error,
             omega_threshold=omega_threshold,
+            scale=scale,
             error=error,
             done=done,
         ),

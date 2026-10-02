@@ -17,7 +17,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Mapping
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
 from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
@@ -87,6 +87,10 @@ def strategies_screen(
     max_cvar: str = "",
     max_tracking_error: str = "",
     omega_threshold: str = "",
+    # RC16 Part 5. Which Portfolio Growth view to draw. A query parameter
+    # rather than a toggle, so the view works with scripting off and a
+    # particular picture is a link somebody can send.
+    scale: str = "normal",
     error: str = "",
     done: str = "",
 ) -> Response:
@@ -612,6 +616,20 @@ def _form(
 """
 
 
+def _growth_href(request: Request, scale: str) -> str:
+    """The current URL with the growth scale swapped.
+
+    Every other choice on the page is preserved, which is the point: changing
+    the picture must not silently reset the objective, the constraints or the
+    method parameter. The same defect `api/stats.py::_href` records one screen
+    over, where a benchmark control dropped three of the six parameters it
+    shared a page with.
+    """
+    params = {k: v for k, v in request.query_params.items() if k != "scale"}
+    params["scale"] = scale
+    return f"{request.url.path}?{urlencode(params)}"
+
+
 def _answer(request: Request, run: Any, portfolio_id: str) -> str:
     """One successful optimisation, in the order a reader needs it.
 
@@ -650,6 +668,33 @@ def _answer(request: Request, run: Any, portfolio_id: str) -> str:
         + f'<p class="hint">{esc(comparison.note)}</p>',
         heading="Performance Summary",
         meta=window,
+    )
+
+    # ------------------------------------------- RC16 Part 5: the report
+    #
+    # Growth, then the years, then the trailing windows -- widest view to
+    # narrowest, which is the order a reader works in and the order the
+    # roadmap names. Every section reads the SAME `OptimizationComparison`
+    # the summary above it did, so no figure here can describe a different
+    # window from the one in the table.
+    scale = (request.query_params.get("scale") or "normal").lower()
+    if scale not in {k for k, _ in strategies_ui.GROWTH_SCALES}:
+        scale = "normal"
+    body += d.section(
+        strategies_ui.growth_scales(scale, lambda k: _growth_href(request, k))
+        + strategies_ui.growth_chart(comparison, scale=scale),
+        heading="Portfolio Growth",
+        meta="Both portfolios from one starting balance, over the same window",
+    )
+    body += d.section(
+        strategies_ui.annual_returns(comparison),
+        heading="Annual Returns",
+        meta="Calendar years, with partial years marked",
+    )
+    body += d.section(
+        strategies_ui.trailing_returns(comparison),
+        heading="Trailing Returns",
+        meta="Cumulative over each window",
     )
     # WHAT THE OBJECTIVE ITSELF SCORED, when it has a reading of its own.
     # Placed above the performance table rather than inside it, because the

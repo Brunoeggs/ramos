@@ -257,3 +257,257 @@ def caveats(comparison: OptimizationComparison, extra: Sequence[Any] = ()) -> st
     if not items:
         return ""
     return d.callout(f"<ul>{items}</ul>", tone="warn", icon_name="info")
+
+# ====================================================== RC16 Part 5: the report
+#
+# Portfolio Growth, Annual Returns, Trailing Returns and the metrics table.
+#
+# **Presentation only, as the rest of this file is.** Every figure arrives on
+# the `OptimizationComparison` as a `Metric` that already knows whether it has
+# a value and why not, every wealth path is `summary.wealth` as
+# `analytics.series.wealth_index` built it, and every calendar year is
+# `summary.years` as `analytics.metrics.calendar_years` grouped it. Nothing
+# here compounds a return or annualizes one.
+
+#: The growth views. `normal` and `log` are two pictures of ONE wealth path --
+#: `charts.line_chart` transforms the axis and leaves every value alone -- and
+#: `real` is refused unless a genuine inflation series exists.
+GROWTH_SCALES: tuple[tuple[str, str], ...] = (
+    ("normal", "Normal"),
+    ("log", "Logarithmic"),
+    ("real", "Inflation Adjusted"),
+)
+
+
+def growth_chart(
+    comparison: OptimizationComparison, *, scale: str = "normal"
+) -> str:
+    """Both portfolios' wealth paths, from one starting balance.
+
+    The series is `summary.wealth`, which `optimize.comparison` built with
+    `analytics.series.wealth_index` from the canonical `PortfolioSeries`. This
+    reads it and hands it to the chart.
+
+    **The unit is money, not percent.** A wealth index of 1.18 spelled as
+    "118.00%" is the defect Part 4 shipped in the objective reading, one
+    surface over; `charts.LINE_UNITS` carries the distinction and this names
+    which one it wants.
+    """
+    columns = comparison.columns
+    drawable = [c for c in columns if c.series is not None and c.wealth]
+    if not drawable:
+        return d.callout(
+            "<p>There is no wealth path to draw for this window.</p>",
+            icon_name="info",
+        )
+
+    # **`real` refuses UNCONDITIONALLY, and the flag is not the reason.**
+    #
+    # Guarding on `not comparison.inflation_available` alone is fail-open: the
+    # day that flag becomes True, execution falls through to the ordinary
+    # branch and draws the NOMINAL path with the Inflation Adjusted control
+    # still current -- the exact false claim the refusal exists to prevent.
+    # Nothing in this system deflates a series, so until something does, there
+    # is no state in which this view can be drawn.
+    if scale == "real":
+        # **NOT a silent fall back to nominal.** A nominal path under a heading
+        # saying "inflation adjusted" is not a missing feature, it is a false
+        # claim that prices did not move.
+        return d.callout(
+            "<p><strong>Inflation-adjusted growth is unavailable.</strong> "
+            + esc(
+                comparison.inflation_note
+                or "This system holds no consumer-price series, so a real "
+                "return cannot be computed. The nominal path is shown under "
+                "Normal and Logarithmic."
+            )
+            + "</p>",
+            icon_name="info",
+        )
+
+    if scale == "log" and min(min(c.wealth) for c in drawable) <= 0.0:
+        # A logarithm has no position for zero. Drawing linear instead while
+        # the control still reads Logarithmic would be the same silent
+        # substitution the inflation branch above refuses.
+        return d.callout(
+            "<p><strong>A logarithmic scale cannot be drawn for this "
+            "window.</strong> One of these portfolios reaches a balance of "
+            "zero, which has no position on a logarithmic axis. The Normal "
+            "view shows the same path.</p>",
+            icon_name="info",
+        )
+
+    # **One index set across every line, and it keeps each line's extremes.**
+    #
+    # `chart_indexes` is the sampler Part 2.5.1 built for exactly this: a plain
+    # stride steps over a one-day dislocation, so the drawn trough disagrees
+    # with the drawdown the table reports. Bucketed minima and maxima cannot
+    # drop a global extreme.
+    #
+    # ONE set for both columns, not one each: the crosshair names a session and
+    # reads every line at it, which is only meaningful if point k of each line
+    # is the same day.
+    from ramos.pipeline.analytics import chart_indexes
+
+    assert drawable[0].series is not None
+    sessions = len(drawable[0].series.days)
+    keep = chart_indexes([list(c.wealth) for c in drawable], sessions)
+
+    series = []
+    for i, c in enumerate(drawable):
+        assert c.series is not None
+        days, wealth = c.series.days, c.wealth
+        series.append(
+            {
+                "key": f"col{i}",
+                "label": c.label,
+                "is_reference": i == 0,
+                "points": [
+                    {"day": days[k].isoformat(), "value": wealth[k]}
+                    for k in keep
+                    if k < len(days) and k < len(wealth)
+                ],
+            }
+        )
+
+    start = drawable[0].start_balance
+    return charts.line_chart(
+        series,
+        id="strategies-growth",
+        label="Portfolio Growth",
+        unit="money",
+        measure="balance",
+        scale="log" if scale == "log" else "linear",
+        note=(
+            f"Both portfolios are measured from a {d.money(start)} balance "
+            "held before the first session of the window, so the first point "
+            "drawn already carries that session's return. A presentation "
+            "figure, not either portfolio's own value."
+        ),
+    )
+
+
+def growth_scales(current: str, href) -> str:
+    """The Normal / Logarithmic / Inflation Adjusted control.
+
+    Links rather than buttons, so the view survives with scripting off and a
+    particular view is a URL somebody can send. `aria-current="true"` marks the
+    active one -- a filter rather than a destination, which is the value this
+    application's segmented control already styles and the one the Active and
+    Drafts tabs use.
+    """
+    # `d.segmented`, not hand-rolled `.chip` links. `.chip` and
+    # `.segmented > *` have equal specificity and `.chip` is declared later, so
+    # it won -- every option rendered bold, which is the weight cue that
+    # distinguishes the ACTIVE one, and the horizontal hit area shrank.
+    return d.segmented(
+        [(href(key), label, key == current) for key, label in GROWTH_SCALES],
+        label="Growth scale",
+    )
+
+
+def annual_returns(comparison: OptimizationComparison) -> str:
+    """One row per calendar year, both portfolios side by side.
+
+    The years are `summary.years` -- `analytics.metrics.calendar_years`, which
+    marks a year the window only partly covers. A partial year is SHOWN and
+    LABELLED rather than hidden or quietly annualized: eight months of 2026 is
+    a real number and a misleading one to put in a calendar-year column without
+    saying so.
+
+    The years are taken from the union of both columns, so a year one portfolio
+    covers and the other does not is a marked absence rather than a missing row.
+    """
+    columns = comparison.columns
+    labels: list[str] = []
+    for c in columns:
+        for year in c.years:
+            if year.label not in labels:
+                labels.append(year.label)
+    if not labels:
+        return d.callout(
+            "<p>This window contains no calendar year to report.</p>",
+            icon_name="info",
+        )
+    labels.sort()
+
+    head = "".join(
+        f'<th scope="col" class="num">{esc(c.label)}</th>' for c in columns
+    )
+    body = ""
+    for label in labels:
+        cells = ""
+        partial = False
+        for c in columns:
+            found = next((y for y in c.years if y.label == label), None)
+            if found is None:
+                cells += (
+                    f'<td class="num">{d.absent("Not covered for this portfolio.")}</td>'
+                )
+                continue
+            if not found.complete:
+                partial = True
+            # `.ret`, not `.value`: `PeriodReturn` is the analytics type and
+            # names its figure `ret`. `YearReading` on the summary wraps one and
+            # exposes `.value`, which is the near-miss this took first.
+            cells += f'<td class="num">{d.signed_pct(found.ret)}</td>'
+        mark = ' <span class="chip bare">partial</span>' if partial else ""
+        body += (
+            f'<tr><th scope="row">{esc(label)}{mark}</th>{cells}</tr>'
+        )
+    return (
+        '<div class="table-wrap"><table class="grid">'
+        '<caption class="u-sr">Calendar-year returns for both portfolios'
+        "</caption>"
+        f'<thead><tr><th scope="col">Year</th>{head}</tr></thead>'
+        f"<tbody>{body}</tbody></table></div>"
+    )
+
+
+def trailing_returns(comparison: OptimizationComparison) -> str:
+    """Trailing windows, CUMULATIVE, with the full period also annualized.
+
+    The distinction is the whole of the table's honesty: a three-year
+    cumulative return and a three-year annualized return differ by a factor
+    nobody can reconstruct from the number alone, so each column says which it
+    is and the full-period row is the only one carrying both.
+    """
+    rows = comparison.trailing
+    columns = comparison.columns
+    if not rows or not rows[0]:
+        return d.callout(
+            "<p>No trailing window can be measured over this history.</p>",
+            icon_name="info",
+        )
+
+    head = "".join(
+        f'<th scope="col" class="num">{esc(c.label)}</th>' for c in columns
+    )
+    body = ""
+    for i, first in enumerate(rows[0]):
+        cells = ""
+        for col in rows:
+            item = col[i] if i < len(col) else None
+            if item is None or not item.covered or item.cumulative.value is None:
+                why = (item.why if item else "") or "Not covered by this history."
+                cells += f'<td class="num">{d.absent(why)}</td>'
+                continue
+            shown = d.signed_pct(item.cumulative.value)
+            if item.annualized is not None and item.annualized.value is not None:
+                shown += (
+                    f'<span class="u-sub"> · {d.pct(item.annualized.value)} a year</span>'
+                )
+            cells += f'<td class="num">{shown}</td>'
+        body += f'<tr><th scope="row">{esc(first.label)}</th>{cells}</tr>'
+    return (
+        '<div class="table-wrap"><table class="grid">'
+        '<caption class="u-sr">Trailing returns for both portfolios. '
+        "Cumulative over each window; the full period also carries its "
+        'annualized return.</caption>'
+        f'<thead><tr><th scope="col">Period (cumulative)</th>{head}</tr></thead>'
+        f"<tbody>{body}</tbody></table>"
+        '<p class="hint">Cumulative over each window. Only the full period '
+        "also carries an annualized figure, which is the one Phase 2 published "
+        "for exactly that window rather than this slice re-annualized.</p>"
+        "</div>"
+    )

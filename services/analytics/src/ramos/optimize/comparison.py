@@ -162,6 +162,45 @@ class PortfolioPerformanceSummary:
         }
 
 
+#: The trailing windows this report offers, reusing `comparison.timeframes`
+#: rather than inventing a parallel set. `MAX` is the whole analysis window and
+#: is the only one that also carries an annualized figure.
+TRAILING_KEYS: tuple[str, ...] = ("3m", "6m", "ytd", "1y", "3y", "5y", "max")
+
+
+@dataclass(frozen=True, slots=True)
+class TrailingReturn:
+    """One trailing window, as a CUMULATIVE return.
+
+    **Cumulative, and the label says so.** Annualizing a slice would be a second
+    return engine -- the one thing Phase 2's central rule forbids, and the same
+    refusal `pipeline.stats._trailing` already records when it reports coverage
+    instead of inventing a three-year number. `compound` over the canonical
+    series is a measurement of what happened; dividing it by a year count is an
+    opinion about how to spread it.
+
+    The full window is the exception and carries BOTH: its annualized figure is
+    `summary.cagr`, which Phase 2 published for exactly that window, so quoting
+    it introduces nothing.
+
+    `covered` is False when the stored history does not reach back far enough.
+    The row is still offered, with the reason -- a reader who cannot find 5Y
+    cannot otherwise tell whether the product lacks it or their model does.
+    """
+
+    key: str
+    label: str
+    covered: bool = False
+    cumulative: Metric = field(
+        default_factory=lambda: _absent("trailing", "Not covered.")
+    )
+    #: Only the full window. `None` everywhere else, because no annualized
+    #: figure exists for a slice without inventing one.
+    annualized: Metric | None = None
+    sessions: int = 0
+    why: str = ""
+
+
 @dataclass(frozen=True, slots=True)
 class OptimizationComparison:
     """The Performance Summary: two columns, one window, one context.
@@ -180,6 +219,14 @@ class OptimizationComparison:
     context_hash: str = ""
     note: str = IN_SAMPLE_NOTE
     warnings: tuple[Diagnostic, ...] = ()
+    #: One entry per column, in `columns` order. Empty when there is no series.
+    trailing: tuple[tuple[TrailingReturn, ...], ...] = ()
+    #: Whether an inflation-adjusted growth view can be offered, and why not.
+    #: **Never a silent fallback to nominal**: a growth path labelled
+    #: "inflation adjusted" that is in fact nominal is not a missing feature,
+    #: it is a false claim that prices did not move.
+    inflation_available: bool = False
+    inflation_note: str = ""
 
     @property
     def columns(self) -> tuple[PortfolioPerformanceSummary, ...]:
@@ -339,6 +386,89 @@ def summarize(
     )
 
 
+def trailing_for(summary: PortfolioPerformanceSummary) -> tuple[TrailingReturn, ...]:
+    """Every offered window, measured on the canonical series.
+
+    **Nothing is computed here that `analytics` does not already own.** The
+    window start is `comparison.timeframes`, which the Analytics and Benchmarks
+    screens already use, so this report cannot offer a period those two do not
+    recognise. The figure is `analytics.stats.compound` over the slice -- the
+    same product form Phase 2 compounds with, exact when a return is exactly
+    -100%.
+
+    A window the history does not reach is OFFERED AND MARKED, never silently
+    dropped and never reported as zero. Zero is a real trailing return.
+    """
+    from ramos.analytics.stats import compound
+    from ramos.comparison import timeframes
+
+    series = summary.series
+    if series is None or not series.days:
+        return ()
+
+    days = series.days
+    returns = series.returns
+    anchor, earliest = days[-1], days[0]
+    offered = {o.key: o for o in timeframes.offers(anchor=anchor, earliest=earliest)}
+
+    out: list[TrailingReturn] = []
+    for key in TRAILING_KEYS:
+        offer = offered.get(key)
+        if offer is None:
+            continue
+        label = offer.label
+        if not offer.available:
+            out.append(
+                TrailingReturn(
+                    key=key,
+                    label=label,
+                    covered=False,
+                    cumulative=_absent("trailing", offer.why or "Not covered."),
+                    why=offer.why,
+                )
+            )
+            continue
+
+        start = offer.requested_start
+        picked = [r for d, r in zip(days, returns) if start is None or d >= start]
+        if not picked:
+            out.append(
+                TrailingReturn(
+                    key=key,
+                    label=label,
+                    covered=False,
+                    cumulative=_absent(
+                        "trailing", "No sessions fall inside this window."
+                    ),
+                    why="No sessions fall inside this window.",
+                )
+            )
+            continue
+
+        out.append(
+            TrailingReturn(
+                key=key,
+                label=label,
+                covered=True,
+                cumulative=Metric.of(
+                    "trailing",
+                    compound(picked),
+                    unit="fraction",
+                    note=(
+                        "Compounded return over the window, at the weights in "
+                        "this column. Cumulative, not annualized."
+                    ),
+                ),
+                # **ONLY the full window carries an annualized figure**, and it
+                # is Phase 2's own for exactly that window rather than this
+                # slice re-annualized. See `TrailingReturn`.
+                annualized=summary.cagr if key == "max" else None,
+                sessions=len(picked),
+            )
+        )
+    return tuple(out)
+
+
 def compare(
     *,
     state: RiskState,
@@ -354,6 +484,8 @@ def compare(
     start_balance: float = PRESENTATION_BALANCE,
     warnings: Sequence[Diagnostic] = (),
     provided_label: str = "Provided Portfolio",
+    inflation_available: bool = False,
+    inflation_note: str = "",
 ) -> OptimizationComparison:
     """Both columns, from one state, through one function.
 
@@ -388,9 +520,18 @@ def compare(
             )
         )
 
+    columns = [provided] + ([optimized] if optimized is not None else [])
     return OptimizationComparison(
         provided=provided,
         optimized=optimized,
+        trailing=tuple(trailing_for(c) for c in columns),
+        # **Refused, with the reason, rather than quietly nominal.** There is no
+        # consumer-price index anywhere in this system -- the only figure of
+        # that name is the rate somebody types into a Phase 7 goal projection,
+        # which is an assumption about their own plan. The caller overrides this
+        # if a real series ever exists.
+        inflation_available=inflation_available,
+        inflation_note=inflation_note,
         objective_label=objective_label,
         analysis_start=state.days[0] if state.days else None,
         analysis_end=state.days[-1] if state.days else None,

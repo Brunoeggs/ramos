@@ -139,6 +139,48 @@ _STEPS = (
 )
 
 
+def _span_ticks(low: float, high: float, *, target: int = Y_TICKS) -> list[float]:
+    """Readable ticks spanning `[low, high]`, WITHOUT forcing zero in.
+
+    **`_nice_ticks` is built for cumulative returns and must not be used for a
+    wealth index.** Two of its decisions are right there and wrong here: it
+    forces 0 into the range, because a return line crossing back through its
+    start is the most important thing on that chart; and its largest step is
+    5.0, because a return of 500% is already an extreme axis.
+
+    A balance of 10,000 breaks both. Forcing zero in turns a 10,000-to-14,500
+    path into a flat smear against the top of a 0-to-14,500 axis, and a span of
+    14,500 against a largest step of 5.0 asks for about 2,900 gridlines --
+    measured, 2,401 of them and 344 KB of markup on the default view of this
+    report.
+
+    So the step is chosen from the data's own magnitude rather than from a
+    fixed ladder: the largest power of ten below the span, refined by 1, 2 or
+    5, which is the standard construction and has no upper bound to run into.
+    """
+    if high - low < 1e-12:
+        # A flat line still needs an axis. One unit either side of it.
+        pad = abs(high) * 0.05 or 1.0
+        low, high = low - pad, high + pad
+    span = high - low
+    raw = span / max(target - 1, 1)
+    magnitude = 10.0 ** math.floor(math.log10(raw)) if raw > 0 else 1.0
+    for multiple in (1.0, 2.0, 2.5, 5.0, 10.0):
+        step = magnitude * multiple
+        if span / step <= target:
+            break
+    first = math.floor(low / step) * step
+    last = math.ceil(high / step) * step
+    out: list[float] = []
+    value = first
+    steps = int(round((last - first) / step)) + 1
+    for _ in range(steps):
+        rounded = round(value, 10)
+        out.append(rounded + 0.0 if rounded else 0.0)
+        value += step
+    return sorted(out)
+
+
 def _nice_ticks(low: float, high: float, *, target: int = Y_TICKS) -> list[float]:
     """Tick values spanning `[low, high]`, on readable numbers, always including 0.
 
@@ -263,6 +305,7 @@ def line_chart(
     caption: str = "",
     unit: str = DEFAULT_UNIT,
     measure: str = "cumulative return",
+    scale: str = "linear",
 ) -> str:
     """A large multi-series chart of cumulative return, with axes and a readout.
 
@@ -295,16 +338,71 @@ def line_chart(
     fmt = unit_formatter(unit)
 
     values = [p["value"] for s in drawn for p in s["points"]]
-    lo, hi = min(values), max(values)
-    ticks = _nice_ticks(lo, hi)
-    axis_lo, axis_hi = min(ticks), max(ticks)
-    span = (axis_hi - axis_lo) or 1.0
+
+    # **A LOG SCALE CHANGES THE AXIS, NEVER THE SERIES.**
+    #
+    # Every value below -- the legend's end figures, the tooltip, the scrubber
+    # readout and the data table -- is the one the caller passed, spelled by the
+    # same `fmt`. What `scale` moves is where a value SITS, through `y_of`, so
+    # Normal and Logarithmic are two pictures of one set of numbers rather than
+    # two calculations. A mode that recomputed returns would be a second
+    # definition of portfolio growth reachable from a radio button.
+    #
+    # It is refused rather than approximated when the data cannot support it: a
+    # logarithm needs strictly positive values, and a wealth path that reached
+    # zero has no log position. Clamping to an epsilon would draw a line
+    # plunging to the axis floor and labelled with a real number.
+    # **A log scale is REFUSED, not silently downgraded.** Falling back to
+    # linear while the control still reads "Logarithmic" is an absence stating
+    # the wrong reason: the reader asked for one picture and is shown another
+    # with nothing to say so. `log_refused` is carried to the caption.
+    wants_log = scale == "log"
+    log_refused = wants_log and min(values) <= 0.0
+    logarithmic = wants_log and not log_refused
 
     plot_w = WIDTH - PAD_L - PAD_R
     plot_h = HEIGHT - PAD_T - PAD_B
 
-    def y_of(value: float) -> float:
-        return PAD_T + (axis_hi - value) / span * plot_h
+    if logarithmic:
+        import math as _math
+
+        log_lo, log_hi = _math.log10(min(values)), _math.log10(max(values))
+        if log_hi - log_lo < 1e-9:
+            log_lo, log_hi = log_lo - 0.5, log_hi + 0.5
+        pad = (log_hi - log_lo) * 0.05
+        log_lo, log_hi = log_lo - pad, log_hi + pad
+        log_span = (log_hi - log_lo) or 1.0
+        # Ticks are placed evenly in LOG space and labelled with the real value
+        # they stand for, so the gridlines a reader sees are the ones the
+        # spacing implies.
+        ticks = [
+            10.0 ** (log_lo + log_span * i / (Y_TICKS - 1))
+            for i in range(Y_TICKS)
+        ]
+        axis_lo, axis_hi = min(ticks), max(ticks)
+
+        def y_of(value: float) -> float:
+            if value <= 0.0:
+                return PAD_T + plot_h
+            return (
+                PAD_T
+                + (log_hi - _math.log10(value)) / log_span * plot_h
+            )
+
+    else:
+        lo, hi = min(values), max(values)
+        # **The ladder depends on what the numbers ARE.** A cumulative return
+        # wants zero on the axis; a balance does not, and forcing it there
+        # flattens the whole line against the top of the plot. See
+        # `_span_ticks`.
+        ticks = (
+            _nice_ticks(lo, hi) if unit == "percent" else _span_ticks(lo, hi)
+        )
+        axis_lo, axis_hi = min(ticks), max(ticks)
+        span = (axis_hi - axis_lo) or 1.0
+
+        def y_of(value: float) -> float:
+            return PAD_T + (axis_hi - value) / span * plot_h
 
     # The x scale is shared, and it is the **sorted union** of every drawn
     # subject's days rather than the longest subject's own. A subject with fewer

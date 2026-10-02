@@ -1101,6 +1101,16 @@ def run(
         policy=_rebalance(context.identity.rebalance_policy),
         context_hash=stamp,
         warnings=context.warnings,
+        # **The context's own answer about inflation, carried rather than
+        # assumed.** Part 5 offers an Inflation Adjusted growth view, and the
+        # only honest implementation of it on this system is a refusal with a
+        # reason -- there is no consumer-price index anywhere in Ramos, and the
+        # one figure of that name is an assumption somebody types into a Phase
+        # 7 goal projection. The alternative, drawing the nominal path under
+        # that heading, is not a missing feature but a false claim that prices
+        # did not move.
+        inflation_available=context.inflation.available,
+        inflation_note=context.inflation.note,
     )
     left, right = allocation.pair(
         _rows(context, provided),
