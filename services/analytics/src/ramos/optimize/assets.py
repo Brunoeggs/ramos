@@ -288,6 +288,9 @@ class CorrelationGrid:
     #:
     #: It does NOT gate anything. The figures are real and are shown.
     rank_limited: bool = False
+    #: Series offered to the grid and left out, as `(label, reason)`. A row
+    #: that simply vanishes is indistinguishable from one nobody asked for.
+    omitted: tuple[tuple[str, str], ...] = ()
     first_month: str = ""
     last_month: str = ""
 
@@ -503,7 +506,33 @@ def _best_worst(
     return max(complete, key=lambda y: y.ret), min(complete, key=lambda y: y.ret)
 
 
-def _assets(context: Any, tones: Mapping[str, str]) -> tuple[AssetRow, ...]:
+def _calendar_years(context: Any) -> dict[str, dict[str, PeriodReturn]]:
+    """Each security's calendar years, bucketed ONCE per request.
+
+    `calendar_years_of` was being run twice over every asset column in one
+    render -- once for Portfolio Assets' best and worst year, once for the
+    annual bars -- which is the same canonical primitive over the same data
+    arriving at the same answer twice. Sharing the result also makes the two
+    surfaces identical by construction rather than by both calling the same
+    function correctly.
+    """
+    days = list(context.days)
+    out: dict[str, dict[str, PeriodReturn]] = {}
+    for ticker in context.tickers:
+        column = context.asset_returns.get(ticker)
+        if not column:
+            continue
+        out[ticker] = {
+            period.label: period for period in calendar_years_of(days, list(column))
+        }
+    return out
+
+
+def _assets(
+    context: Any,
+    tones: Mapping[str, str],
+    years_by_asset: Mapping[str, Mapping[str, PeriodReturn]],
+) -> tuple[AssetRow, ...]:
     """Portfolio Assets: every constituent, every metric canonical."""
     days = context.days
     columns = context.asset_returns
@@ -541,8 +570,9 @@ def _assets(context: Any, tones: Mapping[str, str]) -> tuple[AssetRow, ...]:
             max_drawdown=drawdown.max_drawdown,
             trading_days_per_year=per_year,
         )
-        years = calendar_years_of(list(days), list(column))
-        best, worst = _best_worst(years)
+        best, worst = _best_worst(
+            tuple(years_by_asset.get(asset.ticker, {}).values())
+        )
         rows.append(
             AssetRow(
                 ticker=asset.ticker,
@@ -625,54 +655,156 @@ def _performance(
     return tuple(rows), labels, absent
 
 
-def _monthly_portfolios(context: Any, comparison: Any) -> dict[str, tuple[float, ...]]:
-    """Provided and Optimized monthly returns, on the assets' own calendar.
+def _monthly(
+    context: Any, comparison: Any
+) -> tuple[MonthlyReturns, tuple[str, ...], tuple[tuple[str, str], ...]]:
+    """**ONE monthly matrix for every series the correlation grid draws.**
 
-    Both come from `monthly_matrix` -- the one monthly engine Part 1 built and
-    Part 7 reports from -- over the same daily calendar the asset columns use,
-    so a row and a column of the correlation grid cannot be bucketed by
-    different rules.
+    The portfolios and the assets used to go through `monthly_matrix`
+    separately and were then paired across the two results. Both calls were
+    over `context.days`, so the two month indexes agreed -- but nothing
+    *checked* that. What the code checked was LENGTH: that a daily portfolio
+    series was as long as the day vector, and that a monthly portfolio column
+    was as long as the asset index. Equal length is not the same months. A
+    series on another calendar of the same length would have been bucketed
+    under these dates and correlated against the assets month by position, and
+    every coefficient would have looked entirely reasonable.
+
+    Building one matrix removes the pairing rather than guarding it. Every
+    column here is bucketed by `calendar_months_of` over one `days` vector
+    inside a single `monthly_matrix` call, so the month identity of column i
+    is the same fact for all of them -- not an invariant two call sites have
+    to keep agreeing about. It also drops one `calendar_months_of` pass per
+    asset, since the assets are no longer bucketed twice per request.
+
+    A daily series is admitted by its OWN dates, not by its length. One whose
+    calendar differs is left out and the grid simply does not offer that row,
+    which is the honest outcome: it is a series this analysis cannot place.
     """
-    daily: dict[str, Sequence[float]] = {}
-    provided_series = getattr(getattr(comparison, "provided", None), "series", None)
-    if provided_series is not None and provided_series.returns:
-        daily[PROVIDED_KEY] = list(provided_series.returns)
-    elif context.portfolio_returns:
-        daily[PROVIDED_KEY] = list(context.portfolio_returns)
+    days = tuple(context.days)
+    if not days:
+        return MonthlyReturns(), (), ()
 
-    optimized_summary = getattr(comparison, "optimized", None)
-    optimized_series = getattr(optimized_summary, "series", None)
-    if optimized_series is not None and optimized_series.returns:
-        daily[OPTIMIZED_KEY] = list(optimized_series.returns)
+    daily: dict[str, Sequence[float]] = {}
+    ordered: list[str] = []
+    withheld: list[tuple[str, str]] = []
+
+    def offer(key: str, series: Any) -> None:
+        """Admit a daily portfolio series iff it is on THIS calendar."""
+        if series is None or not getattr(series, "returns", None):
+            return
+        # **Date identity, not length.** This is the whole point of the
+        # function. `tuple(...)` because a `PortfolioSeries` carries its days
+        # as a tuple and a comparison against a list is False for every
+        # calendar, including the right one.
+        if tuple(getattr(series, "days", ())) != days:
+            # **Said, not swallowed.** A row that simply disappears is
+            # indistinguishable from one nobody asked for, and "this book has
+            # no Optimized proposal" is a different statement from "its
+            # history is on another calendar".
+            withheld.append(
+                (
+                    key,
+                    (
+                        "its return series is on a different calendar from "
+                        "this analysis, so its months cannot be paired with "
+                        "the securities'."
+                    ),
+                )
+            )
+            return
+        daily[key] = list(series.returns)
+        ordered.append(key)
+
+    provided = getattr(getattr(comparison, "provided", None), "series", None)
+    offer(PROVIDED_KEY, provided)
+    offer(OPTIMIZED_KEY, getattr(getattr(comparison, "optimized", None), "series", None))
+
+    # **THE PROVIDED ROW SURVIVES A REFUSED OBJECTIVE.**
+    #
+    # `comparison` is None whenever the objective refuses, and Assets is
+    # deliberately still drawn then -- the securities in this book and what
+    # they did are not the objective's to withhold. Reading the Provided row
+    # only from the comparison dropped it in exactly that case, while the
+    # return decomposition below still fell back to the context's own series:
+    # the same page would have disagreed with itself about whether a Provided
+    # portfolio exists.
+    #
+    # `context.portfolio_returns` and NOT `context.series`: the pipeline
+    # builds the former by looking each of THESE days up in the Phase 2
+    # series, one value per day, and records a fatal diagnostic if any day is
+    # missing -- so it is a column on this calendar by construction, and the
+    # context refuses to exist if its length disagrees. The Phase 2 series
+    # itself may sit on a wider calendar, which is why the remapping exists at
+    # all and why offering it here would simply be refused by the guard above.
+    if PROVIDED_KEY not in daily and context.portfolio_returns:
+        daily[PROVIDED_KEY] = list(context.portfolio_returns)
+        ordered.insert(0, PROVIDED_KEY)
+        withheld[:] = [w for w in withheld if w[0] != PROVIDED_KEY]
+
+    # **A ticker cannot be shadowed by a portfolio key.** Tickers are upper
+    # case and these keys are not, so this cannot happen -- and if it ever
+    # does, one series would overwrite the other in the column map and a
+    # portfolio's returns would be drawn under a security's name. Compared
+    # against the keys actually being merged rather than `context.tickers`,
+    # because it is the merge that would collide.
+    held = {t for t, column in context.asset_returns.items() if column}
+    for key in [k for k in ordered if k in held]:
+        withheld.append(
+            (key, "a security in this analysis carries the same identifier.")
+        )
+    ordered = [k for k in ordered if k not in held]
+    daily = {k: v for k, v in daily.items() if k not in held}
+
+    for ticker, column in context.asset_returns.items():
+        if column:
+            daily[ticker] = list(column)
 
     if not daily:
-        return {}
-    days = list(context.days)
-    usable = {k: v for k, v in daily.items() if len(v) == len(days)}
-    if not usable:
-        return {}
-    matrix = monthly_matrix(days, usable)
-    return {key: matrix.column(key) for key in usable}
+        return MonthlyReturns(), (), tuple(withheld)
+    return monthly_matrix(days, daily), tuple(ordered), tuple(withheld)
 
 
 def _correlations(
-    context: Any, monthly_portfolios: Mapping[str, Sequence[float]], names: Mapping[str, str]
+    context: Any,
+    monthly: MonthlyReturns,
+    portfolio_keys: Sequence[str],
+    names: Mapping[str, str],
+    withheld: Sequence[tuple[str, str]] = (),
 ) -> CorrelationGrid:
-    """Monthly correlations. Correlation, never covariance, never zero."""
-    monthly_assets: MonthlyReturns = context.monthly_assets()
+    """Monthly correlations. Correlation, never covariance, never zero.
+
+    **Every column comes from the one `MonthlyReturns` built by `_monthly`**,
+    so column i of each is the same calendar month as a matter of how the
+    object was constructed. There is no second index to reconcile against and
+    no length comparison standing in for one.
+    """
+    spoken = {PROVIDED_KEY: "Provided Portfolio", OPTIMIZED_KEY: "Optimized Portfolio"}
+    omitted = tuple(
+        (spoken.get(key, names.get(key) or key), why) for key, why in withheld
+    )
+    if len(monthly) == 0:
+        return CorrelationGrid(
+            message=(
+                "This analysis holds no month it can measure, so no monthly "
+                "correlation is reported."
+            ),
+            omitted=omitted,
+        )
     # **COMPLETE months only, which is what the caption claims.**
     #
     # `monthly_matrix` keeps the first and last buckets even when the window
     # opens mid-month, so a three-session edge month was being correlated
-    # against a full one and counted in a total described as "complete". The
-    # flag has existed on `MonthlyReturns` since Part 1 and was simply not
-    # consulted. The same mask is applied to the portfolios below, so both
-    # sides of every pair are the same months.
-    keep = [i for i, done in enumerate(monthly_assets.complete) if done]
+    # against a full one and counted in a total described as "complete". One
+    # mask over one index, so every series keeps the same months as every
+    # other -- by selection from a shared index rather than by agreement
+    # between two of them.
+    keep = [i for i, done in enumerate(monthly.complete) if done]
     if not keep:
         return CorrelationGrid(
             message="This analysis holds no complete month, so no monthly "
-            "correlation can be measured."
+            "correlation can be measured.",
+            omitted=omitted,
         )
 
     keys: list[str] = []
@@ -680,17 +812,17 @@ def _correlations(
     kinds: list[str] = []
     columns: dict[str, Sequence[float]] = {}
 
-    for key, label in ((PROVIDED_KEY, "Provided Portfolio"), (OPTIMIZED_KEY, "Optimized Portfolio")):
-        series = monthly_portfolios.get(key)
-        if not series or len(series) != len(monthly_assets.complete):
+    for key in portfolio_keys:
+        column = monthly.column(key)
+        if not column:
             continue
         keys.append(key)
-        labels.append(label)
+        labels.append(spoken.get(key, key))
         kinds.append("portfolio")
-        columns[key] = [series[i] for i in keep]
+        columns[key] = [column[i] for i in keep]
 
     for ticker in context.tickers:
-        column = monthly_assets.column(ticker)
+        column = monthly.column(ticker)
         if not column:
             continue
         keys.append(ticker)
@@ -701,17 +833,8 @@ def _correlations(
     if len(keys) < 2:
         return CorrelationGrid(
             message="A correlation needs two series on one monthly calendar, "
-            "and this analysis offers one."
-        )
-
-    lengths = {len(v) for v in columns.values()}
-    if len(lengths) != 1:
-        # Never pair observations from different months. The portfolios and
-        # the assets go through one `monthly_matrix` each over the same daily
-        # calendar, so a mismatch here means something upstream changed.
-        return CorrelationGrid(
-            message="The monthly series in this analysis are not on one "
-            "calendar, so no correlation is reported from them."
+            "and this analysis offers one.",
+            omitted=omitted,
         )
 
     months = len(keep)
@@ -726,7 +849,8 @@ def _correlations(
             message=(
                 f"A correlation needs at least two paired monthly "
                 f"observations; this analysis holds {months}."
-            )
+            ),
+            omitted=omitted,
         )
 
     correlation = risk_matrix.correlation_matrix(covariance)
@@ -757,7 +881,8 @@ def _correlations(
                 "matrix that can be reported from -- its spectrum is not that "
                 "of a correlation matrix -- so none is shown rather than one "
                 "that would look settled."
-            )
+            ),
+            omitted=omitted,
         )
 
     # **`risk.pairs.measurable` is the one detector, and it is reused.**
@@ -793,8 +918,9 @@ def _correlations(
         cells=tuple(cells),
         months=months,
         rank_limited=months <= len(keys),
-        first_month=monthly_assets.labels[keep[0]],
-        last_month=monthly_assets.labels[keep[-1]],
+        omitted=omitted,
+        first_month=monthly.labels[keep[0]],
+        last_month=monthly.labels[keep[-1]],
     )
 
 
@@ -905,7 +1031,9 @@ def _risk_decomposition(
     )
 
 
-def _annual(context: Any) -> tuple[AnnualYear, ...]:
+def _annual(
+    context: Any, per_asset: Mapping[str, Mapping[str, PeriodReturn]]
+) -> tuple[AnnualYear, ...]:
     """Annual asset returns, from the canonical calendar-year primitive.
 
     Built once, for every year the analysis reaches, so the selector picks
@@ -913,17 +1041,6 @@ def _annual(context: Any) -> tuple[AnnualYear, ...]:
     is a statement about this function and not about the request: the chip is
     a link, and the request it issues re-runs the whole screen.
     """
-    days = list(context.days)
-    columns = context.asset_returns
-    per_asset: dict[str, dict[str, PeriodReturn]] = {}
-    for ticker in context.tickers:
-        column = columns.get(ticker)
-        if not column:
-            continue
-        per_asset[ticker] = {
-            period.label: period for period in calendar_years_of(days, list(column))
-        }
-
     labels: list[str] = sorted({label for years in per_asset.values() for label in years})
     out: list[AnnualYear] = []
     for label in labels:
@@ -999,7 +1116,42 @@ def build(run: Any) -> AssetAnalytics:
         held = {a.ticker: a.proposed_weight for a in proposal.allocations}
         optimized_weights = [float(held.get(t, 0.0)) for t in context.tickers]
 
-    monthly_portfolios = _monthly_portfolios(context, comparison)
+    # **A MIS-SIZED COLUMN REFUSES THE WHOLE SURFACE, AND NAMES ITSELF.**
+    #
+    # The first version of this caught `monthly_matrix`'s length refusal and
+    # rendered the correlation grid as unavailable, on the reasoning that one
+    # section's fault should not cost the other five. That reasoning was
+    # right and the code did not implement it: a column that is not the
+    # length of the day vector goes on to reach `_assets`, `_calendar_years`
+    # and `_annual`, every one of which pairs it with the calendar through
+    # `zip` -- which truncates in silence. The catch would have replaced a
+    # loud failure with a tidy sentence about correlations while the
+    # per-security CAGRs, drawdowns and annual bars were quietly computed
+    # against the wrong days.
+    #
+    # A column that does not match the calendar is not a correlation problem.
+    # It makes every figure on this surface wrong, so the surface refuses, and
+    # it says which security so somebody can go and look.
+    ragged = sorted(
+        ticker
+        for ticker, column in context.asset_returns.items()
+        if column and len(column) != len(context.days)
+    )
+    if ragged:
+        return AssetAnalytics(
+            message=(
+                "These securities carry a different number of observations "
+                "from this analysis's calendar, so nothing can be measured "
+                "against it without pairing days that did not happen: "
+                + ", ".join(ragged)
+                + "."
+            ),
+            context_hash=context.context_hash(),
+        )
+    monthly, portfolio_keys, withheld = _monthly(context, comparison)
+    # One calendar-year pass per security, read by Portfolio Assets and by the
+    # annual bars. Both surfaces then quote the same `PeriodReturn` objects.
+    years_by_asset = _calendar_years(context)
     performance, trailing_labels, trailing_absent = _performance(
         context, getattr(run, "reference", None) or {}
     )
@@ -1064,14 +1216,16 @@ def build(run: Any) -> AssetAnalytics:
 
     return AssetAnalytics(
         available=True,
-        assets=_assets(context, tones),
+        assets=_assets(context, tones, years_by_asset),
         performance=performance,
         trailing_labels=trailing_labels,
         trailing_absent=trailing_absent,
-        correlations=_correlations(context, monthly_portfolios, names),
+        correlations=_correlations(
+            context, monthly, portfolio_keys, names, withheld
+        ),
         returns=tuple(decompositions),
         risk=tuple(breakdowns),
-        annual=_annual(context),
+        annual=_annual(context, years_by_asset),
         tones=tones,
         colours_repeat=palette.repeats(len(context.assets)),
         expense_note=EXPENSE_UNDISTINGUISHED,

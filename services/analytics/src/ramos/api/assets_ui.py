@@ -244,9 +244,20 @@ def monthly_correlations(grid: CorrelationGrid) -> str:
     and an unmeasurable pair marked rather than printed as `0.00`, which
     would make a security that never traded the best diversifier in the book.
     """
+    # **A row that was offered and left out says so.** Without this an
+    # omitted Provided or Optimized series looks exactly like a book that has
+    # no proposal, which is a different fact about a different situation.
+    # Through `_note`, which is the styled hint paragraph this file already
+    # uses. A bare `<ul class="hint">` has no general rule in this codebase --
+    # `.hint` is styled only in scoped contexts -- so it would have rendered
+    # as a default bulleted list beside notes that are not lists.
+    withheld = "".join(
+        _note(f"{label} is not in this matrix: {why}") for label, why in grid.omitted
+    )
+
     if not grid.available:
         return d.section(
-            d.callout(f"<p>{esc(grid.message)}</p>", icon_name="info"),
+            d.callout(f"<p>{esc(grid.message)}</p>", icon_name="info") + withheld,
             heading="Monthly Correlations",
             meta="Not available for this analysis",
         )
@@ -328,7 +339,8 @@ def monthly_correlations(grid: CorrelationGrid) -> str:
     ).replace("<table", '<table class="corr-grid" id="assets-correlations"', 1)
     unmeasurable = any(c is None for row in grid.cells for c in row)
     return d.section(
-        _scrollable(table, "Monthly correlations")
+        withheld
+        + _scrollable(table, "Monthly correlations")
         + _note(
             f"Correlation of MONTHLY total returns. n = {grid.months} paired "
             "monthly observations behind every cell"
