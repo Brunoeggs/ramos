@@ -649,12 +649,22 @@ def stress_periods(history: PortfolioHistory) -> str:
             if not reading.complete
             else ""
         )
+        # **EVERY available reading states what it measured, not only a
+        # partial one.**
+        #
+        # `complete` is decided from the analysis calendar's ENDS, so a window
+        # both of whose ends are covered is complete even when the aligned
+        # calendar inside it is thin -- the calendar is an intersection, so one
+        # sparsely priced holding thins it. Showing the span only for partial
+        # windows meant such a reading printed a return and a drawdown with no
+        # indication of how few sessions were behind them. A session floor used
+        # to hide that by refusing the thinnest of them; removing the floor is
+        # right, and it makes the disclosure the thing that has to be there.
         covered = (
             f'<span class="u-sub">measured {d.day(reading.effective_start)} '
             f"to {d.day(reading.effective_end)}, "
-            f"{d.count(reading.sessions)} sessions</span>"
-            if not reading.complete
-            else ""
+            f"{d.count(reading.sessions)} "
+            f"{'session' if reading.sessions == 1 else 'sessions'}</span>"
         )
         rows.append(
             f'<tr><th scope="row">{esc(window.name)}{mark}</th>'

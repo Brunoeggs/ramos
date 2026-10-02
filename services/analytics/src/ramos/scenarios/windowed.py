@@ -85,12 +85,32 @@ from ramos.analytics.series import (
 from ramos.portfolio.types import RebalancePolicy
 from ramos.scenarios.types import HistoricalWindow
 
-#: The fewest returns a window must contribute before a reading is offered.
-#:
-#: Below this, "the return over the period" is a handful of sessions wearing a
-#: crisis's name. Refusing is the honest answer and the coverage note says what
-#: the analysis does reach.
-MINIMUM_SESSIONS = 10
+# **THERE IS NO MINIMUM-SESSION THRESHOLD HERE, AND THERE WAS ONE.**
+#
+# Part 7 shipped `MINIMUM_SESSIONS = 10`, which read as prudence and was a
+# second coverage rule on one of the two surfaces: the canonical calculation
+# has no such floor, so a short period Scenarios reports, Strategies Risk
+# refused -- for the same portfolio, over the same dates, under the same name.
+#
+# The canonical rule is `pipeline.scenarios.replay`'s, and the claim made here
+# is narrow on purpose: **its only test of LENGTH is `result.has_series`.** A
+# replay publishes a figure when a portfolio return series could be built over
+# the window and declines when one could not, and it applies no session count
+# above that. It does have other refusals -- gross coverage below
+# `MINIMUM_GROSS_COVERAGE`, a book with no holdings, a covered sleeve with no
+# positive net value -- and none of them is a length test, which is why they
+# are not reproduced here and why this is not a claim that the two surfaces
+# refuse in all the same places. The paragraph on scope above says where they
+# differ.
+#
+# The metrics carry the same length rule a layer down. `return_metrics` and
+# `drawdown_metrics` withhold everything on an EMPTY series, and the figures
+# this reading publishes -- the cumulative return and the maximum drawdown --
+# carry no floor at all. Their `MIN_DAYS_FOR_*` constants are real and
+# untouched, but they guard the annualized return, the volatility, the ratios
+# and the tail, none of which is read here. A cumulative return and a maximum
+# drawdown are defined on one return, and that is the definition both screens
+# now answer from.
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,8 +124,10 @@ class WindowReading:
     """
 
     available: bool = False
-    #: Returns actually used -- one fewer than the sessions in the window,
-    #: because the first is the base the rest are measured against.
+    #: Returns actually used. One fewer than the window's sessions where the
+    #: analysis reaches back before it, because the first is then the base the
+    #: rest are measured against -- and all of them where the analysis begins
+    #: INSIDE the period, because there is no move into it to exclude.
     sessions: int = 0
     #: The first and last day carrying a RETURN in this reading.
     effective_start: date | None = None
@@ -131,7 +153,6 @@ def replay_over(
     policy: RebalancePolicy = RebalancePolicy.QUARTERLY,
     threshold_bps: int | None = None,
     trading_days_per_year: int = 252,
-    minimum_sessions: int = MINIMUM_SESSIONS,
 ) -> WindowReading:
     """Replay one window from an aligned matrix, as the Scenarios screen does.
 
@@ -144,15 +165,9 @@ def replay_over(
     as cash.
     """
     span = [i for i, day in enumerate(days) if window.start <= day <= window.end]
-    if len(span) <= 1:
+    if not span:
         return WindowReading(
-            note=(
-                "This analysis holds no sessions inside the period."
-                if not span
-                else "This analysis holds one session inside the period, "
-                "which is the base a return would be measured from rather "
-                "than a return."
-            )
+            note="This analysis holds no sessions inside the period."
         )
 
     # **Drop the opening session -- but only when it IS the move into the
@@ -171,11 +186,19 @@ def replay_over(
     # it throws away a genuine return and shifts the weights a session late.
     # Both reviewers found this independently.
     used = span[1:] if days[0] <= window.start else span
-    if len(used) < minimum_sessions:
+
+    # **The only LENGTH test is the canonical one: is there a return at all?**
+    #
+    # `replay` publishes a figure exactly when `analyze` could build a series
+    # over the window, and withholds one when it could not. No session floor
+    # sits above that anywhere on the canonical path, so none sits here -- a
+    # short period is measured, and it carries its own session count and its
+    # own effective dates so a reader can see how little it covers.
+    if not used:
         return WindowReading(
             note=(
-                f"Only {len(used)} return(s) of this period fall inside the "
-                "analysis window, too few to measure it."
+                "This analysis holds one session inside the period, and it is "
+                "the base a return would be measured from rather than a return."
             )
         )
 

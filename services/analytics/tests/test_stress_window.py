@@ -16,6 +16,8 @@ from __future__ import annotations
 
 from datetime import date, timedelta
 
+import pytest
+
 from ramos.analytics.metrics import drawdown_metrics, return_metrics
 from ramos.analytics.series import build_portfolio_series
 from ramos.analytics.stats import compound
@@ -90,9 +92,7 @@ def test_the_opening_session_is_kept_when_the_analysis_starts_inside_it():
     days, columns = _book(start=date(2020, 3, 1), sessions=120)
     assert days[0] > WINDOW.start
     span = [i for i, d in enumerate(days) if WINDOW.start <= d <= WINDOW.end]
-    reading = replay_over(
-        WINDOW, days, columns, WEIGHTS, minimum_sessions=5
-    )
+    reading = replay_over(WINDOW, days, columns, WEIGHTS)
     assert reading.available, reading.note
     assert reading.sessions == len(span), "a genuine return was dropped"
     assert reading.effective_start == days[span[0]]
@@ -185,10 +185,76 @@ def test_a_window_the_analysis_cannot_reach_is_unavailable():
     assert reading.note
 
 
-def test_a_sliver_of_a_window_is_refused_rather_than_named_after_it():
-    """A handful of sessions wearing a crisis's name is worse than silence."""
+def test_a_short_window_is_measured_rather_than_refused_by_a_local_threshold():
+    """**There is no session floor on this surface, and there was one.**
+
+    `MINIMUM_SESSIONS = 10` was a second coverage rule that existed on one of
+    the two screens: a short period the canonical calculation reports, this
+    refused -- same portfolio, same dates, same name. The canonical gate is
+    `replay`'s own `has_series`, which is satisfied by one return, so six
+    returns are measured and the reading carries its own session count.
+    """
     days, columns = _book(start=date(2020, 3, 18), sessions=90)
+    span = [i for i, d in enumerate(days) if WINDOW.start <= d <= WINDOW.end]
+    assert 0 < len(span) < 10, "this fixture must sit under the removed floor"
+
+    reading = replay_over(WINDOW, days, columns, WEIGHTS)
+    assert reading.available, reading.note
+    assert reading.sessions == len(span)
+    assert reading.effective_start == days[span[0]]
+    assert reading.cumulative_return is not None
+    assert reading.max_drawdown is not None
+
+
+def test_one_return_is_enough_because_that_is_the_canonical_floor():
+    """**The boundary the removed floor was hiding, pinned at exactly one.**
+
+    The test above runs six returns, so a reinstated floor of anything up to
+    six would still pass it. This is the smallest reading the canonical rule
+    admits: a calendar reaching back before the period, two sessions inside
+    it, the first spent as the base. Any floor of two or more fails here.
+
+    The figure is asserted against hand-computed arithmetic rather than
+    against `is not None`, because a hardcoded zero satisfies the weaker form
+    -- and a confident zero is the exact failure this module was written to
+    close.
+    """
+    days = [
+        WINDOW.start - timedelta(days=4),
+        WINDOW.start,
+        WINDOW.start + timedelta(days=1),
+    ]
+    columns = {"AAA": [0.001, -0.02, -0.05], "BBB": [0.0, 0.0, 0.01]}
+    reading = replay_over(WINDOW, days, columns, WEIGHTS)
+
+    assert reading.available, reading.note
+    assert reading.sessions == 1, "the opening session is the base, not a return"
+    assert reading.effective_start == days[2]
+    assert reading.effective_end == days[2]
+    # One session of a 60/40 book: 0.6 * -0.05 + 0.4 * 0.01.
+    expected = 0.6 * -0.05 + 0.4 * 0.01
+    assert reading.cumulative_return == pytest.approx(expected)
+    assert reading.max_drawdown == pytest.approx(expected)
+
+
+def test_a_period_holding_no_return_is_unavailable():
+    """The canonical gate is not a threshold -- it is whether a return exists.
+
+    One session inside the period, with the calendar reaching back before it,
+    is the base a return would be measured from rather than a return. That is
+    `analyze` declining to build a series, which is the one condition
+    `pipeline.scenarios.replay` withholds a figure on.
+
+    The note is asserted, not merely required to be non-empty: three later
+    guards also refuse with a reason, and a test that accepts any of them
+    cannot tell this branch from a series that failed to build.
+    """
+    days = [WINDOW.start - timedelta(days=4), WINDOW.start]
+    columns = {"AAA": [0.001, -0.02], "BBB": [0.0, 0.0]}
     reading = replay_over(WINDOW, days, columns, WEIGHTS)
     assert not reading.available
     assert reading.sessions == 0
-    assert "too few" in reading.note, reading.note
+    assert reading.cumulative_return is None
+    assert reading.max_drawdown is None
+    assert "one session" in reading.note, reading.note
+    assert "base" in reading.note, reading.note
