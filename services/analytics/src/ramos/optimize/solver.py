@@ -1137,6 +1137,38 @@ DOMAIN_REJECTIONS = 60
 #: fall below the line rather than the distribution beneath it.
 MIN_SHORTFALL_OBSERVATIONS = 10
 
+#: How far above the floor an answer must sit before it is read as a
+#: measurement rather than as an artefact of where the floor was put.
+#:
+#: **The floor alone was not enough, and the reason is worth keeping.** It
+#: stopped a one-observation denominator and the search simply walked to the
+#: next feasible point: about 98% in a never-negative holding, with the
+#: remainder tuned so that exactly ten tiny shortfalls survive. Measured, that
+#: reports an Omega of 364 and a Sortino of 819 where the honest figure for the
+#: same book is about 1.3, and moving the floor to 20 and to 40 moved the
+#: median answer to 48 and to 18. A number that tracks a constant nobody chose
+#: for financial reasons is not a reading of the portfolio.
+#:
+#: Three, so a book whose genuine optimum happens to carry eleven shortfalls is
+#: refused too. That is the conservative direction: the cost is a refusal with
+#: a reason on a book nobody can measure well, and the alternative is a
+#: confident 364.
+SHORTFALL_MARGIN = 3
+
+
+def shortfall_count_of(
+    weights, columns, threshold: float = 0.0, offsets=None
+) -> int:
+    """Observations below the threshold, for the WEIGHTS ACTUALLY RETURNED.
+
+    `offsets` is the per-day risk-free series for Sortino, whose shortfalls are
+    counted on the excess rather than the raw path. Omega passes none.
+    """
+    path = portfolio_path(list(weights), columns)
+    if offsets is not None:
+        path = [r - f for r, f in zip(path, offsets)]
+    return shortfalls_below(path, threshold)
+
 #: Below this annualized tracking error a portfolio IS the benchmark and its
 #: information ratio is a quotient of two quantities that are both float
 #: noise. `relative.information_ratio` refuses an exact zero; this refuses the

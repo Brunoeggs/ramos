@@ -107,6 +107,24 @@ _FLOORED: frozenset[Objective] = frozenset(
 )
 
 
+def _omega_threshold(
+    objective: Objective, params: Mapping[str, float], state: Any
+) -> float:
+    """The periodic threshold shortfalls are counted against.
+
+    Omega counts below its own converted threshold; Sortino counts below zero,
+    because its shortfalls are measured on the EXCESS series. One function, so
+    the post-solve check and the refusal message cannot disagree about which
+    line they are talking about.
+    """
+    if objective is Objective.MAX_OMEGA:
+        return annual_to_daily(
+            float(params[PARAM_OMEGA_THRESHOLD]),
+            state.conventions.trading_days_per_year,
+        )
+    return 0.0
+
+
 def _thin_tail(
     params: Mapping[str, float], observations: int, tail: int
 ) -> str:
@@ -745,10 +763,25 @@ def optimize(
                 # sends somebody to look for a numerical problem that is not
                 # there. `DOMAIN_REJECTIONS` is what the search stops at, so
                 # a low iteration count is the signature.
-                thin = (
-                    objective in (Objective.MAX_OMEGA, Objective.MAX_SORTINO)
-                    and solution.iterations <= solver.DOMAIN_REJECTIONS + 1
-                )
+                # **Not an iteration count.** The first version inferred
+                # the cause from `iterations <= DOMAIN_REJECTIONS + 1`, which
+                # fired on NONE of the cases it was written for: the rejection
+                # counter resets on every accepted move, so a search pressed
+                # against the shortfall boundary exits hundreds or thousands of
+                # iterations later and was told it had a numerical problem.
+                # The domain is a property of the book, so it is measured on
+                # the book.
+                thin = objective in (
+                    Objective.MAX_OMEGA,
+                    Objective.MAX_SORTINO,
+                ) and solver.shortfall_count_of(
+                    solution.weights,
+                    matrix,
+                    _omega_threshold(objective, params, state),
+                    list(daily_risk_free)
+                    if objective is Objective.MAX_SORTINO and daily_risk_free
+                    else None,
+                ) < solver.MIN_SHORTFALL_OBSERVATIONS + solver.SHORTFALL_MARGIN
                 return no(
                     OptimizationStatus.SOLVER_FAILED,
                     (
@@ -891,6 +924,41 @@ def optimize(
                 f"{target:.4%} asked for. Nothing here lowers the target to "
                 "fit: a portfolio that misses the constraint it was built "
                 "around is not that portfolio.",
+            )
+
+    if objective in (Objective.MAX_OMEGA, Objective.MAX_SORTINO):
+        # **A RATIO DECIDED BY THE FLOOR IS NOT AN OPTIMUM.**
+        #
+        # `MIN_SHORTFALL_OBSERVATIONS` stops the value function dividing by one
+        # observation; it does not stop the SEARCH walking up to the floor and
+        # stopping there. Measured on books holding a never-negative asset, the
+        # answer was about 98% in that holding with the remainder tuned to
+        # leave exactly ten shortfalls -- an Omega of 364 against an honest 1.3,
+        # and an answer that moved with the constant rather than with the
+        # portfolio.
+        #
+        # Checked HERE, on the dust-zeroed weights, for the reason every other
+        # method-specific limit is: zeroing can itself carry a portfolio under
+        # the floor, and the figure the reader sees comes from this vector.
+        counted = solver.shortfall_count_of(
+            proposed,
+            matrix,
+            _omega_threshold(objective, params, state),
+            list(daily_risk_free)
+            if objective is Objective.MAX_SORTINO and daily_risk_free
+            else None,
+        )
+        if counted < solver.MIN_SHORTFALL_OBSERVATIONS + solver.SHORTFALL_MARGIN:
+            return no(
+                OptimizationStatus.INSUFFICIENT_HISTORY,
+                f"{objective.label} is not measurable for this book over this "
+                f"window. The best allocation found leaves {counted} session(s) "
+                "below the threshold it is measured against, and a ratio whose "
+                "denominator rests on so few is an artefact of where the line "
+                "was drawn rather than a reading of the portfolio \u2014 it "
+                "moves when that line moves. Lower the threshold, lengthen the "
+                "window, or choose an objective that does not divide by a "
+                "shortfall.",
             )
 
     if objective is Objective.MAX_RETURN_AT_CVAR:
