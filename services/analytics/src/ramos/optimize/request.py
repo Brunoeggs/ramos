@@ -29,8 +29,11 @@ from ramos.analytics.engine import Diagnostic
 from ramos.optimize.context import SEVERITY_FATAL, SEVERITY_INFO
 from ramos.optimize.types import (
     PARAM_CVAR_CONFIDENCE,
+    PARAM_MAX_CVAR,
+    PARAM_MAX_TRACKING_ERROR,
     PARAM_MAX_VOLATILITY,
     PARAM_MIN_RETURN,
+    PARAM_OMEGA_THRESHOLD,
     Constraints,
     ExpectedReturns,
     Objective,
@@ -69,7 +72,7 @@ CONSTRAINT_NAMES: tuple[str, ...] = (
     "turnover_limit",
 )
 
-#: What the three shipped objectives do with each constraint, as the engine
+#: What every objective does with each constraint, as the engine
 #: actually behaves today -- read off `optimize.engine`, not aspirational.
 #: `leverage_cap` and `turnover_limit` are post-solve feasibility checks there,
 #: and are recorded as such.
@@ -98,6 +101,20 @@ CONSTRAINT_SUPPORT: Mapping[Objective, Mapping[str, Support]] = {
     # narrower one that would refuse a cap for no reason.
     Objective.MIN_CVAR: dict(_SHIPPED),
     Objective.MIN_TRACKING_ERROR: dict(_SHIPPED),
+    # RC16 Part 4. All seven fold into the same `Box` as everything above, so
+    # they honour the same portfolio limits in the same way. The three that
+    # carry a minimum-expected-return floor fold THAT into the feasible set
+    # too, through `solver.project_with_floor` -- which is what lets the floor
+    # be a BOUND on a non-convex objective rather than something checked
+    # afterwards. It is not in this table because it is a method PARAMETER,
+    # declared in `PARAMETER_SUPPORT`, not one of the shared portfolio limits.
+    Objective.MIN_CVAR_AT_RETURN: dict(_SHIPPED),
+    Objective.MAX_RETURN_AT_CVAR: dict(_SHIPPED),
+    Objective.MAX_INFORMATION_RATIO: dict(_SHIPPED),
+    Objective.MAX_RETURN_AT_TRACKING_ERROR: dict(_SHIPPED),
+    Objective.MIN_MAX_DRAWDOWN: dict(_SHIPPED),
+    Objective.MAX_OMEGA: dict(_SHIPPED),
+    Objective.MAX_SORTINO: dict(_SHIPPED),
     # `long_only` is BOUND here as everywhere, and `engine` additionally
     # REFUSES this objective when the box admits a short -- see
     # `Objective.MAX_GROWTH` and the leverage note in the engine. That is a
@@ -120,6 +137,16 @@ REQUIRED_PARAMETERS: Mapping[Objective, tuple[str, ...]] = {
     Objective.MIN_VOLATILITY: (PARAM_MIN_RETURN,),
     Objective.MAX_RETURN: (PARAM_MAX_VOLATILITY,),
     Objective.MIN_CVAR: (PARAM_CVAR_CONFIDENCE,),
+    # RC16 Part 4. The two CVaR-constrained forms take a confidence level AS
+    # WELL AS their own limit, because a CVaR is not one number -- "the tail"
+    # at 0.90 and at 0.99 are different days, and a ceiling quoted without the
+    # confidence it was measured at does not name a quantity.
+    Objective.MIN_CVAR_AT_RETURN: (PARAM_CVAR_CONFIDENCE, PARAM_MIN_RETURN),
+    Objective.MAX_RETURN_AT_CVAR: (PARAM_CVAR_CONFIDENCE, PARAM_MAX_CVAR),
+    Objective.MAX_RETURN_AT_TRACKING_ERROR: (PARAM_MAX_TRACKING_ERROR,),
+    Objective.MIN_MAX_DRAWDOWN: (PARAM_MIN_RETURN,),
+    Objective.MAX_OMEGA: (PARAM_OMEGA_THRESHOLD,),
+    Objective.MAX_SORTINO: (PARAM_MIN_RETURN,),
 }
 
 #: What to call each one in a sentence somebody reads.
@@ -127,7 +154,27 @@ LIMIT_WORD: Mapping[str, str] = {
     PARAM_MIN_RETURN: "minimum expected return",
     PARAM_MAX_VOLATILITY: "maximum volatility",
     PARAM_CVAR_CONFIDENCE: "CVaR confidence level",
+    # **Each word carries its basis**, because these appear in refusals that a
+    # reader acts on. "The maximum CVaR is outside the range" sends somebody to
+    # check an annual figure against a daily one and find nothing wrong.
+    PARAM_MAX_CVAR: "maximum daily CVaR",
+    PARAM_MAX_TRACKING_ERROR: "maximum annual tracking error",
+    PARAM_OMEGA_THRESHOLD: "Omega threshold (annual)",
 }
+
+#: Ceilings that must be ABOVE zero rather than merely inside their band.
+#:
+#: A ceiling of exactly zero admits no portfolio of risky holdings, so it is
+#: not a tight constraint -- it is a request that can only ever be refused,
+#: and refusing it by name beats refusing it as "infeasible" after a solve.
+#: Generalised from a check hard-coded to the volatility ceiling: the two Part
+#: 4 ceilings are the same shape and would otherwise have had none.
+#:
+#: A return FLOOR is deliberately absent. Zero, and negative, are both real
+#: things to ask a portfolio for.
+STRICTLY_POSITIVE: frozenset[str] = frozenset(
+    {PARAM_MAX_VOLATILITY, PARAM_MAX_CVAR, PARAM_MAX_TRACKING_ERROR}
+)
 
 #: The band a rate-shaped parameter may occupy, as a FRACTION. The screen shows
 #: percent and converts; the domain is decimal throughout, which is the
@@ -143,13 +190,28 @@ PARAMETER_BAND: Mapping[str, tuple[float, float]] = {
     # count in the engine (`MIN_CVAR_TAIL`), because a legal confidence level
     # on a short window still reaches a one-day tail -- 0.99 on 100 days does.
     PARAM_CVAR_CONFIDENCE: (0.5, 0.9999),
+    # A DAILY expected shortfall, as a positive loss. The band stops at 1.0
+    # because a daily average loss of more than the whole portfolio is not a
+    # ceiling anybody means, and `analytics.metrics.historical_cvar` could not
+    # return one.
+    PARAM_MAX_CVAR: (0.0, 1.0),
+    # ANNUAL, like every tracking error this system reports. The upper end
+    # matches the volatility ceiling's rather than being tighter: a ceiling
+    # nobody can breach is a slack constraint, which is harmless, where one
+    # that is too tight refuses books that are fine.
+    PARAM_MAX_TRACKING_ERROR: (0.0, 10.0),
+    # ANNUAL, and it may be NEGATIVE. The threshold is the return a reader is
+    # indifferent to, and "I would accept losing five percent" is a sentence
+    # somebody means. Converted to a periodic figure exactly once, by the
+    # engine, through the de-annualization the risk-free curve already uses.
+    PARAM_OMEGA_THRESHOLD: (-1.0, 10.0),
 }
 
-#: Method-specific parameters, per objective. **Empty for all three shipped
-#: objectives, and that is the real state of the system rather than a stub.**
-#: None of minimum variance, risk parity or maximum Sharpe takes a tuning
-#: parameter. Parts 2 to 4 add entries here as they add the solvers that read
-#: them; until an objective declares a name, supplying it is refused.
+#: Method-specific parameters, per objective. **Empty is a real answer, not a
+#: stub**: minimum variance, risk parity, maximum Sharpe, minimum tracking
+#: error, maximum growth and maximum information ratio take no tuning
+#: parameter at all, and until an objective declares a name, supplying it is
+#: refused by that name.
 PARAMETER_SUPPORT: Mapping[Objective, frozenset[str]] = {
     Objective.MIN_VARIANCE: frozenset(),
     Objective.RISK_PARITY: frozenset(),
@@ -158,6 +220,33 @@ PARAMETER_SUPPORT: Mapping[Objective, frozenset[str]] = {
     Objective.MAX_RETURN: frozenset({PARAM_MAX_VOLATILITY}),
     Objective.MIN_CVAR: frozenset({PARAM_CVAR_CONFIDENCE}),
     Objective.MIN_TRACKING_ERROR: frozenset(),
+    Objective.MIN_CVAR_AT_RETURN: frozenset(
+        {PARAM_CVAR_CONFIDENCE, PARAM_MIN_RETURN}
+    ),
+    Objective.MAX_RETURN_AT_CVAR: frozenset(
+        {PARAM_CVAR_CONFIDENCE, PARAM_MAX_CVAR}
+    ),
+    # **NO PARAMETER.** An information ratio is defined by the
+    # benchmark alone -- there is no level a reader names, which is
+    # exactly what distinguishes it from minimising tracking error
+    # subject to a return floor.
+    Objective.MAX_INFORMATION_RATIO: frozenset(),
+    Objective.MAX_RETURN_AT_TRACKING_ERROR: frozenset(
+        {PARAM_MAX_TRACKING_ERROR}
+    ),
+    Objective.MIN_MAX_DRAWDOWN: frozenset({PARAM_MIN_RETURN}),
+    # **ONLY the threshold.** A CVaR confidence level sent here is refused by
+    # name: Omega and CVaR are both tail measures and both live under the Tail
+    # Risk heading, which is exactly why a reader might send one to the other.
+    # Omega reads the WHOLE distribution against a threshold and has no
+    # confidence level to honour, so accepting one would apply nothing while
+    # reading, on the result, precisely like a constraint that was applied.
+    Objective.MAX_OMEGA: frozenset({PARAM_OMEGA_THRESHOLD}),
+    # And Sortino takes a return floor and no threshold. Its downside target
+    # is the RISK-FREE RATE, per day, which is not a number anybody types --
+    # it is read from the stored curve, so there is no parameter for it and an
+    # Omega threshold sent here is refused rather than quietly used as one.
+    Objective.MAX_SORTINO: frozenset({PARAM_MIN_RETURN}),
     # EMPTY, AND `kelly_fraction` IS WHAT THIS REFUSES.
     #
     # Fractional Kelly scales an UNCONSTRAINED growth optimum towards cash:
@@ -334,14 +423,14 @@ def validate(
                         ),
                     )
                 )
-            elif required == PARAM_MAX_VOLATILITY and value <= 0.0:
+            elif required in STRICTLY_POSITIVE and value <= 0.0:
                 out.append(
                     Diagnostic(
                         code="parameter_out_of_band",
                         severity=SEVERITY_FATAL,
                         message=(
-                            "A volatility ceiling must be above zero; no "
-                            "portfolio of risky holdings has none."
+                            f"The {word} must be above zero; no portfolio of "
+                            "risky holdings has none."
                         ),
                     )
                 )

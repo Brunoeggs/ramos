@@ -220,11 +220,36 @@ def test_changing_the_rate_changes_the_allocation():
     assert max(abs(a - b) for a, b in zip(low, high)) > 1e-3
 
 
-def test_maximum_sharpe_is_the_only_objective_that_reads_a_rate():
-    assert Objective.MAX_SHARPE.needs_risk_free is True
-    for other in Objective:
-        if other is not Objective.MAX_SHARPE:
-            assert other.needs_risk_free is False, other
+def test_exactly_two_objectives_read_a_risk_free_rate():
+    """Sharpe and Sortino, and nothing else.
+
+    **This test was narrower and RC16 Part 4 widened it deliberately.** It read
+    "maximum Sharpe is the only objective that reads a rate", which was true
+    until Sortino arrived: its numerator is an excess return, so a missing
+    curve must refuse it exactly as it refuses Sharpe. Widening the assertion
+    is the point of the change, so it is stated as an EQUALITY rather than
+    relaxed into a subset -- an objective that starts reading a rate without
+    anybody deciding it should still fails here.
+    """
+    assert {o for o in Objective if o.needs_risk_free} == {
+        Objective.MAX_SHARPE,
+        Objective.MAX_SORTINO,
+    }
+
+
+def test_only_sortino_reads_the_per_day_rate_series():
+    """The rate GATE and the rate INPUT are different questions.
+
+    Maximum Sharpe reads one number -- the mean annual rate -- and Sortino
+    reads the curve, day by day, because that is what
+    `analytics.metrics.risk_adjusted_metrics` discounts by. An objective that
+    quietly started reading the series would be computing a figure the
+    Analytics screen does not report.
+    """
+    assert {o for o in Objective if o.needs_daily_risk_free} == {
+        Objective.MAX_SORTINO
+    }
+    assert Objective.MAX_SHARPE.needs_daily_risk_free is False
 
 
 # ============================================================ minimum volatility

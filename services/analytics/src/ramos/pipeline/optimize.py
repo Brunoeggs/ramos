@@ -883,6 +883,23 @@ def propose_in_context(
         # `pipeline.risk._benchmark_series` and length-checked twice on the way
         # here. Passed ONLY when it is available, so the engine's own refusal
         # is reachable rather than masked by an empty tuple.
+        # **The per-day rate curve, and without this Sortino is dead.**
+        #
+        # `Objective.needs_daily_risk_free` makes the engine refuse when the
+        # series is absent -- correctly, because a Sortino discounted at an
+        # assumed zero overstates itself. But an engine parameter nobody
+        # passes is indistinguishable from a curve nobody stored: every
+        # Sortino run through the screen refused, with a message saying no
+        # curve exists for this window, on workspaces that have one.
+        #
+        # It was invisible to the Part 4 suite because those tests call
+        # `engine.optimize` directly and inject the series themselves. The
+        # same shape as the `ws_strategies` defect one layer up: declared at
+        # one boundary, never threaded at the next.
+        #
+        # `or None` rather than the empty tuple, so the engine's own refusal
+        # is reachable rather than masked -- exactly as the benchmark below.
+        daily_risk_free=list(context.risk_free.daily) or None,
         benchmark=(
             context.benchmark.returns if context.benchmark.available else None
         ),

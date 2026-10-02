@@ -1,11 +1,11 @@
 /* The Strategies setup form: show the constraint the chosen objective needs.
  *
- * THIS FILE DECIDES NOTHING. Three of the five objectives take no
- * method-specific parameter and two take exactly one, and which is which is
- * decided by the server -- it renders every panel and marks the ones that do
- * not apply `hidden`. All this does is move that `hidden` attribute when the
- * radio changes, so a reader does not have to submit the form to discover which
- * field the objective they just picked needs.
+ * THIS FILE DECIDES NOTHING. Which objective takes which parameter is decided
+ * by the server, from `REQUIRED_PARAMETERS` -- it renders one panel per FIELD,
+ * stamps each with the objectives that field serves, and marks the ones that
+ * do not apply `hidden` and `disabled`. All this does is move those two
+ * attributes when the radio changes, so a reader does not have to submit the
+ * form to discover which field the objective they just picked needs.
  *
  * WITH SCRIPTING OFF THE PAGE IS STILL CORRECT. The server already rendered the
  * right panel for the objective currently selected; choosing another and
@@ -43,17 +43,46 @@
       return null;
     }
 
-    /* Compared by equality against each panel's own attribute rather than
-     * used to build a selector. A `querySelector('[data-when="' + key + '"]')`
-     * would break on a value containing a quote and is exactly the pattern
-     * worth not having in a file that touches the DOM. */
+    /* Membership in a space-separated token list, tested by padding both
+     * sides and looking for the padded key. Four of the fifteen objectives
+     * share the minimum-expected-return box and three share the CVaR
+     * confidence box, so a panel belongs to SEVERAL objectives and the old
+     * equality test would have shown it for one of them and hidden it for the
+     * rest.
+     *
+     * Still plain string comparison, and still no selector built by
+     * concatenation -- `querySelector('[data-when="' + key + '"]')` breaks on
+     * a value containing a quote and is exactly the pattern worth not having
+     * in a file that touches the DOM. */
+    function owns(panel, key) {
+      if (key === null) return false;
+      var list = " " + (panel.getAttribute("data-when") || "") + " ";
+      return list.indexOf(" " + key + " ") !== -1;
+    }
+
+    /* `disabled` as well as `hidden`, and the second attribute is the one that
+     * matters for correctness.
+     *
+     * `hidden` takes a control out of the page and out of the tab order. It
+     * does NOT take it out of the form submission: a hidden input is still
+     * sent. With one panel per field there are no duplicate names left to
+     * arbitrate between, so nothing is currently wrong either way -- but a
+     * field the reader cannot see and cannot edit should not be able to send a
+     * value at all, and `disabled` is the only attribute that says so. It also
+     * means the server's per-objective whitelist is a second line rather than
+     * the only one. */
     function show(key) {
-      var i, panel, applies;
+      var i, j, panel, applies, controls;
       for (i = 0; i < panels.length; i++) {
         panel = panels[i];
-        applies = key !== null && panel.getAttribute("data-when") === key;
+        applies = owns(panel, key);
         if (applies) panel.removeAttribute("hidden");
         else panel.setAttribute("hidden", "");
+        controls = panel.querySelectorAll("input, select, textarea");
+        for (j = 0; j < controls.length; j++) {
+          if (applies) controls[j].removeAttribute("disabled");
+          else controls[j].setAttribute("disabled", "");
+        }
       }
     }
 

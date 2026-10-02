@@ -35,16 +35,21 @@ from collections.abc import Mapping, Sequence
 
 from ramos.analytics import MIN_DAYS_FOR_RATIO
 from ramos.optimize import solver
+from ramos.rates.riskfree import annual_to_daily
 from ramos.optimize.request import (
     LIMIT_WORD,
     PARAMETER_BAND,
     PARAMETER_SUPPORT,
     REQUIRED_PARAMETERS,
+    STRICTLY_POSITIVE,
 )
 from ramos.optimize.types import (
     PARAM_CVAR_CONFIDENCE,
+    PARAM_MAX_CVAR,
+    PARAM_MAX_TRACKING_ERROR,
     PARAM_MAX_VOLATILITY,
     PARAM_MIN_RETURN,
+    PARAM_OMEGA_THRESHOLD,
     Allocation,
     Constraints,
     ExpectedReturns,
@@ -60,6 +65,65 @@ from ramos.risk.types import MatrixStatus, RiskState
 
 #: Bumped when a change here alters a proposal. Stamped into `config_hash`.
 OPTIMIZER_VERSION = "1.0.0"
+
+#: The seven RC16 Part 4 objectives, as one set rather than seven conditions.
+#:
+#: They share two refusals -- non-convergence and a non-finite objective -- and
+#: writing those seven times is seven chances for one of them to drift into
+#: warning where the other six refuse. The DISPATCH is still one explicit
+#: branch per objective: this set governs only what happens to a solution that
+#: has already been produced by a named branch.
+_PART4: frozenset[Objective] = frozenset(
+    {
+        Objective.MIN_CVAR_AT_RETURN,
+        Objective.MAX_RETURN_AT_CVAR,
+        Objective.MAX_INFORMATION_RATIO,
+        Objective.MAX_RETURN_AT_TRACKING_ERROR,
+        Objective.MIN_MAX_DRAWDOWN,
+        Objective.MAX_OMEGA,
+        Objective.MAX_SORTINO,
+    }
+)
+
+
+#: The objectives whose answer must clear a minimum expected return.
+#:
+#: `MIN_VOLATILITY` is deliberately NOT here: its check is written out above
+#: with its own sentence, and folding it in would mean editing a Part 2
+#: refusal to add Part 4 objectives. These three share one check because they
+#: share one parameter and one meaning for it.
+#:
+#: `MAX_INFORMATION_RATIO` is NOT here either, and that is the catalog
+#: correction: it takes no return floor at all. An information ratio is
+#: defined by the benchmark alone, and the objective that DID take a floor --
+#: minimising tracking error subject to one -- was never the roadmap's
+#: Maximize Information Ratio. See `solver.maximum_information_ratio`.
+_FLOORED: frozenset[Objective] = frozenset(
+    {
+        Objective.MIN_CVAR_AT_RETURN,
+        Objective.MIN_MAX_DRAWDOWN,
+        Objective.MAX_SORTINO,
+    }
+)
+
+
+def _thin_tail(
+    params: Mapping[str, float], observations: int, tail: int
+) -> str:
+    """The refusal for a CVaR tail too short to be an average of anything.
+
+    One sentence, shared by all three CVaR objectives. The confidence level is
+    quoted back because it is half the cause -- 0.99 over 100 sessions selects
+    a single day -- and a refusal that cannot name what to change is a shrug.
+    """
+    confidence = float(params[PARAM_CVAR_CONFIDENCE])
+    return (
+        f"A confidence of {confidence:g} over {observations} sessions selects "
+        f"a tail of {tail} day(s). An average of fewer than "
+        f"{solver.MIN_CVAR_TAIL} is an average of almost nothing, and "
+        "optimising it fits those days rather than the tail they came from. "
+        "Lower the confidence or lengthen the window."
+    )
 
 #: Floor for the post-solve tolerance: pure floating-point noise in the
 #: quadratic form, nothing more. The tolerance that actually applies is computed
@@ -107,6 +171,7 @@ def optimize(
     risk_free_rate: float = 0.0,
     parameters: Mapping[str, float] | None = None,
     benchmark: Sequence[float] | None = None,
+    daily_risk_free: Sequence[float] | None = None,
     portfolio_id: str = "",
     portfolio_version_no: int | None = None,
 ) -> OptimizationProposal:
@@ -264,6 +329,35 @@ def optimize(
                 "would assert that holding returns nothing.",
             )
 
+    if objective.needs_daily_risk_free:
+        # **A MISSING RATE CURVE IS NOT A RATE OF ZERO**, and this gate is in
+        # the engine rather than only in the pipeline for the reason the
+        # benchmark gate gives: the engine answers direct callers too, and
+        # `risk_free_rate` already defaults to `0.0` on this signature. A
+        # Sortino measured against an assumed zero rate overstates itself for
+        # every holding, confidently, with nothing on the result to say so.
+        if not daily_risk_free:
+            return no(
+                OptimizationStatus.MISSING_EXPECTED_RETURNS,
+                f"{objective.label} discounts each day by the risk-free rate "
+                "in force that day, and no curve is stored for this window. "
+                "There is no substitute: a rate of zero is a rate somebody "
+                "could mean, and assuming it would raise every ratio here.",
+            )
+        if len(daily_risk_free) != state.observations:
+            return no(
+                OptimizationStatus.MISSING_EXPECTED_RETURNS,
+                f"The risk-free series carries {len(daily_risk_free)} "
+                f"observations for {state.observations} sessions, so the two "
+                "are not on one calendar. Trimming it to fit would discount "
+                "the wrong days.",
+            )
+        if any(not math.isfinite(f) for f in daily_risk_free):
+            return no(
+                OptimizationStatus.MISSING_EXPECTED_RETURNS,
+                "The risk-free series carries a value that is not a number.",
+            )
+
     # **A PARAMETER THIS OBJECTIVE DOES NOT READ IS REFUSED BY NAME, HERE.**
     # `request.validate` already does this, and that was not enough: the engine
     # is reachable without a request, and until Part 3 it read `params` only
@@ -309,11 +403,18 @@ def optimize(
                 OptimizationStatus.INFEASIBLE,
                 f"The {LIMIT_WORD[required]} must be a finite number.",
             )
-        if required is PARAM_MAX_VOLATILITY and value <= 0.0:
+        if required in STRICTLY_POSITIVE and value <= 0.0:
+            # **Generalised from a check hard-coded to the volatility ceiling.**
+            # Part 4 adds a daily-CVaR ceiling and an annual tracking-error
+            # ceiling, and both are the same shape: zero admits no portfolio of
+            # risky holdings, so it is a request that can only ever be refused.
+            # Left as it was, those two would have passed the band, reached the
+            # solver, and come back as a generic INFEASIBLE after a solve that
+            # never had a chance -- a refusal naming nothing a reader can fix.
             return no(
                 OptimizationStatus.INFEASIBLE,
-                "A volatility ceiling must be above zero; no portfolio of risky "
-                "holdings has none.",
+                f"The {LIMIT_WORD[required]} must be above zero; no portfolio "
+                "of risky holdings has none.",
             )
         # **The declared band, applied at the engine and not only at the
         # request.** `cvar_confidence=95` is what somebody types when the field
@@ -481,7 +582,7 @@ def optimize(
             assert benchmark is not None
             solution = solver.minimum_tracking_error(matrix, list(benchmark), box)
             if not solution.converged:
-                # **THE THREE NEW OBJECTIVES REFUSE RATHER THAN WARN**, which
+                # **THE MATRIX-READING OBJECTIVES REFUSE RATHER THAN WARN**, which
                 # is stricter than the Part 2 family above and deliberately
                 # so. Theirs have shipped with a warning for a release and
                 # changing that is a behaviour change to a working product;
@@ -512,11 +613,173 @@ def optimize(
                     "at or below a total loss, so there is no portfolio here "
                     "with a defined growth rate.",
                 )
-        else:
+        # ------------------------------------------------------ RC16 Part 4
+        #
+        # Seven branches, each named. The shared convergence and finiteness
+        # refusals are applied once, after the chain, against `_PART4` -- but
+        # the branch for every objective is explicit, because an objective
+        # reached by falling through a condition is the defect the terminal
+        # `else` below exists to stop.
+        elif objective is Objective.MIN_CVAR_AT_RETURN:
+            assert expected_vector is not None
+            solution, tail = solver.minimum_cvar_at_return(
+                matrix,
+                box,
+                float(params[PARAM_CVAR_CONFIDENCE]),
+                expected_vector,
+                float(params[PARAM_MIN_RETURN]),
+            )
+            if tail < solver.MIN_CVAR_TAIL:
+                return no(OptimizationStatus.INSUFFICIENT_HISTORY, _thin_tail(
+                    params, state.observations, tail
+                ))
+        elif objective is Objective.MAX_RETURN_AT_CVAR:
+            assert expected_vector is not None
+            solution, tail = solver.maximum_return_at_cvar(
+                matrix,
+                box,
+                float(params[PARAM_CVAR_CONFIDENCE]),
+                expected_vector,
+                float(params[PARAM_MAX_CVAR]),
+            )
+            if tail < solver.MIN_CVAR_TAIL:
+                return no(OptimizationStatus.INSUFFICIENT_HISTORY, _thin_tail(
+                    params, state.observations, tail
+                ))
+        elif objective is Objective.MAX_INFORMATION_RATIO:
+            assert expected_vector is not None and benchmark is not None
+            solution = solver.maximum_information_ratio(
+                matrix,
+                list(benchmark),
+                box,
+                expected_vector,
+                state.conventions.trading_days_per_year,
+            )
+        elif objective is Objective.MAX_RETURN_AT_TRACKING_ERROR:
+            assert expected_vector is not None and benchmark is not None
+            solution = solver.maximum_return_at_tracking_error(
+                matrix,
+                list(benchmark),
+                box,
+                expected_vector,
+                float(params[PARAM_MAX_TRACKING_ERROR]),
+                state.conventions.trading_days_per_year,
+            )
+        elif objective is Objective.MIN_MAX_DRAWDOWN:
+            assert expected_vector is not None
+            solution = solver.minimum_max_drawdown(
+                matrix,
+                box,
+                expected=expected_vector,
+                target=float(params[PARAM_MIN_RETURN]),
+            )
+        elif objective is Objective.MAX_OMEGA:
+            # **The one conversion, done once, here.** The reader types an
+            # ANNUAL threshold; the returns are periodic. `annual_to_daily` is
+            # the de-annualization the risk-free curve itself uses, so a
+            # threshold of 4% and a risk-free rate of 4% become the same
+            # per-day number -- which they must, or a reader comparing the two
+            # would find them disagreeing for no reason they could see.
+            solution = solver.maximum_omega(
+                matrix,
+                box,
+                annual_to_daily(
+                    float(params[PARAM_OMEGA_THRESHOLD]),
+                    state.conventions.trading_days_per_year,
+                ),
+            )
+        elif objective is Objective.MAX_SORTINO:
+            assert expected_vector is not None and daily_risk_free is not None
+            solution = solver.maximum_sortino(
+                matrix,
+                box,
+                list(daily_risk_free),
+                state.conventions.trading_days_per_year,
+                expected=expected_vector,
+                target=float(params[PARAM_MIN_RETURN]),
+            )
+        elif objective is Objective.MAX_SHARPE:
             assert expected_vector is not None
             solution = solver.maximum_sharpe(
                 covariance, box, expected_vector, risk_free_rate
             )
+        else:
+            # **A HALF-WIRED OBJECTIVE IS A REFUSAL, NOT A MAXIMUM SHARPE.**
+            #
+            # This branch used to BE the maximum-Sharpe solve, reached by
+            # falling off the end of the chain. An objective whose `elif` was
+            # forgotten therefore returned a max-Sharpe portfolio carrying the
+            # forgotten objective's own label, its own `config_hash`, and
+            # `status=OK` -- a complete, confident, entirely wrong answer, with
+            # nothing anywhere to show it. Part 4 added seven objectives at
+            # once, which is seven chances to meet that.
+            #
+            # Named explicitly above and refused here, so the failure mode is
+            # "this objective is not wired up" rather than "here is somebody
+            # else's portfolio".
+            return no(
+                OptimizationStatus.SOLVER_FAILED,
+                f"{objective.label} has no solver wired to it in this build. "
+                "Nothing was optimised; the allocation you are looking at "
+                "would otherwise have been a different objective's answer.",
+            )
+        if objective in _PART4:
+            # **REFUSE ON NON-CONVERGENCE, as the three Part 3 objectives do.**
+            #
+            # Four of these seven are convex problems and three are not: a
+            # maximum drawdown is a running maximum over a product of affine
+            # terms, and Omega and Sortino are ratios that are quasi-concave
+            # rather than concave. For the three, `converged` is a stall
+            # criterion certifying a LOCAL optimum -- which is all the more
+            # reason not to hand back an allocation the search could not even
+            # settle on, under a heading saying it is the best one available.
+            if not solution.converged:
+                # **Two different causes, and a reader can act on only one of
+                # them.** A long search that never settled is one thing; a
+                # search that could not move because every direction left the
+                # objective's domain is another, and for the two ratio
+                # objectives the second is the common case. Omega and Sortino
+                # are undefined for a book whose holdings almost never fall
+                # below the threshold -- a short-duration fund against a
+                # threshold of zero -- and "did not settle in 61 iterations"
+                # sends somebody to look for a numerical problem that is not
+                # there. `DOMAIN_REJECTIONS` is what the search stops at, so
+                # a low iteration count is the signature.
+                thin = (
+                    objective in (Objective.MAX_OMEGA, Objective.MAX_SORTINO)
+                    and solution.iterations <= solver.DOMAIN_REJECTIONS + 1
+                )
+                return no(
+                    OptimizationStatus.SOLVER_FAILED,
+                    (
+                        f"{objective.label} is not measurable over this "
+                        "window for the allocations these constraints allow: "
+                        "too few sessions fall below the threshold it is "
+                        f"measured against. Fewer than "
+                        f"{solver.MIN_SHORTFALL_OBSERVATIONS} of them is an "
+                        "average of almost nothing, and a ratio built on one "
+                        "or two is an artefact rather than a reading. Lower "
+                        "the threshold, lengthen the window, or choose an "
+                        "objective that does not divide by a shortfall."
+                        if thin
+                        else
+                        f"The {objective.label.lower()} solve did not settle "
+                        f"in {solution.iterations} iterations, so this "
+                        "allocation cannot be said to be the best one "
+                        "available."
+                    ),
+                )
+            if not math.isfinite(solution.objective):
+                # The objective is undefined everywhere the search could
+                # reach -- a wealth path through a total loss, an Omega with
+                # no downside, a Sortino with no downside deviation. An
+                # absence, never a very large number.
+                return no(
+                    OptimizationStatus.UNSUPPORTED_PORTFOLIO,
+                    f"{objective.label} is undefined for every allocation "
+                    "these constraints allow over this window. Nothing here "
+                    "substitutes a finite value for one that does not exist.",
+                )
     except solver.Infeasible as exc:
         return no(OptimizationStatus.INFEASIBLE, str(exc))
     except (ValueError, ZeroDivisionError, OverflowError) as exc:
@@ -605,6 +868,89 @@ def optimize(
                 "to fit.",
             )
 
+    # ------------------------------------------- the Part 4 limits, re-checked
+    #
+    # **THIS IS WHAT MAKES A NON-CONVEX "SUBJECT TO" SAFE.** Three of the seven
+    # carry a minimum-expected-return floor and two carry a ceiling, and three
+    # of them optimise something no multiplier sweep can be trusted on. So the
+    # guarantee does not rest on the solver at all: whatever the search did,
+    # the weights the reader is about to receive are measured against the limit
+    # they named, and a miss is a REFUSAL. A search that wanders off its own
+    # constraint produces no portfolio here rather than a wrong one.
+    #
+    # Measured on `proposed` -- after the dust-zeroing -- for the reason the
+    # two checks above give: the solver's own output is a portfolio nobody
+    # receives, and the figure on the screen comes from this vector.
+    if objective in _FLOORED and expected_vector is not None:
+        target = float(params[PARAM_MIN_RETURN])
+        reached = math.fsum(w * m for w, m in zip(proposed, expected_vector))
+        if reached < target - _limit_tolerance(order, expected_vector):
+            return no(
+                OptimizationStatus.INFEASIBLE,
+                f"The best allocation found returns {reached:.4%}, below the "
+                f"{target:.4%} asked for. Nothing here lowers the target to "
+                "fit: a portfolio that misses the constraint it was built "
+                "around is not that portfolio.",
+            )
+
+    if objective is Objective.MAX_RETURN_AT_CVAR:
+        from ramos.analytics.metrics import historical_cvar
+
+        confidence = float(params[PARAM_CVAR_CONFIDENCE])
+        cap = float(params[PARAM_MAX_CVAR])
+        reached = historical_cvar(solver.portfolio_path(proposed, matrix), confidence)
+        if reached is None:
+            # Unmeasurable is not "within the ceiling". A `None` read as "no
+            # tail, so nothing to breach" would pass every cap there is.
+            return no(
+                OptimizationStatus.INSUFFICIENT_HISTORY,
+                "The tail of the allocation found cannot be measured, so it "
+                "cannot be shown to sit within the ceiling asked for.",
+            )
+        # CVaR is sublinear in the weights, so zeroing a weight below
+        # `MINIMUM_WEIGHT` moves it by at most that weight times the holding's
+        # own worst one-sided tail. DAILY units throughout, matching the cap --
+        # passing the annualized deviations here would compare a daily figure
+        # against a tolerance built from annual ones.
+        tails = []
+        for col in matrix:
+            down = historical_cvar(list(col), confidence) or 0.0
+            up = historical_cvar([-r for r in col], confidence) or 0.0
+            tails.append(max(abs(down), abs(up)))
+        if reached > cap + _limit_tolerance(order, tails):
+            return no(
+                OptimizationStatus.INFEASIBLE,
+                f"The best allocation found carries a daily CVaR of "
+                f"{reached:.4%}, above the {cap:.4%} ceiling asked for.",
+            )
+
+    if objective is Objective.MAX_RETURN_AT_TRACKING_ERROR and benchmark is not None:
+        from ramos.comparison.relative import active_returns, tracking_error
+
+        cap = float(params[PARAM_MAX_TRACKING_ERROR])
+        reached = tracking_error(
+            active_returns(solver.portfolio_path(proposed, matrix), list(benchmark)),
+            state.conventions.trading_days_per_year,
+        )
+        if reached is None:
+            return no(
+                OptimizationStatus.INSUFFICIENT_HISTORY,
+                "The tracking error of the allocation found cannot be "
+                "measured, so it cannot be shown to sit within the ceiling.",
+            )
+        # A tracking error is the standard deviation of `(w - w_b)'r`, a
+        # seminorm, so the triangle inequality bounds the dust displacement by
+        # the per-asset ANNUALIZED standard deviations -- the same magnitudes
+        # the volatility ceiling above uses, and in the same annual units as
+        # this cap.
+        spread = [math.sqrt(max(0.0, covariance.cells[i][i])) for i in range(order)]
+        if reached > cap + _limit_tolerance(order, spread):
+            return no(
+                OptimizationStatus.INFEASIBLE,
+                f"The best allocation found tracks the benchmark to "
+                f"{reached:.4%} a year, above the {cap:.4%} ceiling asked for.",
+            )
+
     before_return = after_return = before_sharpe = after_sharpe = None
     if expected_vector is not None:
         before_return = math.fsum(w * m for w, m in zip(current, expected_vector))
@@ -677,6 +1023,7 @@ def optimize(
             params=params,
             benchmark=benchmark,
             periods=state.conventions.trading_days_per_year,
+            daily_risk_free=daily_risk_free,
         ),
         iterations=solution.iterations,
         converged=solution.converged,
@@ -686,6 +1033,7 @@ def optimize(
         config_hash=config_hash(
             objective, rules, expected, risk_free_rate, stamp, params,
             benchmark=benchmark,
+            daily_risk_free=daily_risk_free,
         ),
         compute_ms=int((time.perf_counter() - started) * 1000),
         **stamp,
@@ -828,6 +1176,7 @@ def _objective_reading(
     params: Mapping[str, float],
     benchmark: Sequence[float] | None,
     periods: int,
+    daily_risk_free: Sequence[float] | None = None,
 ) -> ObjectiveReading | None:
     """What this objective scored, for both books, through ONE function.
 
@@ -842,6 +1191,7 @@ def _objective_reading(
     would be a second name for a number already on the card.
     """
     from ramos.analytics.metrics import historical_cvar
+    from ramos.analytics.stats import annualize_return
     from ramos.comparison.relative import active_returns, tracking_error
 
     if not objective.reads_return_matrix or not matrix:
@@ -888,28 +1238,156 @@ def _objective_reading(
         )
 
     if objective is Objective.MAX_GROWTH:
-
-        def growth(weights: Sequence[float]) -> float | None:
-            series = path(weights)
-            if any(1.0 + r <= solver.LOG_DOMAIN_FLOOR for r in series):
-                # Undefined, not very negative. `None` renders as a marked
-                # absence; a floor here would print a growth rate for a book
-                # that was wiped out.
-                return None
-            mean_log = math.fsum(math.log(1.0 + r) for r in series) / len(series)
-            # Annualized ONCE, by the state's own convention.
-            return mean_log * periods
-
+        # **`solver.growth_of`, not a second mean-log written out here.** This
+        # branch used to carry its own, and a mutation replacing `log(1 + r)`
+        # with `log(1 - r)` in the solver therefore changed which portfolio was
+        # chosen while leaving this figure correct -- the screen showing an
+        # accurate growth rate for an allocation picked by the wrong formula,
+        # with the whole suite green. Annualized ONCE, by the state's own
+        # convention, which `periods` carries.
         return ObjectiveReading(
             label="Growth rate",
             basis="annual",
-            provided=growth(provided),
-            proposed=growth(proposed),
+            provided=solver.growth_of(path(provided), periods),
+            proposed=solver.growth_of(path(proposed), periods),
             note=(
                 "Annualized mean log growth over this window, at constant "
                 "weights rebalanced each session. Realised and in-sample: it "
                 "is the best mix for the window it was fitted to, which is not "
                 "a forecast."
+            ),
+        )
+
+    # ---------------------------------------------------------- RC16 Part 4
+
+    if objective in (Objective.MIN_CVAR_AT_RETURN, Objective.MAX_RETURN_AT_CVAR):
+        confidence = float(params[PARAM_CVAR_CONFIDENCE])
+        return ObjectiveReading(
+            label=f"CVaR at {confidence:.4g}",
+            basis="daily",
+            provided=historical_cvar(path(provided), confidence),
+            proposed=historical_cvar(path(proposed), confidence),
+            note=(
+                "The average loss on the worst days in this window, at "
+                "constant weights rebalanced each session. A daily figure: do "
+                "not read it beside an annual volatility."
+            ),
+        )
+
+    if objective is Objective.MAX_INFORMATION_RATIO:
+        if not benchmark:
+            return None
+        from ramos.comparison.relative import information_ratio
+
+        return ObjectiveReading(
+            label="Information ratio",
+            # A ratio of an annualized numerator to an annualized denominator,
+            # and therefore NOT itself a rate. Saying "annual" would invite
+            # somebody to de-annualize a pure number.
+            basis="ratio",
+            provided=information_ratio(
+                active_returns(path(provided), list(benchmark)), periods
+            ),
+            proposed=information_ratio(
+                active_returns(path(proposed), list(benchmark)), periods
+            ),
+            note=(
+                "Active return per unit of tracking error, at constant "
+                "weights: whether the wandering from the benchmark was paid "
+                "for. Absent when a portfolio tracked exactly, because there "
+                "is then no wandering to divide by."
+            ),
+        )
+
+    if objective is Objective.MAX_RETURN_AT_TRACKING_ERROR:
+        if not benchmark:
+            return None
+        # **EXCESS return, because that is what the objective is named for.**
+        # Maximising `w'mu` and maximising `w'mu - mu_b` have the same argmax
+        # -- the benchmark's own expected return is a constant with respect to
+        # the weights -- so the SOLVER maximises the simpler one. What a
+        # reader is shown must still be the quantity the objective claims, and
+        # the two differ by exactly `mu_b`.
+        reference = annualize_return(
+            math.fsum(benchmark) / len(benchmark), periods
+        )
+
+        def excess(weights: Sequence[float]) -> float:
+            return (
+                annualize_return(
+                    math.fsum(path(weights)) / len(path(weights)), periods
+                )
+                - reference
+            )
+
+        return ObjectiveReading(
+            label="Excess return",
+            basis="annual",
+            provided=excess(provided),
+            proposed=excess(proposed),
+            note=(
+                "Annualized return above the benchmark, at constant weights, "
+                "within the tracking-error ceiling asked for. The ceiling "
+                "bounds how far the portfolio may wander; this is what the "
+                "wandering bought."
+            ),
+        )
+
+    if objective is Objective.MIN_MAX_DRAWDOWN:
+        return ObjectiveReading(
+            label="Maximum drawdown",
+            # NOT annual, and not daily either. A drawdown is a fact about the
+            # whole window -- the deepest fall it contained -- so neither word
+            # would be true. It is the one reading here whose basis is the
+            # window itself.
+            basis="over the window",
+            provided=solver.max_drawdown_of(path(provided)),
+            proposed=solver.max_drawdown_of(path(proposed)),
+            note=(
+                "The deepest fall from a previous peak, at constant weights "
+                "rebalanced each session. Negative, as on the Risk screen. "
+                "This is the only figure here that depends on the ORDER the "
+                "sessions happened in."
+            ),
+        )
+
+    if objective is Objective.MAX_OMEGA:
+        annual = float(params[PARAM_OMEGA_THRESHOLD])
+        threshold = annual_to_daily(annual, periods)
+        return ObjectiveReading(
+            label=f"Omega above {annual:.4g}",
+            # A ratio of two sums of returns, so it is dimensionless and no
+            # period applies. Saying "annual" would invite somebody to
+            # de-annualize a pure number.
+            basis="ratio",
+            provided=solver.omega_of(path(provided), threshold),
+            proposed=solver.omega_of(path(proposed), threshold),
+            note=(
+                "Gains above the threshold divided by shortfalls below it, at "
+                "constant weights. The threshold is annual and was converted "
+                "once, the same way the risk-free curve is. Absent when "
+                "nothing fell below it, because that ratio is unbounded "
+                "rather than very large."
+            ),
+        )
+
+    if objective is Objective.MAX_SORTINO:
+        if not daily_risk_free:
+            return None
+        return ObjectiveReading(
+            label="Sortino ratio",
+            # A ratio of an annualized numerator to an annualized
+            # denominator, so it is dimensionless -- the same reading
+            # as Omega and the information ratio beside it. "annual"
+            # would invite a reader to de-annualize a pure number.
+            basis="ratio",
+            provided=solver.sortino_of(path(provided), list(daily_risk_free), periods),
+            proposed=solver.sortino_of(path(proposed), list(daily_risk_free), periods),
+            note=(
+                "Annualized excess return over the downside deviation of that "
+                "same excess series, at constant weights. The same definition "
+                "the Analytics screen reports, discounted per day by the rate "
+                "in force that day."
             ),
         )
 
@@ -925,6 +1403,7 @@ def config_hash(
     parameters: Mapping[str, float] | None = None,
     *,
     benchmark: Sequence[float] | None = None,
+    daily_risk_free: Sequence[float] | None = None,
 ) -> str:
     """Everything that changes the answer, in one identifier.
 
@@ -960,6 +1439,18 @@ def config_hash(
             if not benchmark
             else hashlib.sha256(
                 ",".join(f"{r:.10g}" for r in benchmark).encode("utf-8")
+            ).hexdigest()[:16]
+        ),
+        # **The rate CURVE, digested, and not only its mean.** `risk_free_rate`
+        # above is a scalar, and Sortino reads the per-day series -- so two
+        # runs over curves with the same average and different shapes produce
+        # different weights and would otherwise share a stamp. Same reasoning
+        # as the benchmark digest beside it, one input over.
+        "daily_risk_free": (
+            None
+            if not daily_risk_free
+            else hashlib.sha256(
+                ",".join(f"{r:.10g}" for r in daily_risk_free).encode("utf-8")
             ).hexdigest()[:16]
         ),
     }

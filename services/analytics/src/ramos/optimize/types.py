@@ -32,6 +32,19 @@ PARAM_MAX_VOLATILITY = "max_volatility"
 #: FRACTION -- 0.95, never 95. The screen shows percent and converts, which is
 #: the convention every other rate-shaped field in this system follows.
 PARAM_CVAR_CONFIDENCE = "cvar_confidence"
+#: RC16 Part 4.
+#:
+#: **Each name carries its own BASIS**, because `config_hash` records a
+#: parameter's value and not its unit: an annual threshold and a daily one
+#: differ only by the number, so two runs meaning different things would be
+#: told apart by nothing a reader could see. A CVaR ceiling is DAILY, matching
+#: `analytics.metrics.historical_cvar` and the Risk screen; a tracking-error
+#: ceiling is ANNUAL, matching `comparison.relative.tracking_error`; an Omega
+#: threshold is ANNUAL on the way in and converted once, by the engine,
+#: through the de-annualization the risk-free curve itself uses.
+PARAM_MAX_CVAR = "max_cvar"
+PARAM_MAX_TRACKING_ERROR = "max_tracking_error"
+PARAM_OMEGA_THRESHOLD = "omega_threshold"
 
 
 class Objective(str, Enum):
@@ -51,11 +64,27 @@ class Objective(str, Enum):
     #: objectives never see.
     MIN_CVAR = "min_cvar"
     MIN_TRACKING_ERROR = "min_tracking_error"
-    #: Deliberately NOT called Kelly. Kelly chooses its cash position; this
-    #: feasible set fixes it at `1 - cash_floor`, so the portfolio below is the
-    #: growth-optimal one AT A FORCED INVESTED FRACTION, which is a different
-    #: portfolio. See `describes`.
+    #: The Kelly objective -- `max (1/T) sum log(1 + r_t'w)` -- under a feasible
+    #: set that fixes the cash position at `1 - cash_floor` rather than letting
+    #: the criterion choose it. RC16 Part 4 named it "Maximize Kelly Criterion
+    #: (fully invested)": the parenthetical is doing real work, because Kelly
+    #: WITHOUT it is a different portfolio. See `describes`.
     MAX_GROWTH = "max_growth"
+    #: RC16 Part 4, first four: the CVaR and benchmark-relative families
+    #: completed to the same three shapes the mean-variance family has -- the
+    #: plain objective, the objective subject to a return floor, and the
+    #: greatest return subject to a ceiling on the objective.
+    MIN_CVAR_AT_RETURN = "min_cvar_at_return"
+    MAX_RETURN_AT_CVAR = "max_return_at_cvar"
+    MAX_INFORMATION_RATIO = "max_information_ratio"
+    MAX_RETURN_AT_TRACKING_ERROR = "max_return_at_tracking_error"
+    #: RC16 Part 4, the three genuinely new measurements. Drawdown is the only
+    #: PATH-DEPENDENT objective in this system: every other one is a function
+    #: of the distribution of returns and would give the same answer if the
+    #: sessions were shuffled. This one would not, and must not.
+    MIN_MAX_DRAWDOWN = "min_max_drawdown"
+    MAX_OMEGA = "max_omega"
+    MAX_SORTINO = "max_sortino"
 
     @property
     def label(self) -> str:
@@ -75,15 +104,26 @@ class Objective(str, Enum):
             Objective.MIN_CVAR: "Minimum CVaR",
             Objective.MIN_TRACKING_ERROR: "Minimum tracking error",
             Objective.MAX_GROWTH: "Maximum growth",
+            Objective.MIN_CVAR_AT_RETURN: "Minimum CVaR at a return floor",
+            Objective.MAX_RETURN_AT_CVAR: "Maximum return within a CVaR ceiling",
+            Objective.MAX_INFORMATION_RATIO: "Maximum information ratio",
+            Objective.MAX_RETURN_AT_TRACKING_ERROR: (
+                "Maximum excess return within a tracking-error ceiling"
+            ),
+            Objective.MIN_MAX_DRAWDOWN: "Minimum maximum drawdown",
+            Objective.MAX_OMEGA: "Maximum Omega",
+            Objective.MAX_SORTINO: "Maximum Sortino",
         }[self]
 
     @property
     def menu(self) -> str:
         """The name in the chooser, in the firm's own words.
 
-        Two of the five say "subject to ..." because that is what distinguishes
-        them: the objective is the same family, and the constraint is the whole
-        of the difference.
+        A name ending "subject to ..." is this catalog's marker for an
+        objective DEFINED BY a method parameter somebody supplies -- the
+        objective is the family, and the constraint is the whole of the
+        difference. `api.optimizer` renders exactly one control panel per
+        such parameter, so the marker and the form cannot disagree.
         """
         return {
             Objective.MAX_SHARPE: "Mean Variance - Maximize Sharpe Ratio",
@@ -95,48 +135,92 @@ class Objective(str, Enum):
             Objective.RISK_PARITY: "Risk Parity",
             Objective.MIN_CVAR: "Tail Risk - Minimize CVaR at ...",
             Objective.MIN_TRACKING_ERROR: (
-                "Benchmark Relative - Minimize Tracking Error"
+                "Tracking Error - Minimize Tracking Error"
             ),
-            Objective.MAX_GROWTH: "Growth - Maximize Historical Geometric Growth",
+            # **The parenthetical is load-bearing and is not decoration.**
+            # Kelly chooses how much to hold in cash; this feasible set fixes
+            # that at `1 - cash_floor`, so the allocation below is the
+            # growth-optimal mix AT AN IMPOSED INVESTED FRACTION. Naming it
+            # "Maximize Kelly Criterion" with nothing after it would claim a
+            # freedom the constraint has already spent.
+            Objective.MAX_GROWTH: (
+                "Growth - Maximize Kelly Criterion (fully invested)"
+            ),
+            Objective.MIN_CVAR_AT_RETURN: (
+                "Tail Risk - Minimize CVaR subject to ..."
+            ),
+            Objective.MAX_RETURN_AT_CVAR: (
+                "Tail Risk - Maximize Return subject to ..."
+            ),
+            Objective.MAX_INFORMATION_RATIO: (
+                "Tracking Error - Maximize Information Ratio"
+            ),
+            Objective.MAX_RETURN_AT_TRACKING_ERROR: (
+                "Tracking Error - Maximize Excess Return subject to ..."
+            ),
+            Objective.MIN_MAX_DRAWDOWN: (
+                "Drawdown - Minimize Maximum Drawdown subject to ..."
+            ),
+            Objective.MAX_OMEGA: "Tail Risk - Maximize Omega Ratio subject to ...",
+            Objective.MAX_SORTINO: (
+                "Downside Risk - Maximize Sortino Ratio subject to ..."
+            ),
         }[self]
 
     @property
     def needs_expected_returns(self) -> bool:
-        """Three of the five do.
+        """Whether this objective consults `mu`.
 
-        Minimum variance and risk parity are functions of the covariance alone.
-        Maximum Sharpe maximises a ratio whose numerator is `w'mu`; maximum
-        return maximises `w'mu` itself; and minimum volatility reads `w'mu` in
-        the constraint that distinguishes it from plain minimum variance. An
-        objective that never consults mu is never gated on it.
+        Minimum variance and risk parity are functions of the covariance alone;
+        CVaR, tracking error, growth and Omega are functions of the return
+        columns alone. Everything else either maximises `w'mu`, divides by it,
+        or carries a return floor expressed in it -- and an objective that
+        never consults mu is never gated on it.
         """
-        return self in (
-            Objective.MAX_SHARPE,
-            Objective.MIN_VOLATILITY,
-            Objective.MAX_RETURN,
-        )
+        return MU in _CONSUMES[self]
 
     @property
     def needs_risk_free(self) -> bool:
-        """Only maximum Sharpe. The rate is an input to its answer.
+        """Whether a stored risk-free curve must exist for this objective.
 
-        Separate from `needs_expected_returns` because the two were one question
-        until Part 2 and are now plainly not: maximum return reads mu and never
-        reads a rate, so gating it on a curve would refuse it for want of
-        something it does not consult.
+        Separate from `needs_expected_returns` because the two were one
+        question until Part 2 and are now plainly not: maximum return reads mu
+        and never reads a rate, so gating it on a curve would refuse it for
+        want of something it does not consult.
         """
-        return self is Objective.MAX_SHARPE
+        return RATE in _CONSUMES[self]
+
+    @property
+    def needs_daily_risk_free(self) -> bool:
+        """Whether the PER-DAY rate series is an input, not just the mean.
+
+        A fifth gate, and it exists because Sortino is the first objective in
+        this system whose answer depends on the shape of the curve rather than
+        on its average. `analytics.metrics.risk_adjusted_metrics` discounts
+        per day, against the rate in force that day, so a window spanning five
+        percent and zero percent is discounted by what was actually available
+        at the time. An optimiser handed the mean annual rate instead would
+        maximise a ratio the Analytics screen does not report -- out by the
+        difference between an arithmetic and a geometric de-annualization,
+        about twelve basis points at a five percent rate, in a figure whose
+        whole purpose is to be compared against that screen.
+        """
+        return DAILY_RATE in _CONSUMES[self]
 
     @property
     def needs_benchmark(self) -> bool:
-        """Only the tracking-error objective. The benchmark IS its answer.
+        """Whether a benchmark series must exist. The tracking-error family.
 
-        A third gate beside `needs_expected_returns` and `needs_risk_free`, for
-        the same reason those two are separate from each other: a missing
-        benchmark must refuse the one objective that measures against it and
-        must not refuse the four that never look at one.
+        A gate of its own for the same reason the others are separate: a
+        missing benchmark must refuse the objectives that measure against one
+        and must not refuse the ones that never look at one.
         """
-        return self is Objective.MIN_TRACKING_ERROR
+        return BENCHMARK in _CONSUMES[self]
+
+    @property
+    def family(self) -> str:
+        """Which of the four catalog groups this objective belongs to."""
+        return _FAMILY[self]
 
     @property
     def reads_return_matrix(self) -> bool:
@@ -145,16 +229,13 @@ class Objective(str, Enum):
         The covariance-only objectives are blind to a holding whose column is
         short, missing or non-finite -- `pipeline.optimize._assets` already
         marks such a holding ineligible, and a covariance built without it is
-        still a covariance. These three read the columns directly, so for them
-        a bad column is a different portfolio silently substituted for the one
-        that was asked about. They are gated on column completeness; the others
-        are not, because checking them would refuse books that are fine.
+        still a covariance. The matrix readers consume the columns directly, so
+        for them a bad column is a different portfolio silently substituted for
+        the one that was asked about. They are gated on column completeness;
+        the others are not, because checking them would refuse books that are
+        fine.
         """
-        return self in (
-            Objective.MIN_CVAR,
-            Objective.MIN_TRACKING_ERROR,
-            Objective.MAX_GROWTH,
-        )
+        return MATRIX in _CONSUMES[self]
 
     @property
     def describes(self) -> str:
@@ -197,12 +278,135 @@ class Objective(str, Enum):
             ),
             Objective.MAX_GROWTH: (
                 "The mix that compounded fastest over this window, rebalanced "
-                "daily. This is NOT the Kelly portfolio: Kelly decides how much "
-                "to hold in cash and this one is held fully invested. It is "
+                "daily. It is the Kelly criterion AT A FORCED INVESTED "
+                "FRACTION: Kelly decides how much to hold in cash and this "
+                "feasible set decides that instead, which is why the name "
+                "carries the qualifier. It is "
                 "in-sample by construction \u2014 it is the best mix for the "
                 "window it was fitted to, which is not a forecast."
             ),
+            Objective.MIN_CVAR_AT_RETURN: (
+                "The shallowest average loss on the worst days that still "
+                "reaches a return you name. Minimum CVaR with a floor under "
+                "the return \u2014 and a refusal when no allowed portfolio can "
+                "reach it."
+            ),
+            Objective.MAX_RETURN_AT_CVAR: (
+                "The highest expected return whose worst-day average loss "
+                "stays within a ceiling you name. The ceiling is a daily "
+                "figure, like the CVaR on the Risk screen."
+            ),
+            Objective.MAX_INFORMATION_RATIO: (
+                "The best active return per unit of wandering from the "
+                "benchmark. Not the same as tracking the benchmark most "
+                "closely — this one asks whether the wandering was paid "
+                "for, and a portfolio that wanders more can win if it was "
+                "rewarded for it."
+            ),
+            Objective.MAX_RETURN_AT_TRACKING_ERROR: (
+                "The highest expected return ABOVE THE BENCHMARK that stays "
+                "within a given distance of it. The ceiling is an annual "
+                "tracking error, which is how one is normally quoted."
+            ),
+            Objective.MIN_MAX_DRAWDOWN: (
+                "The mix whose deepest fall from a previous peak was shallowest "
+                "over this window, while still reaching a return you name. "
+                "This is the one objective here that depends on the ORDER the "
+                "sessions happened in \u2014 the same returns in a different "
+                "order are a different drawdown."
+            ),
+            Objective.MAX_OMEGA: (
+                "The best ratio of gains above a threshold you name to "
+                "shortfalls below it. Unlike volatility it uses the whole "
+                "shape of the distribution rather than its second moment, so "
+                "an upside surprise counts as a good thing rather than as "
+                "risk."
+            ),
+            Objective.MAX_SORTINO: (
+                "The best ratio of excess return to DOWNSIDE deviation, while "
+                "reaching a return you name. Sharpe's denominator counts a "
+                "good day and a bad day alike; this one counts only the days "
+                "below the risk-free rate."
+            ),
         }[self]
+
+
+#: What each objective CONSUMES, as one table rather than five memberships.
+#:
+#: **Five `self in (...)` tuples is five chances to forget a member, and a
+#: forgotten member reads `False` -- silently, and each silence is its own
+#: wrong answer.** `False` on `needs_benchmark` skips the length and
+#: finiteness checks, so a mismatched series is zip-truncated against a
+#: different calendar. `False` on `reads_return_matrix` hands the solver an
+#: empty matrix. `False` on `needs_expected_returns` leaves `expected_vector`
+#: as `None`, and every post-solve return-floor check in the engine is guarded
+#: on that vector being present -- so the constraint the reader named is never
+#: verified on the weights they receive.
+#:
+#: Keyed and subscripted with `[self]`, a forgotten member is a `KeyError` on
+#: the first proposal rather than a portfolio nobody checked.
+#: The four families the catalog is organised into, as DATA.
+#:
+#: Written as a table rather than inferred from the menu string, because the
+#: grouping is a contract -- the RC16 catalog is five mean-variance/risk-parity
+#: methods, three CVaR, three tracking-error and four nonlinear -- and a
+#: contract carried only by a prefix in a display label is one a relabel can
+#: silently break. `test_optimize_part4` asserts the four counts.
+FAMILY_MEAN_VARIANCE = "Mean Variance / Risk Parity"
+FAMILY_CVAR = "CVaR"
+FAMILY_TRACKING_ERROR = "Tracking Error"
+FAMILY_NONLINEAR = "Nonlinear / Path-Dependent"
+
+_FAMILY: Mapping[Objective, str] = {
+    Objective.MIN_VARIANCE: FAMILY_MEAN_VARIANCE,
+    Objective.RISK_PARITY: FAMILY_MEAN_VARIANCE,
+    Objective.MAX_SHARPE: FAMILY_MEAN_VARIANCE,
+    Objective.MIN_VOLATILITY: FAMILY_MEAN_VARIANCE,
+    Objective.MAX_RETURN: FAMILY_MEAN_VARIANCE,
+    Objective.MIN_CVAR: FAMILY_CVAR,
+    Objective.MIN_CVAR_AT_RETURN: FAMILY_CVAR,
+    Objective.MAX_RETURN_AT_CVAR: FAMILY_CVAR,
+    Objective.MIN_TRACKING_ERROR: FAMILY_TRACKING_ERROR,
+    Objective.MAX_INFORMATION_RATIO: FAMILY_TRACKING_ERROR,
+    Objective.MAX_RETURN_AT_TRACKING_ERROR: FAMILY_TRACKING_ERROR,
+    # Omega is a tail measure and sits under Tail Risk in the chooser, but it
+    # belongs HERE in the catalog: the grouping is by what the solver has to
+    # do, and a ratio of two sums over the whole distribution is a nonlinear
+    # program rather than a CVaR one. The menu heading and the family are
+    # different questions and are allowed to differ.
+    Objective.MAX_GROWTH: FAMILY_NONLINEAR,
+    Objective.MIN_MAX_DRAWDOWN: FAMILY_NONLINEAR,
+    Objective.MAX_OMEGA: FAMILY_NONLINEAR,
+    Objective.MAX_SORTINO: FAMILY_NONLINEAR,
+}
+
+MU = "expected_returns"
+RATE = "risk_free_rate"
+DAILY_RATE = "daily_risk_free"
+BENCHMARK = "benchmark"
+MATRIX = "return_matrix"
+
+_CONSUMES: Mapping[Objective, frozenset[str]] = {
+    Objective.MIN_VARIANCE: frozenset(),
+    Objective.RISK_PARITY: frozenset(),
+    Objective.MAX_SHARPE: frozenset({MU, RATE}),
+    Objective.MIN_VOLATILITY: frozenset({MU}),
+    Objective.MAX_RETURN: frozenset({MU}),
+    Objective.MIN_CVAR: frozenset({MATRIX}),
+    Objective.MIN_TRACKING_ERROR: frozenset({BENCHMARK, MATRIX}),
+    Objective.MAX_GROWTH: frozenset({MATRIX}),
+    Objective.MIN_CVAR_AT_RETURN: frozenset({MU, MATRIX}),
+    Objective.MAX_RETURN_AT_CVAR: frozenset({MU, MATRIX}),
+    Objective.MAX_INFORMATION_RATIO: frozenset({MU, BENCHMARK, MATRIX}),
+    Objective.MAX_RETURN_AT_TRACKING_ERROR: frozenset({MU, BENCHMARK, MATRIX}),
+    Objective.MIN_MAX_DRAWDOWN: frozenset({MU, MATRIX}),
+    Objective.MAX_OMEGA: frozenset({MATRIX}),
+    # RATE as well as DAILY_RATE: the first makes the pipeline refuse when no
+    # curve is stored at all, the second says the per-day series rather than
+    # its mean is what the solver reads. Sortino is the only objective that
+    # needs both, and the one that would be quietly wrong without the second.
+    Objective.MAX_SORTINO: frozenset({MU, RATE, DAILY_RATE, MATRIX}),
+}
 
 
 class OptimizationStatus(str, Enum):

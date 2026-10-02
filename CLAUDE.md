@@ -6388,6 +6388,213 @@ Testing: `... pytest services/analytics/tests/test_composition_evidence.py -q`
 (~20 s, needs DB), `... test_fund_semantics.py tests/test_holdings_fund_entry.py -q`
 (~5 s, no DB).
 
+## Fifteen objectives, and the first path-dependent one (RC16 Part 4)
+
+Not a phase. It adds no route, no permission and no table -- migration head
+stays at **018** -- and it takes the Strategies catalog from eight objectives
+to **fifteen**: four completing the CVaR and tracking-error families, three
+genuinely new measurements, and one relabel.
+
+| Concern | File |
+|---|---|
+| **One shared subgradient search, and the feasible-set projection** | `ramos/optimize/solver.py` -- `_subgradient_search`, `project_with_floor` |
+| Maximum drawdown · Omega · Sortino · information ratio | `solver.py` -- `minimum_max_drawdown`, `maximum_omega`, `maximum_sortino`, `maximum_information_ratio` |
+| **What each objective consumes, and which family it is in** | `ramos/optimize/types.py` -- `_CONSUMES`, `_FAMILY` |
+| The gates, the dispatch, the re-checked limits | `ramos/optimize/engine.py` |
+| One panel per FIELD, and what a hidden control may send | `ramos/api/optimizer.py` · `static/js/strategies.js` |
+| The one information ratio | `ramos/comparison/relative.py` -- `information_ratio` |
+
+### The catalog, in the roadmap's own four groups
+
+```
+Mean Variance / Risk Parity  5   Minimize Variance · Maximize Sharpe
+                                 Minimize Volatility subject to ...
+                                 Maximize Return subject to ... · Risk Parity
+CVaR                         3   Minimize CVaR at ... · Minimize CVaR subject to ...
+                                 Maximize Return subject to ...
+Tracking Error               3   Minimize Tracking Error · Maximize Information Ratio
+                                 Maximize Excess Return subject to ...
+Nonlinear / Path-Dependent   4   Maximize Kelly Criterion (fully invested)
+                                 Minimize Maximum Drawdown subject to ...
+                                 Maximize Omega Ratio subject to ...
+                                 Maximize Sortino Ratio subject to ...
+```
+
+`Objective.family` carries that grouping as DATA, and a test asserts the four
+counts. Carried by a prefix on a display label instead, a relabel could move
+an objective between families silently.
+
+**The tracking-error family was reconciled mid-pass, and the correction is
+worth keeping.** Part 4 first shipped `min_tracking_error_at_return` in the
+information-ratio slot on the grounds that both are benchmark-relative. They
+are not the same optimization: minimising tracking error subject to a return
+floor TRACES the active frontier, and the information-ratio optimum is the
+TANGENCY point on it -- they coincide only at the one floor that happens to be
+the tangency return, which a reader has no way to name in advance. So
+`MAX_INFORMATION_RATIO` is its own objective, and the formulation it replaced
+is retained as the PRIMITIVE that objective sweeps.
+
+**`MAX_GROWTH` was renamed and the parenthetical is load-bearing.** Part 3
+shipped it as "Maximize Historical Geometric Growth" and declined to call it
+Kelly, because Kelly chooses its own cash position while this feasible set
+pins it at `1 - cash_floor`. That objection is about the BARE name: the
+mathematics is Kelly's, and the audit found the implementation correct in
+every respect. So the menu says Kelly and then says what was done to it, and
+a test requires both halves of the string.
+
+**`MAX_RETURN_AT_TRACKING_ERROR` is labelled Maximize Excess Return**, and its
+reading is netted by the benchmark's own annualized mean. The solver still
+maximises `w'mu`, because `mu_b` is constant in `w` and the two have the same
+argmax -- proven by ranking a grid both ways rather than asserted. But showing
+the un-netted figure under that heading would overstate every result by the
+benchmark's return.
+
+### Nothing here implements a financial primitive
+
+| | the canonical function, reused |
+|---|---|
+| Maximum drawdown | `analytics.metrics.drawdown_curve`, off `series.wealth_index` |
+| Downside deviation | `analytics.stats.downside_deviation`, target 0.0 on the EXCESS series |
+| Expected shortfall | `analytics.metrics.historical_cvar` / `cvar_tail` |
+| Tracking error · information ratio | `comparison.relative` |
+| The MAR conversion | `rates.riskfree.annual_to_daily`, geometric |
+| The portfolio path | `solver.portfolio_path` |
+
+`information_ratio` was extracted from `relative_metrics` for the reason
+`tracking_error` was extracted in Part 3: the Benchmarks screen reports it and
+the optimizer now maximises it, and two implementations of one ratio is how
+the number on a proposal comes to disagree with the number one screen over.
+`growth_of` was extracted for a sharper reason -- see below.
+
+**The drawdown is reported NEGATIVE**, as `drawdown_metrics.max_drawdown` is
+and as the Risk screen prints it, while VaR and CVaR are positive one module
+over. The signs in that module are not uniform, so each reading states its own.
+
+### A return floor is a BOUND, even on a non-convex objective
+
+The mean-variance family reaches its constrained forms by sweeping a Lagrange
+multiplier, which is valid because variance and return are both monotone in
+it. A maximum drawdown is a running maximum over a PRODUCT of affine terms and
+is not convex, so no such monotonicity exists.
+
+`project_with_floor` keeps `w'mu >= target` true at EVERY iterate instead, so
+the search can be stopped anywhere and still return a portfolio that honours
+what was asked. **Dykstra was tried first and is what this replaces**: sixty
+alternating projections left it between 1e-8 and 6e-8 short, and the final box
+projection needed to restore the budget moved the result back off the floor it
+had just reached -- a portfolio returning 4.2% under a 5% floor, with every
+intermediate step looking converged. What ships pushes along `mu` and
+re-projects onto the box, which raises `w'mu` monotonically, so the landing is
+a bisection and every point evaluated is already box- and budget-feasible.
+
+**And the guarantee does not rest on the solver.** `engine.optimize`
+re-measures every method-specific limit on the DUST-ZEROED weights the reader
+receives, and a miss is a refusal. That is what makes a non-convex
+"subject to ..." safe to offer at all.
+
+### Convergence means less for three of the seven, and says so
+
+CVaR is convex, so a long stall is strong evidence of the global minimum. The
+drawdown is not convex; Omega and Sortino are ratios, quasi-concave rather than
+concave. For those three a stall certifies a LOCAL optimum and nothing more.
+That is written in `_subgradient_search` and claimed nowhere in the product.
+All seven refuse on non-convergence, which is stricter than the Part 2 family
+and deliberately so.
+
+### What the review gates found, which is the most useful part of this pass
+
+Gate 1 ran before any code existed and found a **release-blocking hazard in the
+existing engine**: the objective dispatch ended in a bare `else` that ran the
+maximum-Sharpe solver, so an objective whose branch was forgotten returned a
+max-Sharpe portfolio wearing the forgotten objective's label and `status=OK`.
+Part 4 adds seven objectives, which is seven chances to meet it. It is an
+explicit `elif` plus a terminal refusal now, and a test REACHES that refusal.
+Gate 1 also found the five consumption gates were `self in (...)` tuples, so a
+forgotten member read `False` silently -- skipping that objective's own
+benchmark length check or the post-solve verification of its own floor. They
+are one keyed table now, and an omission is a `KeyError`.
+
+Gate 2 found three blockers, and the first two were in Part 4's own new code:
+
+- **The search walked INTO undefined regions.** `_subgradient_search` advanced
+  its iterate to the trial point whatever came back, gating only `best`. One
+  step into a region where the objective is undefined made the subgradient
+  `None`, which became a ZERO gradient, which meant the iterate never moved
+  again -- and four hundred motionless iterations are four hundred stalls, so
+  it returned `converged=True` with `best` still at the STARTING portfolio.
+  Measured on 105 of 300 random books. A holding that never falls below the
+  Omega threshold is a short-duration bond fund, not a corner case. A trial
+  outside the domain is now rejected, the step halved, and the hole walked
+  around -- which is what the docstring had always claimed.
+- **The degenerate guards fired only at EXACTLY zero.** One observation a hair
+  below the threshold gives a denominator of about 1e-12 and a finite Omega of
+  about 1e5, which a maximiser climbs straight at: measured at 94,139 for
+  Omega and 105,850 for Sortino. `MIN_SHORTFALL_OBSERVATIONS` floors the
+  COUNT, which is the argument `MIN_CVAR_TAIL` already makes. **The floor is
+  in the SEARCH, not in the primitive** -- that was got wrong first, and it
+  blanked the READING for portfolios whose ratio is perfectly reportable. A
+  screen shows one portfolio and a thin denominator there is a curiosity; a
+  search ranks every portfolio, so it becomes the answer.
+- **Maximum Sortino was dead in production.** `propose_in_context` passed
+  `benchmark=` and not `daily_risk_free=`, so the engine's gate -- correct in
+  itself -- fired on every run and said "no curve is stored for this window"
+  on workspaces that had one. Every Sortino test called `engine.optimize`
+  directly and injected the series itself, so the suite was structurally
+  incapable of seeing it. The same shape as the `ws_strategies` defect fixed
+  in the same pass: declared at one boundary, never threaded at the next.
+
+### The tautology that kept hiding dispatch defects
+
+Three mutants survived on the same bad assertion, and it is worth naming
+because it looks like a strong test:
+
+```
+assert reading == f(path(returned_weights))
+```
+
+An `ObjectiveReading` is a FUNCTION of the weights that came back, so
+recomputing it from those same weights agrees with ANY weights -- including a
+different objective's. It pins the reading and is blind to a wrong dispatch, a
+flattened rate curve, or an unconverted threshold. Only the **weights** or the
+**score** distinguish those. `growth_of` exists because of this: the engine
+kept its own copy of the mean-log, so replacing `log(1+r)` with `log(1-r)` in
+the solver changed which portfolio was chosen and left the number beside it
+perfectly correct, with the whole suite green.
+
+### One panel per FIELD, and why `hidden` was not enough
+
+Four of the fifteen objectives are defined by a minimum expected return and
+three by a CVaR confidence level. A panel per OBJECTIVE emits four inputs named
+`min_return`; a browser submits every one of them -- `hidden` hides a control,
+it does not stop it being sent -- and Starlette keeps the LAST, so the box a
+reader can see and edit would lose to a stale value in a panel they cannot.
+One panel per field has no duplicate names to arbitrate between, `data-when` is
+a token list derived from `REQUIRED_PARAMETERS`, and an inactive panel is
+**`disabled` as well as hidden**.
+
+### Deliberately not done
+
+**No new dependency.** numpy, pandas and scipy are declared in
+`pyproject.toml` and imported by nothing under `src/ramos`; Part 4 did not
+change that. Every solver here is pure Python over builtin floats.
+
+**No fractional Kelly.** `kelly_fraction` is refused by name: it scales an
+UNCONSTRAINED optimum towards cash, and under this feasible set there is no
+such optimum to take a fraction of.
+
+**No leverage.** Growth is refused outright on a book whose box admits a short,
+because `Box` bounds each weight and their sum and never the sum of magnitudes.
+The ratio objectives are NOT refused on that ground -- their gross is bounded
+by `order x max_weight`, and refusing them while `maximum_sharpe`, their direct
+analogue, is offered would be an inconsistency with no reading behind it.
+
+**Nothing is persisted.** Optimising writes no row. Strategies is still
+`OPTIMIZER_RUN`, an advisor still cannot reach it, adoption is the same
+explicit `PORTFOLIO_WRITE` POST, and `platform/` has a zero diff.
+
+Testing: `... pytest services/analytics/tests/test_optimize_part4.py -q`
+(~180 s, no DB).
+
 ---
 
 The roadmap is complete through Phase 9, and the cockpit, Stats and the client

@@ -1137,6 +1137,21 @@ def ws_strategies(
     rf: str = "",
     min_return: str = "",
     max_volatility: str = "",
+    # **EVERY method parameter must be declared HERE as well as on
+    # `optimizer.strategies_screen`, and this list going stale is silent.**
+    #
+    # The Strategies form posts to this route, not to the legacy one. Starlette
+    # drops a query parameter the signature does not declare, and the delegate
+    # then applies its OWN default -- so a field declared there and not here
+    # does not fail, it quietly substitutes. `cvar_confidence` shipped in Part
+    # 3 and was never added to this signature: the reader typed 99, the screen
+    # solved at 95, the field re-rendered as 95, and the result was labelled
+    # "CVaR at 0.95". Nothing looked wrong. The Part 3 tests missed it because
+    # they exercise the legacy `/strategies` path, which declares it.
+    cvar_confidence: str = "95",
+    max_cvar: str = "",
+    max_tracking_error: str = "",
+    omega_threshold: str = "",
     error: str = "",
     done: str = "",
 ) -> Response:
@@ -1157,6 +1172,10 @@ def ws_strategies(
             rf=rf,
             min_return=min_return,
             max_volatility=max_volatility,
+            cvar_confidence=cvar_confidence,
+            max_cvar=max_cvar,
+            max_tracking_error=max_tracking_error,
+            omega_threshold=omega_threshold,
             error=error,
             done=done,
         ),

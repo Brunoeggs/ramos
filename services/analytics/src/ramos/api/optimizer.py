@@ -15,6 +15,7 @@ creates a version to look at rather than an instruction to trade.
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from typing import Any
 from urllib.parse import quote
 
@@ -32,8 +33,11 @@ from ramos.deliverables.types import ActivityKind
 from ramos.optimize.request import REQUIRED_PARAMETERS, OptimizationRequest
 from ramos.optimize.types import (
     PARAM_CVAR_CONFIDENCE,
+    PARAM_MAX_CVAR,
+    PARAM_MAX_TRACKING_ERROR,
     PARAM_MAX_VOLATILITY,
     PARAM_MIN_RETURN,
+    PARAM_OMEGA_THRESHOLD,
     Constraints,
     Objective,
     OptimizationProposal,
@@ -75,6 +79,14 @@ def strategies_screen(
     min_return: str = "",
     max_volatility: str = "",
     cvar_confidence: str = "95",
+    # RC16 Part 4. Each one must ALSO be declared on `api.models.ws_strategies`
+    # -- the workspace route the form actually posts to. A field declared here
+    # and not there is dropped by Starlette and silently replaced by the
+    # default below, which is how `cvar_confidence` came to be pinned at 95%
+    # for every in-app CVaR run in Part 3.
+    max_cvar: str = "",
+    max_tracking_error: str = "",
+    omega_threshold: str = "",
     error: str = "",
     done: str = "",
 ) -> Response:
@@ -88,6 +100,16 @@ def strategies_screen(
     # beside an answer, and what somebody typed must survive being told it was
     # wrong.
     wanted = pipeline.parse_objective(objective)
+    # One dict, built once, read by the parser and handed back to the form so
+    # what somebody typed survives being told it was wrong.
+    supplied = {
+        "min_return": min_return,
+        "max_volatility": max_volatility,
+        "cvar_confidence": cvar_confidence,
+        "max_cvar": max_cvar,
+        "max_tracking_error": max_tracking_error,
+        "omega_threshold": omega_threshold,
+    }
     unreadable = ""
     parameters: dict[str, float] = {}
     rate: float | None = None
@@ -97,9 +119,7 @@ def strategies_screen(
             rules = _constraints(
                 max_weight, min_weight, cash_floor, long_only, locked
             )
-            parameters = _parameters(
-                wanted, min_return, max_volatility, cvar_confidence
-            )
+            parameters = _parameters(wanted, supplied)
             rate = _number(rf)
         except _Unreadable as exc:
             unreadable = str(exc)
@@ -184,7 +204,8 @@ def strategies_screen(
 
     body += d.section(
         _form(portfolios, chosen, objective, max_weight, min_weight, cash_floor,
-              long_only, locked, min_return, max_volatility, cvar_confidence),
+              long_only, locked, min_return, max_volatility, cvar_confidence,
+              max_cvar, max_tracking_error, omega_threshold),
         heading="Portfolio Optimization",
     )
 
@@ -249,11 +270,48 @@ def _number(raw: str) -> float | None:
         ) from None
 
 
+#: Every method parameter, by the form field that carries it. **ONE table.**
+#:
+#: The form reads it to render, `_parameters` reads it to parse, and
+#: `_form` derives each panel's owners from `REQUIRED_PARAMETERS`. Before Part
+#: 4 the mapping was implicit in three hand-written panels and a hand-written
+#: `fields` dict, which is two places to add a parameter and two places for
+#: one of them to be forgotten -- and the forgotten one is silent, because an
+#: unparsed field is simply absent and the objective is refused for want of a
+#: parameter the reader can see they typed.
+FORM_FIELD: Mapping[str, str] = {
+    PARAM_MIN_RETURN: "min_return",
+    PARAM_MAX_VOLATILITY: "max_volatility",
+    PARAM_CVAR_CONFIDENCE: "cvar_confidence",
+    PARAM_MAX_CVAR: "max_cvar",
+    PARAM_MAX_TRACKING_ERROR: "max_tracking_error",
+    PARAM_OMEGA_THRESHOLD: "omega_threshold",
+}
+
+#: Which objectives each FIELD serves, derived rather than written out.
+#:
+#: Four objectives share the minimum-expected-return box and three share the
+#: CVaR confidence box. Rendering one panel per OBJECTIVE would emit four
+#: inputs all named `min_return`, and a browser submits every one of them --
+#: `hidden` hides a field, it does not stop it being sent. Starlette keeps the
+#: last, so the value a reader could see and edit would lose to a stale one
+#: from a panel they could not. One panel per field removes the duplicate
+#: names entirely rather than arbitrating between them.
+FIELD_OWNERS: Mapping[str, tuple[str, ...]] = {
+    name: tuple(
+        sorted(
+            o.value
+            for o in Objective
+            if param in REQUIRED_PARAMETERS.get(o, ())
+        )
+    )
+    for param, name in FORM_FIELD.items()
+}
+
+
 def _parameters(
     objective: Objective,
-    min_return: str,
-    max_volatility: str,
-    cvar_confidence: str = "",
+    supplied: Mapping[str, str],
 ) -> dict[str, float]:
     """The one parameter the chosen objective is defined by, as a fraction.
 
@@ -265,23 +323,21 @@ def _parameters(
     is a real constraint somebody might want; it is not the same statement as
     not having said, and the refusal for the second one names what is missing.
 
-    `_number` is reused rather than reimplemented, so these two fields read a
-    percentage exactly as every other rate on this screen does -- and an
-    unreadable one raises `_Unreadable` here instead of arriving at the solver
-    as a NaN.
+    `_number` is reused rather than reimplemented, so every one of these fields
+    reads a percentage exactly as every other rate on this screen does -- and
+    an unreadable one raises `_Unreadable` here instead of arriving at the
+    solver as a NaN.
+
+    **Every parameter is a percentage on the screen and a fraction in the
+    domain**, including the two Part 4 ceilings and the Omega threshold. A
+    confidence level, a daily CVaR cap, an annual tracking-error cap and a
+    minimum acceptable return are all read through the same `_number`, and
+    each one's domain band refuses the un-divided form -- which is what makes a
+    mis-typed `95` a named refusal rather than a strange answer.
     """
-    fields = {
-        PARAM_MIN_RETURN: min_return,
-        PARAM_MAX_VOLATILITY: max_volatility,
-        # A confidence level is a percentage on the screen and a fraction in
-        # the domain, exactly like the two rates above it, so it reads through
-        # the same `_number`. The domain band refuses `95`, which is what makes
-        # a mis-typed one a named refusal rather than a strange tail.
-        PARAM_CVAR_CONFIDENCE: cvar_confidence,
-    }
     out: dict[str, float] = {}
     for required in REQUIRED_PARAMETERS.get(objective, ()):
-        value = _number(fields.get(required, ""))
+        value = _number(supplied.get(FORM_FIELD[required], ""))
         if value is not None:
             out[required] = value
     return out
@@ -355,6 +411,9 @@ def _form(
     min_return: str,
     max_volatility: str,
     cvar_confidence: str = "95",
+    max_cvar: str = "",
+    max_tracking_error: str = "",
+    omega_threshold: str = "",
 ) -> str:
     options = "".join(
         f'<option value="{esc(str(p["id"]))}"'
@@ -373,61 +432,122 @@ def _form(
         for o in Objective
     )
 
-    # One panel per objective that HAS a method-specific constraint, and none
-    # for the three that do not. A disabled control shown for symmetry is a
-    # control a reader tries to use.
+    # ONE PANEL PER FIELD, not per objective, and the difference is a defect
+    # rather than a tidy-up. Four of the fifteen objectives are defined by a
+    # minimum expected return and three by a CVaR confidence level; a panel per
+    # objective would emit four inputs all named `min_return`. A browser
+    # submits every one of them -- `hidden` hides a control, it does not stop
+    # it being sent -- and Starlette keeps the LAST, so the box a reader can
+    # see and edit would silently lose to a stale value in a panel they
+    # cannot. One panel per field has no duplicate names to arbitrate between.
     #
-    # With scripting off the server renders the panel for the objective
-    # currently chosen and hides the others, so choosing a different objective
-    # and submitting reveals its field. `strategies.js` does the same switch
-    # without the round trip; neither is authoritative, because the domain
-    # refuses a missing parameter either way.
-    def panel(owner: Objective, body: str) -> str:
-        shown = "" if objective == owner.value else " hidden"
+    # `data-when` is therefore a SPACE-SEPARATED TOKEN LIST of the objectives
+    # a field serves, derived from `REQUIRED_PARAMETERS` rather than written
+    # out, so an objective that gains a parameter gains its control with no
+    # edit here.
+    #
+    # And an inactive panel is `disabled` as well as `hidden`. Disabled is the
+    # only attribute that keeps a control out of the submission; without it the
+    # server's whitelist is the sole thing standing between a hidden box and a
+    # constraint the reader never set, and a whitelist is one forgotten entry
+    # from being no protection at all.
+    #
+    # With scripting off the page is still correct: the server renders the
+    # panel for the objective currently chosen and disables the rest, so
+    # choosing another and submitting reveals its field on the next render.
+    def panel(param: str, body: str) -> str:
+        owners = FIELD_OWNERS[FORM_FIELD[param]]
+        on = objective in owners
+        state = "" if on else " hidden"
         return (
-            f'<div class="method-panel" data-when="{owner.value}"{shown}>{body}</div>'
+            f'<div class="method-panel" data-when="{esc(" ".join(owners))}"'
+            f'{state}>{body if on else body.replace("<input ", "<input disabled ")}'
+            "</div>"
         )
 
-    assumptions = panel(
-        Objective.MIN_VOLATILITY,
-        f"""
+    def field(
+        param: str,
+        ident: str,
+        label: str,
+        hint: str,
+        value: str,
+        extra: str = "",
+    ) -> str:
+        name = FORM_FIELD[param]
+        return panel(
+            param,
+            f"""
       <div class="field">
-        <label for="opt-target">Minimum Expected Return (%)</label>
-        <input type="number" step="any" id="opt-target" name="min_return"
-               value="{esc(min_return)}" placeholder="8.00"
-               aria-describedby="opt-target-h">
-        <span class="hint" id="opt-target-h">
-          The least this portfolio may be expected to return. No allocation that
-          reaches it means a refusal, not a lowered target.
-        </span>
+        <label for="{ident}">{esc(label)}</label>
+        <input type="number" step="any" id="{ident}" name="{name}"{extra}
+               value="{esc(value)}" aria-describedby="{ident}-h">
+        <span class="hint" id="{ident}-h">{esc(hint)}</span>
       </div>""",
-    ) + panel(
-        Objective.MAX_RETURN,
-        f"""
-      <div class="field">
-        <label for="opt-cap">Maximum Volatility (%)</label>
-        <input type="number" step="any" min="0" id="opt-cap" name="max_volatility"
-               value="{esc(max_volatility)}" placeholder="12.00"
-               aria-describedby="opt-cap-h">
-        <span class="hint" id="opt-cap-h">
-          The most volatility this portfolio may carry. No allocation within it
-          means a refusal, not a raised ceiling.
-        </span>
-      </div>""",
-    ) + panel(
-        Objective.MIN_CVAR,
-        f"""
-      <div class="field">
-        <label for="opt-conf">Confidence Level (%)</label>
-        <input type="number" step="any" min="50" max="99.99" id="opt-conf"
-               name="cvar_confidence" value="{esc(cvar_confidence)}"
-               placeholder="95" aria-describedby="opt-conf-h">
-        <span class="hint" id="opt-conf-h">
-          How far into the losing tail to look. At 95% the figure is the
-          average of the worst one day in twenty. A higher level is a smaller
-          tail, and too small a tail is refused rather than averaged.
-        </span>
-      </div>""",
+        )
+
+    assumptions = (
+        field(
+            PARAM_MIN_RETURN,
+            "opt-target",
+            "Minimum Expected Return (% a year)",
+            "The least this portfolio may be expected to return. No allocation "
+            "that reaches it means a refusal, not a lowered target.",
+            min_return,
+            ' placeholder="8.00"',
+        )
+        + field(
+            PARAM_MAX_VOLATILITY,
+            "opt-cap",
+            "Maximum Volatility (% a year)",
+            "The most volatility this portfolio may carry. No allocation within "
+            "it means a refusal, not a raised ceiling.",
+            max_volatility,
+            ' min="0" placeholder="12.00"',
+        )
+        + field(
+            PARAM_CVAR_CONFIDENCE,
+            "opt-conf",
+            "Confidence Level (%)",
+            "How far into the losing tail to look. At 95% the figure is the "
+            "average of the worst one day in twenty. A higher level is a "
+            "smaller tail, and too small a tail is refused rather than "
+            "averaged.",
+            cvar_confidence,
+            ' min="50" max="99.99" placeholder="95"',
+        )
+        + field(
+            PARAM_MAX_CVAR,
+            "opt-maxcvar",
+            "Maximum Daily CVaR (%)",
+            "The deepest average loss on the worst days this portfolio may "
+            "carry. A DAILY figure, like the CVaR on the Risk screen -- an "
+            "expected shortfall does not scale by the square root of time, so "
+            "there is nothing honest to annualize it with.",
+            max_cvar,
+            ' min="0" max="100" placeholder="2.00"',
+        )
+        + field(
+            PARAM_MAX_TRACKING_ERROR,
+            "opt-maxte",
+            "Maximum Tracking Error (% a year)",
+            "How far this portfolio may wander from the benchmark, as an "
+            "ANNUAL figure, which is how a tracking error is normally quoted. "
+            "It bounds the size of the difference and says nothing about its "
+            "direction.",
+            max_tracking_error,
+            ' min="0" placeholder="4.00"',
+        )
+        + field(
+            PARAM_OMEGA_THRESHOLD,
+            "opt-omega",
+            "Minimum Acceptable Return (% a year)",
+            "The annual return you are indifferent to. Gains above it are "
+            "counted against shortfalls below it. May be negative, and is "
+            "converted to a daily figure exactly the way the risk-free curve "
+            "is.",
+            omega_threshold,
+            ' placeholder="4.00"',
+        )
     )
 
     # Phase 9: the model is fixed inside a workspace, and the form posts back to
@@ -559,9 +679,22 @@ def _reading(reading: Any, objective_label: str) -> str:
     would say otherwise on a screen whose whole contract is that running an
     optimisation changes nothing.
     """
-    unit = (
-        "Daily figure" if reading.basis == "daily" else "Annualized figure"
-    )
+    # **A RATIO IS NOT A RATE, and printing one as a percentage is off by a
+    # factor of a hundred while looking entirely plausible.** This read every
+    # non-daily basis as "Annualized figure" and rendered every value through
+    # `d.pct`, which was right while the only readings were a CVaR, a tracking
+    # error and a growth rate. RC16 Part 4 added three DIMENSIONLESS ones --
+    # Omega, Sortino and the information ratio -- and an Omega of 1.34 showed
+    # as "134.00%" under a caption asserting it was an annual rate.
+    #
+    # `ObjectiveReading.basis` already carried the distinction; only this
+    # renderer was not reading it.
+    unit = {
+        "daily": "Daily figure",
+        "ratio": "Dimensionless ratio",
+        "over the window": "Over the whole window",
+    }.get(reading.basis, "Annualized figure")
+    ratio = reading.basis == "ratio"
 
     def wrap(value: float | None) -> str:
         """One cell, which is either a figure or a MARKED absence.
@@ -572,7 +705,8 @@ def _reading(reading: Any, objective_label: str) -> str:
         """
         if value is None:
             return f'<td>{d.absent("Not available for this portfolio")}</td>'
-        return f'<td class="num">{d.pct(value)}</td>'
+        shown = d.ratio(value) if ratio else d.pct(value)
+        return f'<td class="num">{shown}</td>'
 
     return (
         '<table class="grid"><caption class="u-sr">'
@@ -815,6 +949,15 @@ def optimize_json(
     long_only: bool = True,
     min_return: float | None = None,
     max_volatility: float | None = None,
+    # RC16 Part 4. **This list went stale once already and the failure was
+    # total**: `cvar_confidence` was never added when Part 3 shipped, so every
+    # CVaR request over JSON was refused for want of a parameter the caller had
+    # no way to send. Adding an objective here means adding its parameters too,
+    # or the objective exists on one surface and not the other.
+    cvar_confidence: float | None = None,
+    max_cvar: float | None = None,
+    max_tracking_error: float | None = None,
+    omega_threshold: float | None = None,
 ) -> Any:
     """The same proposal the screen renders, as JSON.
 
@@ -845,7 +988,14 @@ def optimize_json(
         max_weight=max_weight or 1.0,
         cash_floor=max(0.0, cash_floor),
     )
-    supplied = {PARAM_MIN_RETURN: min_return, PARAM_MAX_VOLATILITY: max_volatility}
+    supplied = {
+        PARAM_MIN_RETURN: min_return,
+        PARAM_MAX_VOLATILITY: max_volatility,
+        PARAM_CVAR_CONFIDENCE: cvar_confidence,
+        PARAM_MAX_CVAR: max_cvar,
+        PARAM_MAX_TRACKING_ERROR: max_tracking_error,
+        PARAM_OMEGA_THRESHOLD: omega_threshold,
+    }
     parameters = {
         name: float(supplied[name])
         for name in REQUIRED_PARAMETERS.get(wanted, ())

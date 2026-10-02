@@ -130,6 +130,39 @@ def tracking_error(active: Sequence[float], periods: int) -> float | None:
     return None if sigma is None else annualize_volatility(sigma, periods)
 
 
+def information_ratio(active: Sequence[float], periods: int) -> float | None:
+    """Annualized active return per unit of annualized tracking error.
+
+    **Extracted in RC16 Part 4, for the reason `tracking_error` was extracted
+    in Part 3**: the Benchmarks screen reports this figure and the Part 4
+    optimizer now maximises it, and two implementations of one ratio is how
+    the number on a proposal comes to disagree with the number one screen
+    over. `relative_metrics` calls this rather than keeping its own copy.
+
+    Both halves are annualized exactly once and by the SAME convention --
+    the numerator arithmetically (`mean x periods`), the denominator by
+    root-time (`sigma x sqrt(periods)`). That asymmetry is deliberate and is
+    Sharpe's own: they are a first and a second moment, and scaling both the
+    same way would be wrong for one of them. It also means the ratio itself
+    carries a `sqrt(periods)` factor, which is why an optimizer must not
+    annualize it a second time.
+
+    **`None` -- never a large number -- when the tracking error is zero.** A
+    perfect replica has no wandering to be paid for, so the ratio is
+    undefined rather than infinite, and `relative_metrics` reports that as
+    `NOT_APPLICABLE`. Dividing by an epsilon would manufacture a ratio of
+    about 1e8 that sorts above every real answer, which for an OPTIMIZER is
+    worse than for a screen: it would become the thing being maximised.
+    """
+    tracking = tracking_error(active, periods)
+    if not tracking:
+        return None
+    average = mean(active)
+    if average is None:
+        return None
+    return annualize_return(average, periods) / tracking
+
+
 def capture(
     subject: Sequence[float], benchmark: Sequence[float], *, up: bool
 ) -> tuple[float | None, int]:
@@ -403,7 +436,7 @@ def relative_metrics(
     else:
         metrics["information_ratio"] = Metric.of(
             "information_ratio",
-            None if active_mean is None else annualize_return(active_mean, periods) / tracking,
+            information_ratio(active, periods),
             unit="ratio",
             note="Active return per unit of tracking error: is the wandering paid for?",
         )
