@@ -141,6 +141,9 @@ def strategies_screen(
         except _Unreadable as exc:
             unreadable = str(exc)
 
+    outcome = None
+    proposal = None
+    prepared = None
     try:
         with session() as conn:
             portfolios = portfolio_store.list_portfolios(conn)
@@ -152,10 +155,8 @@ def strategies_screen(
                 return HTMLResponse(_empty(unknown=True), status_code=404)
 
             if wanted is None:
-                outcome = None
                 proposal = pipeline.unsupported(objective)
             elif unreadable:
-                outcome = None
                 proposal = None
             else:
                 # RC16 Part 2: the visible path runs inside a frozen analysis
@@ -163,7 +164,14 @@ def strategies_screen(
                 # rings, every row of the performance table -- is measured
                 # against the same one, which is what stops half the page
                 # describing a different window from the other half.
-                outcome = pipeline.run(
+                # **READ HERE, SOLVE BELOW.** `prepare` is the only half
+                # of a run that touches the connection; the arithmetic that
+                # follows is tens of seconds on a hundred-point frontier, and
+                # holding a tenant-scoped transaction open across it pins one
+                # of two worker connections for the whole of it. Nothing on
+                # the context lazy-loads -- this application has no ORM -- so
+                # the solve is as correct outside the session as in it.
+                prepared = pipeline.prepare(
                     conn,
                     chosen,
                     OptimizationRequest(
@@ -173,14 +181,16 @@ def strategies_screen(
                         risk_free_rate=rate,
                         parameters=parameters,
                     ),
-                    # The hundred-point laboratory is built only for the view
-                    # that reads it. Solving a hundred targets to render a page
-                    # that draws twenty-one would be paying for an answer
-                    # nobody looks at -- and the Frontier view is reached by a
-                    # link, so a reader who does not want it never pays.
-                    with_lab=view == "frontier",
                 )
-                proposal = outcome.proposal
+        # The session is closed. The expensive part runs out here.
+        #
+        # The hundred-point laboratory is built only for the view that reads
+        # it: solving a hundred targets to render a page that draws twenty-one
+        # would be paying for an answer nobody looks at, and the Frontier view
+        # is reached by a link, so a reader who does not want it never pays.
+        if prepared is not None:
+            outcome = pipeline.complete(prepared, with_lab=view == "frontier")
+            proposal = outcome.proposal
     except pipeline.PortfolioNotFound:
         return HTMLResponse(_empty(unknown=True), status_code=404)
     except Exception as exc:  # noqa: BLE001
@@ -711,9 +721,11 @@ def _laboratory(run: Any) -> str:
         # one analysis; if that analysis has no frontier, five headings each
         # reporting their own absence would read as five separate faults.
         return d.section(
+            # The engine's sentence already opens with what went wrong
+            # ("This frontier could not be built: ..."), so a heading-shaped
+            # preamble in front of it said the same thing twice.
             d.callout(
-                f"<p><strong>No efficient frontier could be built for this "
-                f"analysis.</strong> {esc(lab.message)}</p>",
+                f"<p>{esc(lab.message)}</p>",
                 icon_name="info",
             ),
             heading="Efficient Frontier Laboratory",
@@ -738,7 +750,7 @@ def _laboratory(run: Any) -> str:
     body += d.section(
         frontier_ui.frontier_figure(lab, window_text=window),
         heading="Efficient Frontier",
-        meta=f"{lab.solved} of {lab.requested} portfolios solved",
+        meta=f"{lab.solved} solved portfolios, lowest risk to highest return",
     )
     body += d.section(
         frontier_ui.transition_map(lab),
@@ -746,25 +758,18 @@ def _laboratory(run: Any) -> str:
         meta="Lower risk on the left, higher risk on the right",
     )
 
-    # **The count is stated before the table, not only inside it.** A section
-    # headed with a round number and showing fewer rows than it promises is
-    # the quietest way to overstate a frontier, so an incomplete sweep says so
-    # above the table as well as in its caption.
-    incomplete = ""
-    if not lab.complete:
-        incomplete = d.callout(
-            f"<p><strong>{lab.solved} of {lab.requested} frontier portfolios "
-            "could be solved.</strong> The targets that could not be are "
-            "listed below at their own numbers, each with the reason, rather "
-            "than left out of the table. No point here is interpolated or "
-            "substituted.</p>",
-            tone="warn",
-            icon_name="alert",
-        )
+    # **The count in the heading is a guarantee now, not a hope.**
+    #
+    # `frontier.build` refuses a curve it could not complete, so reaching here
+    # means every one of the requested portfolios was solved. The partial
+    # state this used to describe -- a warning above a table of ninety-seven
+    # real rows and three refusals -- no longer exists: a frontier is all of
+    # its points or it is an explicit unavailable state, and the reader is
+    # never asked to read a curve with holes in it.
     body += d.section(
-        incomplete + frontier_ui.portfolios_table(lab),
+        frontier_ui.portfolios_table(lab),
         heading=frontier_ui.TABLE_HEADING,
-        meta=f"{lab.solved} solved of {lab.requested} requested",
+        meta=f"{lab.solved} solved portfolios, each with its weights",
     )
     body += d.section(
         frontier_ui.provenance(lab),
@@ -967,26 +972,23 @@ def _frontier(run: Any) -> str:
         # or this book has none.
         return d.section(
             d.callout(
-                "This frontier could not be drawn: fewer than two of its "
-                "points could be solved.",
+                "This frontier could not be drawn: the portfolios on it "
+                "span too little risk and return to make a readable chart.",
                 kind="info",
                 icon_name="info",
             ),
             heading="Efficient Frontier",
             meta="Not available for this analysis",
         )
-    failed = len(curve.failed)
-    meta = f"{len(curve.drawn)} of {len(curve.points)} points solved"
+    meta = f"{len(curve.drawn)} portfolios, lowest risk to highest return"
     note = (
         "Every portfolio on this curve satisfies the same constraints as the "
         "proposal, measured over the same window, against the same expected "
         "returns and the same covariance."
     )
-    if failed:
-        note += (
-            f" {failed} requested point(s) could not be solved and are listed "
-            "in the table rather than left out of it."
-        )
+    # No partial-curve note any more. `frontier.build` refuses a curve it
+    # could not complete, so a curve that renders at all is every one of its
+    # points -- there is no subset to disclose.
     return d.section(
         chart + f'<p class="hint">{esc(note)}</p>',
         heading="Efficient Frontier",
@@ -1212,7 +1214,7 @@ def optimize_json(
     }
     try:
         with session() as conn:
-            return pipeline.run(
+            prepared = pipeline.prepare(
                 conn,
                 portfolio_id,
                 OptimizationRequest(
@@ -1221,6 +1223,15 @@ def optimize_json(
                     constraints=rules,
                     parameters=parameters,
                 ),
-            ).proposal.as_dict()
+            )
+        # Outside the session, for the same reason as the screen above: this
+        # path builds a twenty-one point frontier of its own, and a published
+        # contract is the last place to hold a connection across arithmetic.
+        # `with_frontier=False`: this contract returns the proposal and has
+        # never carried a curve, so building one here is paid for and thrown
+        # away on every call.
+        return pipeline.complete(
+            prepared, with_frontier=False
+        ).proposal.as_dict()
     except pipeline.PortfolioNotFound as exc:
         raise HTTPException(404, "no such portfolio") from exc

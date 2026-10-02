@@ -402,13 +402,26 @@ def test_the_frontier_uses_the_annualized_covariance():
     )
 
 
-def test_a_failed_frontier_point_is_reported_rather_than_dropped():
-    """A FAILURE IS INDUCED, which the first version of this test did not do.
+def test_a_frontier_with_a_failed_point_refuses_as_a_whole():
+    """**SUPERSEDED BY RC16 PART 6, AND THE OLD RULE IS WORTH RECORDING.**
 
-    It asserted only that nine entries came back with a status, which is true
-    of nine successes -- so it passed without ever exercising the behaviour it
-    is named for. A turnover limit no frontier point can meet forces real
-    failures, and they must appear in the list rather than thin it.
+    This test used to assert the opposite: that a frontier came back `ok`
+    with the failed targets listed among the good ones, each carrying its
+    reason. That was the honest answer while a curve was allowed to be
+    partial -- the alternative then was dropping the point and letting the
+    line close over a portfolio that does not exist.
+
+    Part 6 closed it one level up instead. A frontier is now all of its
+    points or an explicit refusal, because a reader cannot tell which part of
+    a gapped curve is missing, and the Transition Map is worse again: a
+    missing column is a portfolio that does not exist and the composition
+    either side of it is not continuous across it.
+
+    What the failure still has to be is INDUCED. The first version of this
+    test asserted only that nine entries came back carrying a status, which
+    is true of nine successes, so it passed without exercising its own name. A
+    turnover limit no frontier point can meet forces real failures; what is
+    asserted about them is what changed.
     """
     from ramos.optimize import frontier as frontier_mod
 
@@ -425,14 +438,12 @@ def test_a_failed_frontier_point_is_reported_rather_than_dropped():
     curve = frontier_mod.build(
         state, rules, mu, points=9, provided_weights=[0.05, 0.95]
     )
-    assert curve.ok, curve.message
-    assert len(curve.points) == 9, "a failed target was dropped from the list"
-    assert all(p.status is not None for p in curve.points)
-    broken = [p for p in curve.points if not p.ok]
-    assert broken, "the turnover limit should have refused some points"
-    assert any(p.ok for p in curve.points), "it should not have refused all"
-    assert all(p.message for p in broken), "a failure with no reason"
-    assert all("turnover" in p.message for p in broken)
+    assert not curve.ok, "a frontier with an unmeetable limit must refuse"
+    assert curve.points == (), "a refused frontier publishes no points to draw"
+    # The reason names the limit that was breached, not "could not be solved":
+    # these points WERE solved and then failed a check a box cannot carry.
+    assert "turnover" in curve.message, curve.message
+    assert "breach" in curve.message, curve.message
 
 
 # ======================================================= REQUEST_VALIDATION_RED

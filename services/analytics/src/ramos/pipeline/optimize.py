@@ -1003,6 +1003,27 @@ class ContextMismatch(RuntimeError):
     """
 
 
+def run(
+    conn: Any,
+    portfolio_id: str,
+    request: OptimizationRequest,
+    *,
+    version_no: int | None = None,
+    with_lab: bool = False,
+) -> StrategyRun:
+    """Read, then solve. The two halves together, for callers that want both.
+
+    Kept so every existing caller is untouched. A caller that would rather not
+    hold its session open across the arithmetic -- which is every caller
+    rendering a frontier -- uses `prepare` inside its `with session()` and
+    `complete` outside it.
+    """
+    return complete(
+        prepare(conn, portfolio_id, request, version_no=version_no),
+        with_lab=with_lab,
+    )
+
+
 def _rebalance(policy: str) -> RebalancePolicy:
     """The portfolio's own convention, or the engine's default when unreadable."""
     try:
@@ -1046,21 +1067,38 @@ def resolved_rate(
     return context.risk_free.mean_annual_rate
 
 
-def run(
+@dataclass(frozen=True, slots=True)
+class PreparedRun:
+    """Everything a strategy run needs from the database, and nothing else.
+
+    **The seam between the reading and the arithmetic.** `build_context` is the
+    only part of a run that touches a connection; everything after it is pure
+    numerics over frozen values. Naming that boundary is what lets a caller
+    close its session before the expensive part starts.
+    """
+
+    context: OptimizationAnalysisContext
+    #: The caller's request, re-scoped to the identity the context resolved.
+    request: OptimizationRequest
+
+
+def prepare(
     conn: Any,
     portfolio_id: str,
     request: OptimizationRequest,
     *,
     version_no: int | None = None,
-    with_lab: bool = False,
-) -> StrategyRun:
-    """Build the analysis once, optimise in it, and measure both sides against it.
+) -> PreparedRun:
+    """Read everything a run needs. **The only half that touches the database.**
 
-    The order matters and is the whole of the function: **one** `build_context`,
-    then a proposal inside it, then a comparison inside the same one. Nothing
-    here reloads a portfolio, rebuilds a risk state, re-resolves a benchmark or
-    re-reads the risk-free curve for a second opinion, because every one of
-    those would be a chance for two halves of the same screen to disagree.
+    `build_context` loads the version, the price history, the benchmark, the
+    risk-free curve and the inflation state, and returns them as frozen
+    values -- `RiskState`, `PortfolioSeries`, `AnalyticsResult` and plain
+    tuples. This application speaks to Postgres through psycopg directly and
+    has no ORM, so there are no lazy relationships on any of it and nothing it
+    carries can reach back for a row later. That is what makes `complete`
+    safe to run with the connection already closed, and it is a property of
+    the context type rather than a promise about call order.
     """
     context = build_context(
         conn,
@@ -1070,11 +1108,41 @@ def run(
         as_of=request.as_of,
         expected=request.expected,
     )
-    scoped = dataclasses.replace(
-        request,
-        portfolio_id=context.identity.portfolio_id,
-        version_no=context.identity.version_no,
+    return PreparedRun(
+        context=context,
+        request=dataclasses.replace(
+            request,
+            portfolio_id=context.identity.portfolio_id,
+            version_no=context.identity.version_no,
+        ),
     )
+
+
+def complete(
+    prepared: PreparedRun,
+    *,
+    with_lab: bool = False,
+    with_frontier: bool = True,
+) -> StrategyRun:
+    """Optimise inside the prepared analysis, and measure both sides in it.
+
+    **Pure.** No connection, no reads, no clock: one `OptimizationAnalysisContext`
+    in and one `StrategyRun` out. Which is the point -- a hundred-portfolio
+    frontier is tens of seconds of arithmetic, and holding a tenant-scoped
+    transaction open for the whole of it pins a connection on a deployment
+    that runs two workers and has no worker queue.
+
+    Everything the run guarantees is unchanged by the split: one context, one
+    proposal in it, one comparison in the same one, and the same identity
+    checks against both.
+
+    `with_frontier=False` is for a caller that does not render one. The JSON
+    route returns `proposal.as_dict()`, which has never carried the curve, and
+    was paying for a twenty-one point sweep on every call to throw it away --
+    now more expensive, since a stalled target buys itself a second attempt.
+    A published contract is the last place to spend that.
+    """
+    context, scoped = prepared.context, prepared.request
     proposal = propose_in_context(context, scoped)
 
     stamp = context.context_hash()
@@ -1192,54 +1260,65 @@ def run(
     # were requested and in nothing else. `run` goes on to check the
     # laboratory's curve against the proposal exactly as it checks the plain
     # one, because it is the same object.
-    bench = lab_engine if with_lab else frontier_engine
-    built = bench.build(
-        context.state,
-        scoped.constraints,
-        scoped.expected or context.expected_returns.supplied,
-        risk_free_rate=resolved_rate(context, scoped),
-        provided_weights=provided,
-        proposed_weights=optimized,
-        proposed_label=label,
-        context_hash=stamp,
-        config_hash=proposal.config_hash,
-        # `names` is the laboratory's alone -- the plain sweep draws no asset
-        # table and has nowhere to put one. Passed this way rather than added
-        # to `frontier.build`'s signature, which would be a parameter that
-        # function never reads.
-        **(
-            {"names": {a.ticker: a.name for a in context.assets if a.name}}
-            if with_lab
-            else {}
-        ),
-    )
-    laboratory = built if with_lab else None
-    curve = built.frontier if with_lab else built
-    if curve is None:
-        # `lab.build` always carries the curve it was given, including on a
-        # refusal, so this is unreachable -- and is a refusal rather than an
-        # attribute error on the day it is not, because the checks below read
-        # the curve's identity and a missing one must not read as a match.
-        raise ContextMismatch(
-            "the frontier laboratory returned no curve to check against the "
-            "proposal beside it"
+    # **NOT BUILT WHEN NOTHING WILL READ IT.** The JSON route returns
+    # `proposal.as_dict()`, which has never carried a curve, so the sweep it
+    # was paying for on every call was discarded in full -- and is now dearer,
+    # since a stalled target buys itself a second attempt. A published
+    # contract is the last place to spend that.
+    #
+    # `None` rather than an empty `Frontier`: a reader cannot tell a curve
+    # nobody asked for from one this book does not have.
+    laboratory: lab_engine.FrontierLab | None = None
+    curve: frontier_engine.Frontier | None = None
+    if with_frontier:
+        bench = lab_engine if with_lab else frontier_engine
+        built = bench.build(
+            context.state,
+            scoped.constraints,
+            scoped.expected or context.expected_returns.supplied,
+            risk_free_rate=resolved_rate(context, scoped),
+            provided_weights=provided,
+            proposed_weights=optimized,
+            proposed_label=label,
+            context_hash=stamp,
+            config_hash=proposal.config_hash,
+            # `names` is the laboratory's alone -- the plain sweep draws no asset
+            # table and has nowhere to put one. Passed this way rather than added
+            # to `frontier.build`'s signature, which would be a parameter that
+            # function never reads.
+            **(
+                {"names": {a.ticker: a.name for a in context.assets if a.name}}
+                if with_lab
+                else {}
+            ),
         )
-    # **COMPARED AGAINST WHAT THE CURVE CONSUMED, not against what it was
-    # handed.** The first version compared `curve.context_hash` with the very
-    # variable that had just been passed in as `context_hash`, so it could not
-    # fail -- a check that cannot fail is worse than no check, because it
-    # reads like one. These three are read off the `RiskState` the frontier
-    # actually swept, and off the proposal the ENGINE stamped, so handing the
-    # frontier a different state makes them disagree.
-    if (
-        curve.risk_config_hash != proposal.risk_config_hash
-        or curve.window_start != proposal.window_start
-        or curve.window_end != proposal.window_end
-    ):
-        raise ContextMismatch(
-            "the frontier was computed on a different risk model or window "
-            "from the proposal it is drawn beside"
-        )
+        laboratory = built if with_lab else None
+        curve = built.frontier if with_lab else built
+        if curve is None:
+            # `lab.build` always carries the curve it was given, including on a
+            # refusal, so this is unreachable -- and is a refusal rather than an
+            # attribute error on the day it is not, because the checks below read
+            # the curve's identity and a missing one must not read as a match.
+            raise ContextMismatch(
+                "the frontier laboratory returned no curve to check against the "
+                "proposal beside it"
+            )
+        # **COMPARED AGAINST WHAT THE CURVE CONSUMED, not against what it was
+        # handed.** The first version compared `curve.context_hash` with the very
+        # variable that had just been passed in as `context_hash`, so it could not
+        # fail -- a check that cannot fail is worse than no check, because it
+        # reads like one. These three are read off the `RiskState` the frontier
+        # actually swept, and off the proposal the ENGINE stamped, so handing the
+        # frontier a different state makes them disagree.
+        if (
+            curve.risk_config_hash != proposal.risk_config_hash
+            or curve.window_start != proposal.window_start
+            or curve.window_end != proposal.window_end
+        ):
+            raise ContextMismatch(
+                "the frontier was computed on a different risk model or window "
+                "from the proposal it is drawn beside"
+            )
 
     optimized_by_ticker = (
         dict(zip(context.tickers, optimized)) if optimized is not None else None

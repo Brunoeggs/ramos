@@ -286,6 +286,88 @@ def test_every_requested_target_keeps_its_own_row_and_number():
         assert f'id="fl-p{number}"' in html
 
 
+def test_a_successful_frontier_is_every_one_of_its_portfolios():
+    """**The exact-N invariant.** A frontier is all of its points or none.
+
+    "97 solved, 3 refused" is not a hundred portfolios, and a curve drawn
+    through the 97 carries gaps that nothing on the chart can show -- the
+    Transition Map worst of all, where a missing column is a portfolio that
+    does not exist and the composition either side of it is not continuous
+    across it. So `frontier.build` refuses a curve it could not complete, and
+    `lab.ok` therefore means exactly `lab.solved == lab.requested`.
+    """
+    lab = _lab()
+    assert lab.ok, lab.message
+    assert lab.solved == lab.requested == POINTS
+    assert lab.complete
+    assert all(p.ok for p in lab.points)
+    assert len(lab.solved_columns()) == POINTS
+    # Distinct portfolios, not duplicates padding a count.
+    signatures = {
+        tuple(round(w, 9) for w in point.weights)
+        for _n, point in lab.solved_columns()
+    }
+    assert len(signatures) == POINTS, "a portfolio was repeated to reach the count"
+
+
+def test_the_top_of_the_frontier_is_the_exact_reachable_maximum():
+    """The high-return endpoint is a vertex of the box, and a penalised descent
+    only arrives there as λ goes to infinity -- which is why a hundred-target
+    sweep used to come back with ninety-seven, failing at the one end a reader
+    most wants. `_max_return` answers it exactly, as a fractional knapsack."""
+    _state_, _rules, _expected_, annual, box, vector = _pieces()
+    targets, _low, high = _targets(box, vector, annual)
+    swept = solver.minimum_volatility_sweep(annual, box, vector, targets)
+    top = swept[-1][0]
+    assert top is not None, swept[-1][1]
+    assert abs(solver.expected_of(top.weights, vector) - high) < 1e-9
+    assert abs(high - solver.reachable_return(box, vector)) < 1e-12
+
+
+def test_a_frontier_with_one_unmeetable_point_refuses_as_a_whole():
+    """**The counterexample, induced rather than hoped for.**
+
+    An earlier version of this test ran a fixture that might or might not be
+    solvable and accepted either outcome, so it could not fail: it asserted
+    the invariant on the success branch and something weaker on the other,
+    and a regression would have taken the branch that let it pass.
+
+    A turnover limit measured against the provided book is reachable and
+    deterministic -- points far from the book breach it however well the
+    solver behaves -- so this forces real failures and pins what the frontier
+    does with them. Remove the all-or-nothing rule in `frontier.build` and
+    `curve.ok` becomes True with points still in it, and this fails.
+    """
+    state, _rules, expected, _annual, _box, _vector = _pieces()
+    held = list(state.weights)
+    curve = frontier_engine.build(
+        state,
+        Constraints(max_weight=0.40, long_only=True, turnover_limit=0.02),
+        expected,
+        points=POINTS,
+        provided_weights=held,
+    )
+    assert not curve.ok, "a frontier nobody can reach must not report success"
+    assert curve.points == (), "a refused frontier publishes nothing to draw"
+    assert curve.message
+
+    lab = lab_engine.build(
+        state,
+        Constraints(max_weight=0.40, long_only=True, turnover_limit=0.02),
+        expected,
+        points=POINTS,
+        risk_free_rate=0.02,
+        provided_weights=held,
+    )
+    # The laboratory adopts the curve's refusal rather than inventing a second
+    # explanation, and renders no sections off a frontier that does not exist.
+    assert not lab.ok
+    assert lab.solved == 0
+    assert lab.assets == ()
+    assert lab.correlations == ()
+    assert lab.message == curve.message
+
+
 def test_a_sharpe_ratio_is_absent_without_a_risk_free_rate():
     """Never computed at an assumed zero. An excess return measured against a
     rate nobody supplied is not an excess return."""

@@ -81,11 +81,13 @@ from ramos.risk.matrix import correlation_matrix
 
 #: How many frontier portfolios the laboratory requests.
 #:
-#: A hundred, because that is what the section is called. It is a *request*:
-#: `frontier.build` reports every target it was given, solved or not, and this
-#: module counts the solved ones rather than assuming them. A table headed
-#: "100 Efficient Frontier Portfolios" showing ninety-seven without saying so
-#: is the one outcome this constant must not produce.
+#: A hundred, because that is what the section is called -- and a hundred is
+#: what a successful laboratory contains, not what it asked for.
+#: `frontier.build` refuses a curve it could not complete, so `ok` implies
+#: `solved == requested`. A table headed "100 Efficient Frontier Portfolios"
+#: showing ninety-seven is the outcome this constant must not produce, and the
+#: honest alternative to it is an explicit unavailable state rather than a
+#: partial curve with its gaps annotated.
 LAB_POINTS = 100
 
 #: A correlation diagonal at or below this is a security that never moved.
@@ -189,7 +191,11 @@ class FrontierLab:
 
     @property
     def points(self) -> tuple[frontier_engine.FrontierPoint, ...]:
-        """All hundred requested targets, solved or not, in frontier order."""
+        """The frontier portfolios, in order from lowest risk to highest return.
+
+        All solved: a laboratory that is `ok` could not have been built from a
+        curve with an unsolved target in it.
+        """
         return self.frontier.points if self.frontier is not None else ()
 
     @property
@@ -201,9 +207,10 @@ class FrontierLab:
     def complete(self) -> bool:
         """Did every requested target solve?
 
-        The screen's heading depends on this. `False` is not a failure -- the
-        table still lists all hundred rows with the reason each unsolved one
-        gives -- but it must never be reported as a complete frontier.
+        **Guaranteed true whenever `ok` is**, since `frontier.build` refuses a
+        partial curve outright. Kept as the explicit statement of that
+        invariant rather than as a condition anything branches on: a property
+        that can be read is a property a test can pin.
         """
         return self.solved == self.requested
 
@@ -216,12 +223,11 @@ class FrontierLab:
     ) -> tuple[tuple[int, frontier_engine.FrontierPoint], ...]:
         """`(number, point)` for every requested target, numbered from one.
 
-        **The number belongs to the TARGET, not to the solved subset.** A
-        portfolio that could not be solved keeps its number, so Portfolio #12
-        is the same portfolio in the chart, the hover, the transition map and
-        the table whether or not its neighbours solved. Numbering the solved
-        subset instead would renumber the whole frontier the moment one point
-        failed -- silently, and differently on each render.
+        **The number belongs to the TARGET, not to the position in a list.**
+        Portfolio #12 is the same portfolio in the chart, the hover, the
+        transition map and the table. Numbering a filtered subset instead
+        would renumber the whole frontier the moment the filter changed --
+        silently, and differently on each render.
         """
         return tuple(enumerate(self.points, start=1))
 

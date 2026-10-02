@@ -574,6 +574,11 @@ _UNREACHABLE = (
     "permitted weights"
 )
 
+_NOT_ATTEMPTED = (
+    "not attempted: an earlier portfolio on this frontier could not be solved, "
+    "and a frontier is drawn from all of its points or from none of them"
+)
+
 #: How many false-position steps one target may take.
 #:
 #: Superlinear on a smooth monotone map, so four to six is the usual cost and
@@ -741,6 +746,8 @@ def minimum_volatility_sweep(
     box: Box,
     expected: Sequence[float],
     targets: Sequence[float],
+    *,
+    stop_on_failure: bool = False,
 ) -> list[tuple[Solution | None, str, str]]:
     """`minimum_volatility_at_return` for many targets at once.
 
@@ -749,6 +756,14 @@ def minimum_volatility_sweep(
     rather than being dropped -- the caller reports it at its own position, so
     a gap in a frontier is visible rather than closed over -- and `outcome` is
     `OUTCOME_INFEASIBLE` or `OUTCOME_STALLED`, which are different claims.
+
+    `stop_on_failure` is for a caller that will discard the whole sweep if any
+    one target fails, which `frontier.build` now does: a frontier is all of
+    its points or it is an explicit refusal. Without it the sweep goes on
+    paying for every remaining target -- including a slow `second_attempt`
+    apiece -- to reach a refusal the first failure already decided. The
+    remaining targets still get a row, saying they were not attempted, so the
+    returned list is never shorter than what was asked for.
 
     **This is the same problem and the same answer per target.** Same
     objective, same box, same bisection criterion, same `FRONTIER_TOLERANCE`,
@@ -839,6 +854,24 @@ def minimum_volatility_sweep(
         return all_stalled(
             f"this frontier's calm end could not be solved: {exc}"
         )
+    if not plain.converged:
+        # **THE CAUSE, ONCE, INSTEAD OF A HUNDRED SYMPTOMS.**
+        #
+        # Minimum variance is the frontier's low-risk end and the start of
+        # every bracket below it. When the descent cannot settle on it -- an
+        # ill-conditioned covariance that `risk.matrix.validity` still passes,
+        # a cash sleeve beside equity funds -- no target can be placed
+        # reliably, and the sweep used to discover that one target at a time:
+        # each one reporting "the solver did not settle at this target", each
+        # one then paying for a full fallback bisection that failed for the
+        # same reason. Measured on such a book: 73.8 s to arrive at a refusal
+        # that was knowable in the first second, under a sentence naming a
+        # target rather than the cause.
+        return all_stalled(
+            "the calmest portfolio these constraints allow could not be "
+            "solved, so this frontier has no low-risk end to be measured "
+            "from and no point on it can be placed"
+        )
     highest = max(float(t) for t in targets)
 
     # ------------------------------------------------------------ the ladder
@@ -873,6 +906,65 @@ def minimum_volatility_sweep(
             break
         lam *= SWEEP_LADDER_GROWTH
 
+    # **THE TOP OF THE FRONTIER IS COMPUTED EXACTLY, NOT APPROACHED.**
+    #
+    # This is why a hundred-target sweep used to come back with ninety-seven.
+    # The highest target a frontier is drawn to IS `reachable_return`, and that
+    # is a vertex of the box: `argmax w'mu` subject to the bounds and the
+    # budget. A penalised descent only arrives there as lambda goes to
+    # infinity, so the ladder above walks to `FRONTIER_LAMBDA_MAX` and stops
+    # SHORT of it -- every target in the last sliver is then unbracketed and
+    # refused, at the one end of the curve a reader most wants to see.
+    #
+    # `_max_return` answers it exactly and in one pass: a linear objective over
+    # a box plus one equality is a fractional knapsack, so there is no descent,
+    # no tolerance and no iteration count. It is the genuine constrained
+    # maximum-return portfolio, which is what the top of this curve is defined
+    # to be -- not an extrapolation of one, and not a copy of its neighbour.
+    #
+    # Appended as the ladder's final rung because it is exactly the limit the
+    # rungs below it are converging to, which makes it a valid upper bracket
+    # for every target beneath it.
+    #
+    # One honest limit: where two securities carry the SAME expected return the
+    # maximum-return set is a face rather than a point, and the knapsack
+    # returns one member of it. That member still achieves the ceiling and
+    # still satisfies the constraint; it is the least volatile portfolio on the
+    # face only up to the tie. Expected returns come from a float estimator, so
+    # an exact tie is a contrivance rather than a case -- and the cost of one
+    # is confined to this single endpoint.
+    corner = _max_return(box, expected)
+    corner_return = measure(corner)
+    # **A TIE AT THE TOP MAKES THE CORNER AMBIGUOUS, SO IT IS NOT OFFERED.**
+    #
+    # The knapsack spends what is left of the budget on the highest expected
+    # return still below its cap. Where two securities share that return the
+    # maximum-return set is a FACE rather than a point, the greedy pick is an
+    # arbitrary member of it chosen by sort order, and it can be materially
+    # more volatile than the least volatile portfolio on the same face. It
+    # would pass every check this module makes -- the excess is zero and the
+    # record says converged -- and be drawn as an efficient point.
+    #
+    # So where the margin is tied, no corner is appended: the ladder is left
+    # to reach the ceiling on its own, and a target it cannot reach is refused
+    # rather than answered with a plausible wrong portfolio. Turning a silent
+    # wrong answer back into a visible refusal is the whole trade.
+    margins = sorted(
+        (float(expected[i]) for i in range(len(box.lower))), reverse=True
+    )
+    tied_at_the_top = any(
+        abs(a - b) <= FRONTIER_TOLERANCE for a, b in zip(margins, margins[1:])
+    )
+    top_lam = max(FRONTIER_LAMBDA_MAX, (ladder[-1][0] or SWEEP_LADDER_START) * 2.0)
+    if corner_return >= ladder[-1][1] and not tied_at_the_top:
+        ladder.append(
+            (
+                top_lam,
+                corner_return,
+                Solution(tuple(corner), 0, True, -corner_return),
+            )
+        )
+
     # **Scaled to the frontier being drawn, and never below the shipped one.**
     # A millionth of the span between the calmest and the richest portfolio:
     # on a ten-point span that is 1e-7 in expected return, two orders of
@@ -888,23 +980,10 @@ def minimum_volatility_sweep(
             # same object, not a near-identical re-solve. The identity
             # `minimum_volatility_at_return` documents, preserved here.
             #
-            # **Unless minimum variance did not converge.** It is checked here
-            # rather than assumed: every other path in this function refuses an
-            # unconverged descent, and this one was handing one straight back
-            # as the answer for every target the constraint does not bind. On
-            # an ill-conditioned book -- a cash sleeve beside equity funds, the
-            # shape that exposed this -- `minimum_variance` hits its iteration
-            # ceiling, and the calm end of the frontier was then a row of
-            # portfolios that are not the minimum-variance portfolio, each
-            # reported as solved.
-            if not plain.converged:
-                return (
-                    None,
-                    "the minimum-variance portfolio these constraints allow "
-                    "could not be solved, so the calm end of this frontier "
-                    "cannot be placed",
-                    OUTCOME_STALLED,
-                )
+            # `plain.converged` is not re-checked here: the sweep returns
+            # before any target is attempted when it is false, so by this line
+            # it is guaranteed. Checking it per target is what produced a
+            # hundred symptoms of one cause.
             return plain, "", ""
         if ceiling < target - FRONTIER_TOLERANCE:
             return (
@@ -1080,10 +1159,86 @@ def minimum_volatility_sweep(
             )
         return answer, "", ""
 
+    def second_attempt(target: float) -> tuple[Solution | None, str, str]:
+        """The shipped per-target solver, for a target the fast path gave up on.
+
+        **Slow and reliable, and it only ever runs for the few that failed.**
+        `minimum_volatility_at_return` brackets lambda from scratch and
+        bisects it sixty-four times -- which is precisely the cost this sweep
+        exists to avoid paying a hundred times over, and precisely what is
+        worth paying once or twice. It is also the function this sweep is
+        measured against, so a target it can solve and the sweep cannot is a
+        shortcoming of the fast path rather than a fact about the portfolio.
+
+        Its answer is held to the same two conditions as any other: converged,
+        and not overshooting its target by more than `tolerance`.
+        """
+        try:
+            answer = minimum_volatility_at_return(
+                covariance, box, expected, target
+            )
+        except Infeasible as exc:
+            # **STALLED, not INFEASIBLE, and the difference is not pedantic.**
+            #
+            # `solve_one` has already compared this target against `ceiling`,
+            # so by the time the slow path runs the target IS reachable.
+            # `_bisect` raises `Infeasible` when it cannot bracket within
+            # lambda <= FRONTIER_LAMBDA_MAX -- its own comment says that means
+            # "the target is reachable only in a corner the descent cannot
+            # hold", which is a limit of the search, not a fact about the
+            # constraints. Passing that through as INFEASIBLE put the sentence
+            # "no portfolio on this frontier reaches the requested level" on
+            # screen about a level the solver had just shown is reachable, and
+            # `frontier.build` preferred that false reason over every true one
+            # beside it.
+            return (
+                None,
+                f"the search could not bracket this target: {exc}",
+                OUTCOME_STALLED,
+            )
+        except (ValueError, ZeroDivisionError, OverflowError) as exc:
+            return None, str(exc), OUTCOME_STALLED
+        if not answer.converged:
+            return (
+                None,
+                "the solver did not settle at this target",
+                OUTCOME_STALLED,
+            )
+        excess = measure(answer.weights) - target
+        if excess < -FRONTIER_TOLERANCE:
+            return None, _UNREACHABLE, OUTCOME_INFEASIBLE
+        if excess > tolerance:
+            return (
+                None,
+                "the search did not settle onto this target: the best "
+                f"portfolio it found returns {excess * 100.0:.3g} percentage "
+                "points more than was asked for, so it is not the least "
+                "volatile one at this level",
+                OUTCOME_STALLED,
+            )
+        return answer, "", ""
+
     # ------------------------------------------------------------ the targets
     for raw in targets:
         try:
-            out.append(solve_one(float(raw)))
+            target = float(raw)
+            answer = solve_one(target)
+            if answer[0] is None and answer[2] != OUTCOME_INFEASIBLE:
+                # A STALL earns a second attempt; a genuinely unreachable
+                # target does not, because the slow path would refuse it for
+                # the same reason and a second helping of the same answer is
+                # just time.
+                answer = second_attempt(target)
+            out.append(answer)
+            if answer[0] is None and stop_on_failure:
+                # The caller discards the whole curve on any failure, so every
+                # target after this one is work whose result is already known
+                # to be thrown away.
+                out.extend(
+                    (None, _NOT_ATTEMPTED, OUTCOME_STALLED)
+                    for _ in range(len(targets) - len(out))
+                )
+                return out
         except (ValueError, ZeroDivisionError, OverflowError) as exc:
             # **ONE BAD TARGET COSTS ONE POINT.** The sweep used to sit inside
             # a single `except` one layer up in `frontier.build`, so a single

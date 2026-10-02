@@ -369,13 +369,14 @@ def frontier_figure(lab: FrontierLab, *, window_text: str = "") -> str:
             "below.</p>",
             icon_name="info",
         )
-    # The count is the SOLVED count, never the requested one. "The hundred"
-    # under a curve drawn from ninety-seven is exactly the quiet overstatement
-    # this section exists to avoid.
+    # The count is read off the result, not written into the sentence. It is
+    # now guaranteed equal to `lab.requested` -- `frontier.build` refuses a
+    # curve it could not complete rather than returning a partial one -- but a
+    # figure quoted from the object cannot drift from it if that ever changes.
     hint = (
-        f"The curve is the {lab.solved} constrained efficient "
-        f"portfolio{'' if lab.solved == 1 else 's'} of the {lab.requested} "
-        "requested that could be solved. Each dot "
+        f"The curve is {lab.solved} constrained efficient "
+        f"portfolio{'' if lab.solved == 1 else 's'}, solved from the "
+        "lowest-risk end to the highest-return end. Each dot "
         "is one security at its own expected return and volatility — a "
         "single holding is not an efficient portfolio, and is plotted where "
         "it actually lies. Provided and Optimized are plotted where they "
@@ -509,13 +510,16 @@ def transition_map(lab: FrontierLab) -> str:
 def portfolios_table(lab: FrontierLab) -> str:
     """One row per REQUESTED target, with that portfolio's own weights.
 
-    **Every requested target gets a row, solved or not.** A table headed
-    "100 Efficient Frontier Portfolios" that lists the ninety-seven that
-    worked is the quietest way to overstate a frontier; one that lists all
-    hundred, with the three saying why they failed, states exactly what was
-    computed. The numbering is the target's, so a gap is locatable and
-    Portfolio #12 means the same thing here, on the chart, in a tooltip and in
-    the transition map.
+    **Every row is a portfolio that was solved.** A table headed "100
+    Efficient Frontier Portfolios" listing ninety-seven real ones and three
+    refusals is still not a hundred portfolios, so `frontier.build` now
+    refuses a curve it could not complete and this table only ever renders a
+    complete one. The unsolved branch below is kept as a guard rather than as
+    a state a reader can reach: if the invariant above it ever stops holding,
+    a row saying why beats a table that is quietly short.
+
+    The numbering runs with the targets, so Portfolio #12 means the same thing
+    here, on the chart, in a tooltip and in the transition map.
 
     Explicit per-security weight columns rather than an expandable row: the
     frontier universe is a portfolio's own holdings, so the table is wide
@@ -604,8 +608,9 @@ def portfolios_table(lab: FrontierLab) -> str:
             + "</td></tr>"
         )
     caption = (
-        f"{lab.solved} of {lab.requested} requested frontier portfolios were "
-        "solved. Every requested target has a row here, at its own number"
+        f"{lab.solved} solved efficient frontier portfolios, numbered from "
+        "the lowest-risk end to the highest-return end. Every row is a "
+        "portfolio that was actually solved"
     )
     # **THE ELEMENT THAT SCROLLS IS THE ONE THAT IS FOCUSABLE.**
     #

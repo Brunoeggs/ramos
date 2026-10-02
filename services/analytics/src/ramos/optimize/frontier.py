@@ -376,7 +376,15 @@ def build(
     # pathological point costs one point -- wrapping the lot would mean a
     # single bad target removed the entire curve, which is a far larger claim
     # than a gap in it.
-    answers = solver.minimum_volatility_sweep(covariance, box, vector, targets)
+    answers = solver.minimum_volatility_sweep(
+        covariance,
+        box,
+        vector,
+        targets,
+        # This function discards the whole curve if any single target fails,
+        # so there is nothing to be gained by solving the ones after it.
+        stop_on_failure=True,
+    )
 
     built: list[FrontierPoint] = []
     for target, (answer, refusal, outcome) in zip(targets, answers):
@@ -448,7 +456,14 @@ def build(
                 FrontierPoint(
                     target=target,
                     status=OptimizationStatus.INFEASIBLE,
-                    message=broken,
+                    # Worded so the refusal above reads truthfully. This point
+                    # WAS solved; what it failed is a limit a box cannot carry
+                    # -- a leverage ceiling bounds a sum of magnitudes, and a
+                    # turnover limit is measured against the book you hold --
+                    # so calling it unsolved would be a false reason attached
+                    # to a real portfolio.
+                    message=f"it breaches a limit this frontier was drawn "
+                    f"under: {broken.rstrip('. ')}",
                 )
             )
             continue
@@ -463,26 +478,93 @@ def build(
             )
         )
 
-    if not any(p.ok for p in built):
+    # ========================================================================
+    # **A FRONTIER IS ALL OF ITS POINTS, OR IT IS NOT A FRONTIER.**
+    #
+    # This replaces reporting "97 solved, 3 refused" under a heading promising
+    # a hundred. A curve with holes in it is not the constrained efficient
+    # frontier; it is most of one, and a reader cannot tell which part is
+    # missing or whether the shape they are reading across a gap is real. The
+    # Transition Map makes that worse rather than better -- a missing column
+    # is a portfolio that does not exist, and the composition either side of
+    # it is not continuous across it.
+    #
+    # So the whole figure refuses, with the count and the reason, and the
+    # reader gets an explicit unavailable state instead of a partial one
+    # wearing a complete one's name. Nothing is interpolated, substituted,
+    # duplicated or relaxed to reach the count.
+    #
+    # It applies to the twenty-one-point curve beside a proposal as well as to
+    # the hundred-point laboratory. The argument does not depend on the number.
+    unsolved = [p for p in built if not p.ok]
+    if unsolved:
+        # **THE FIRST ONE THAT FAILED, not the first of a preferred kind.**
+        #
+        # Preferring an INFEASIBLE point put the most alarming available
+        # sentence on screen whichever point actually stopped the sweep -- and
+        # since a stall could be mislabelled as infeasibility one layer down,
+        # that was a false reason outranking a true one. The sweep stops at
+        # the first failure, so the first unsolved point IS the cause.
+        first = unsolved[0]
+        # Messages here are sentences from several places and some already end
+        # in a full stop. Embedding one mid-sentence gave "because The solver
+        # did not settle at this target.. A curve drawn...".
+        why = (first.message or "the solver gave no reason").rstrip(". ")
+        why = why[:1].lower() + why[1:] if why else why
+        if len(unsolved) == len(built):
+            # Nothing solved at all, so there is no "rest" to describe and no
+            # target worth singling out: one cause, stated once.
+            message = f"This frontier could not be built: {why}."
+        else:
+            message = (
+                f"This frontier could not be completed: {len(unsolved)} of "
+                f"the {len(built)} portfolios it is drawn from could not be "
+                f"solved, the first at a target of {first.target:.2%} because "
+                f"{why}. A curve drawn from the rest would carry gaps that "
+                "nothing on the chart could show, so none is drawn."
+            )
+        return _refuse(first.status, message, state, **stamp)
+
+
+    if len(built) < requested:
+        # The degenerate frontier: every feasible portfolio carries the same
+        # expected return, so there is one point rather than a curve. Caught
+        # here as well as above because that branch produces a SOLVED point,
+        # and one solved point is not the hundred this was asked for.
         return _refuse(
             OptimizationStatus.SOLVER_FAILED,
-            "No point on this frontier could be solved. An empty chart would "
-            "read as a portfolio with no frontier rather than as a failure.",
+            "The calmest portfolio these constraints allow and the "
+            "highest-returning one carry the same expected return, so this "
+            "frontier is a single position rather than a curve and no range "
+            "of portfolios can be drawn along it. Usually that means every "
+            "allowed portfolio earns the same; it also happens when one "
+            "holding is both the calmest and the richest.",
             state,
             **stamp,
         )
 
-    # **TWO POINTS OR THERE IS NO CURVE**, and saying so beats rendering
-    # nothing. `charts.frontier_chart` needs two to draw a line, so a
-    # single-point frontier used to return an empty string from the renderer
-    # and the section vanished -- a reader could not tell whether they had
-    # missed it, the product lacked it, or this book has none.
-    if len([p for p in built if p.ok]) < 2:
+    # **N POINTS MEANS N DIFFERENT PORTFOLIOS.**
+    #
+    # `SAME_POINT` guards the whole span, not the spacing between targets, so
+    # a span just above it divides into steps finer than the solver's own
+    # tolerance: every target then resolves to the same portfolio, each one
+    # genuinely solved and genuinely counted, and the table shows a hundred
+    # rows of one allocation under a heading promising a range. Counting is
+    # not the same as distinguishing, and a count is what the caller checks.
+    spread = {
+        (
+            round(p.expected_return or 0.0, 10),
+            round(p.volatility or 0.0, 10),
+        )
+        for p in built
+    }
+    if len(spread) < len(built):
         return _refuse(
             OptimizationStatus.SOLVER_FAILED,
-            "Only one point on this frontier could be solved, which is a "
-            "position rather than a curve. Usually it means every allowed "
-            "portfolio carries the same expected return.",
+            f"Only {len(spread)} genuinely different portfolios lie on this "
+            f"frontier, fewer than the {len(built)} it would be drawn from, "
+            "so the range it covers is too narrow to divide that finely. "
+            "Nothing is repeated to make up the count.",
             state,
             **stamp,
         )
