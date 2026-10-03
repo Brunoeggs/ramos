@@ -582,14 +582,47 @@ def line_chart(
         for p in s["points"]
         if isinstance(p.get("i"), int)
     }
+    #
+    # **The iteration variable is `spine_day`, and the name is not a
+    # matter of taste.** It was `d`, this module's alias for
+    # `ramos.api.design`, which is read further down by
+    # `day_labels = _pack([d.day(x) for x in spine_days], ...)`.
+    #
+    # From Python 3.12 a comprehension is inlined into the enclosing
+    # function rather than given a frame of its own, and `symtable` then
+    # reports this target as LOCAL to `line_chart` -- so the one name sat
+    # in both `co_varnames` and `co_names` of a single code object, and
+    # which of the two a read meant was settled by the compiler rather
+    # than by this file.
+    #
+    # **Production, on python3.12, answered 500 from every route through
+    # this renderer with `UnboundLocalError: cannot access local variable
+    # 'd'`** -- seven call sites, Analytics and Strategies among them.
+    # That traceback is the evidence for what 3.12 made of the read; it
+    # was not reproduced here and no 3.12 interpreter was run.
+    #
+    # It could not be. The development interpreter is 3.14, which
+    # compiles the same read as LOAD_GLOBAL and draws the chart
+    # perfectly: a direct render proof PASSES on it with the defect
+    # present. Same shape as the PEP 701 f-string trap recorded further
+    # down this file -- the interpreter in front of us hiding what the
+    # one serving users does -- and the reason the standing check is
+    # static rather than a render: no name may be both a module-level
+    # import and a comprehension target in one function.
     if len(ordinal_of) == len(spine_days):
         lo_ord = min(ordinal_of.values())
         hi_ord = max(ordinal_of.values())
         span_ord = max(hi_ord - lo_ord, 1)
-        position = {d: (ordinal_of[d] - lo_ord) / span_ord for d in spine_days}
+        position = {
+            spine_day: (ordinal_of[spine_day] - lo_ord) / span_ord
+            for spine_day in spine_days
+        }
     else:
         last = max(len(spine_days) - 1, 1)
-        position = {d: i / last for i, d in enumerate(spine_days)}
+        position = {
+            spine_day: i / last
+            for i, spine_day in enumerate(spine_days)
+        }
 
     # --- the pad, now that the ticks and their spelling are both known
     pad_l = _pad_left(
