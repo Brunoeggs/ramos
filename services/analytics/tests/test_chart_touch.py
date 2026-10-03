@@ -68,9 +68,22 @@ function attrNode(tag) {
 }
 
 var DAYS = __DAYS__;
+// The separator the SERVER packs with, substituted from
+// `charts.SERIES_SEP` rather than written out here. A harness that feeds
+// the script a format the server never produces proves nothing about the
+// script, and this one did exactly that while the server used commas.
+var SEP = __SEP__;
+// The plot pads, substituted from `charts.PAD_*`. The stub publishes them
+// on the figure because the SERVER does, and `xFor` below reads them back
+// -- it used to hardcode 62 and 14, which is a third copy of the geometry
+// living in the one file whose job is to catch copies of it disagreeing.
+var PADS = __PADS__;
 
 var svg = attrNode("svg");
-svg.viewBox = { baseVal: { width: 1000, height: 380 } };
+// The real viewBox, substituted like the pads. It said 380 while
+// `charts.HEIGHT` moved to 400, so the stub had stopped mirroring the
+// server in the one dimension the tooltip placement reads.
+svg.viewBox = { baseVal: { width: __W__, height: __H__ } };
 var crossLine = attrNode("line");
 var dot = attrNode("circle");
 var cross = attrNode("g");
@@ -84,10 +97,10 @@ cross.querySelectorAll = function (sel) {
 
 var lineEl = attrNode("polyline");
 lineEl.className = { baseVal: "lc-line q1" };
-lineEl.setAttribute("data-d", DAYS.join(","));
+lineEl.setAttribute("data-d", DAYS.join(SEP));
 lineEl.setAttribute("data-t", DAYS.map(function (_, i) {
   return (i + 1) + ".00%";
-}).join(","));
+}).join(SEP));
 lineEl.setAttribute("data-label", "Portfolio");
 lineEl.setAttribute("data-key", "p");
 lineEl.points = {
@@ -102,8 +115,12 @@ var readout = attrNode("output");
 
 var figure = attrNode("figure");
 figure.setAttribute("data-lc", "");
-figure.setAttribute("data-days", DAYS.join(","));
-figure.setAttribute("data-daylabels", DAYS.join(","));
+figure.setAttribute("data-pad-l", PADS.l);
+figure.setAttribute("data-pad-r", PADS.r);
+figure.setAttribute("data-pad-t", PADS.t);
+figure.setAttribute("data-pad-b", PADS.b);
+figure.setAttribute("data-days", DAYS.join(SEP));
+figure.setAttribute("data-daylabels", DAYS.join(SEP));
 figure.querySelector = function (sel) {
   return ({
     ".lc-svg": svg, ".lc-cross": cross, ".lc-tip": tip,
@@ -173,10 +190,13 @@ function state() {
     wired: Object.keys(svg.listeners).sort()
   };
 }
-// x position for an index, mirroring the script's own scale.
+// x position for an index, mirroring the script's own scale -- off the
+// published pads, so this cannot drift from the server the way a literal
+// 62 did. The stub publishes no `data-pos`, so the script takes its evenly
+// spaced branch and this is the same arithmetic.
 function xFor(i) {
   var n = Math.max(DAYS.length - 1, 1);
-  return 62 + (i / n) * (1000 - 62 - 14);
+  return PADS.l + (i / n) * (1000 - PADS.l - PADS.r);
 }
 function clientXFor(i) { return xFor(i); }
 
@@ -198,6 +218,13 @@ def _run(script: str, days: list[str]) -> dict:
     """
     program = (
         STUB.replace("__DAYS__", json.dumps(days))
+        .replace("__SEP__", json.dumps(charts.SERIES_SEP))
+        .replace("__W__", json.dumps(charts.WIDTH))
+        .replace("__H__", json.dumps(charts.HEIGHT))
+        .replace("__PADS__", json.dumps({
+            "l": charts.PAD_L, "r": charts.PAD_R,
+            "t": charts.PAD_T, "b": charts.PAD_B,
+        }))
         .replace("__CHART_JS__", _chart_js())
         .replace("__SCRIPT__", script)
     )

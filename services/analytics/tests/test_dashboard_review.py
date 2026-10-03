@@ -104,7 +104,7 @@ def test_the_x_spine_is_the_union_of_every_subjects_days() -> None:
     html = charts.line_chart([a, b], id="u", label="x")
 
     # The figure's own day list is the union, in order.
-    days = re.search(r'data-days="([^"]*)"', html).group(1).split(",")
+    days = re.search(r'data-days="([^"]*)"', html).group(1).split(charts.SERIES_SEP)
     assert days == [
         "2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05",
     ], days

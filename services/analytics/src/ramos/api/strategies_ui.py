@@ -533,6 +533,20 @@ def growth_chart(
         label="Portfolio Growth",
         unit="money",
         measure="balance",
+        # **The axis says what the number IS, and it is not a return.**
+        #
+        # This series is `wealth_index(returns, start=start_balance)` -- a
+        # running BALANCE, not a cumulative return and not an index. The
+        # chart shipped with no y title at all, so a reader met a column of
+        # four- and five-figure numbers with nothing anywhere saying whether
+        # they were currency, percent or a multiple. The starting balance is
+        # named because it is a presentation figure rather than either
+        # portfolio's own value, and an axis title is the one place that
+        # distinction survives being screenshotted.
+        #
+        # No currency symbol: `format.money` deliberately emits none, because
+        # this application does not assume a currency.
+        y_title=f"Balance, from a {d.money(start)} start",
         scale="log" if scale == "log" else "linear",
         note=(
             f"Both portfolios are measured from a {d.money(start)} balance "

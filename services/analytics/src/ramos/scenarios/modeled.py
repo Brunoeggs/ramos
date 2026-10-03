@@ -491,6 +491,18 @@ class ModeledStress:
     note: str = ""
     warnings: tuple[str, ...] = ()
 
+    #: Why there is no path to draw, recorded WHERE the path is
+    #: withheld. Empty whenever `path` is populated.
+    #:
+    #: It exists because the screen used to work this out by matching
+    #: `"chart"` or `"path"` against the warning text -- which missed a
+    #: read failure, whose sentence contains neither word, and which a
+    #: book holding UiPath (ticker `PATH`) could satisfy with a coverage
+    #: note. A cause inferred from prose is a cause that can be wrong,
+    #: and an absence stating the wrong reason is worse than one stating
+    #: none: it sends the reader to fix something that is not broken.
+    chart_withheld: str = ""
+
     @property
     def represented_share(self) -> float:
         """How much of the book the impact figure actually speaks for.
@@ -587,6 +599,7 @@ class ModeledStress:
             "status": self.status.value,
             "note": self.note,
             "warnings": list(self.warnings),
+            "chart_withheld": self.chart_withheld,
             #: Said in the payload as well as on the screen, so an API consumer
             #: cannot read these as observed history either.
             "evidence": "modeled",

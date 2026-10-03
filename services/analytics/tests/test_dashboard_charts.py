@@ -252,7 +252,7 @@ def test_no_number_is_formatted_twice(two_lines) -> None:
         "a raw value is on the wire; nothing reads one, and its presence is how a "
         "second formatter gets written"
     )
-    formatted = re.search(r'data-t="([^"]*)"', html).group(1).split(",")
+    formatted = re.search(r'data-t="([^"]*)"', html).group(1).split(charts.SERIES_SEP)
     assert len(formatted) == len(two_lines[0]["points"])
     # Every string is already a rendered percentage, not a bare float.
     assert all("%" in v for v in formatted), formatted[:3]

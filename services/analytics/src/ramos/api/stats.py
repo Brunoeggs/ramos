@@ -1180,6 +1180,7 @@ def _performance_view(stats: Stats, offered: Sequence[Mapping[str, Any]]) -> str
         id="perf-chart",
         label="Cumulative return",
         note="Cumulative return by session, per subject",
+        y_title=charts.CUMULATIVE_RETURN_AXIS,
     )
 
     return _anchor_section(

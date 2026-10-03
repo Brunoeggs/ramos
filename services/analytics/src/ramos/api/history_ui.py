@@ -426,6 +426,7 @@ def drawdown_chart(history: PortfolioHistory) -> str:
         label="Drawdown",
         unit="percent",
         measure="drawdown",
+        y_title=charts.DRAWDOWN_AXIS,
         note=(
             "Depth below the running peak of compounded wealth, measured on "
             "the same sessions for both portfolios. Zero means the portfolio "

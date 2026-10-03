@@ -59,13 +59,109 @@ from ramos.api.design import esc
 #: height follows the width, so the chart is responsive without
 #: `preserveAspectRatio="none"` -- which would stretch every tick label.
 WIDTH = 1000.0
-HEIGHT = 380.0
+HEIGHT = 400.0
 
-#: Room for the axis labels. Left for the y values, bottom for the dates.
-PAD_L = 62.0
+#: Room for the axis labels. Left for the y values, bottom for the dates --
+#: and, since RC16.1.2, for an axis TITLE outside each of those.
+#:
+#: `PAD_L` and `PAD_B` grew by 24u each to make that room. **`chart.js` used
+#: to hardcode all four**, with a comment claiming it read them off the
+#: viewBox when only the width and height came from there -- so this change
+#: would have moved the server's plot and left the crosshair mapping a
+#: pointer to the wrong date, silently, with the line still drawn correctly.
+#: They are published as `data-pad-*` on the figure and read from there now,
+#: so the class of defect is gone rather than this instance of it dodged.
+#: The FLOOR, not the value. `_pad_left` widens it to fit the labels a
+#: particular chart draws; this is what a chart with no y labels at all
+#: would use, and the fallback `chart.js` carries for a page rendered
+#: before the pad was published.
+PAD_L = 86.0
 PAD_R = 14.0
 PAD_T = 14.0
-PAD_B = 34.0
+PAD_B = 58.0
+
+#: Where the rotated y-axis title sits, and how much room it needs to the
+#: right of itself before a tick label may begin.
+Y_TITLE_X = 20.0
+Y_TITLE_ROOM = 30.0
+
+#: The tick-label size the pad is SIZED FOR, in user units, and the advance
+#: of one character at that size.
+#:
+#: **This number lives in two files and nothing type-checks it.** The labels
+#: are drawn by CSS (`.lc-ylab` in `screens.css`), which also raises them at
+#: narrow viewports; Python cannot see any of that. 16u is the largest step
+#: at which an axis TITLE is still drawn -- below 760px `screens.css` hides
+#: `.lc-axis` outright, precisely so the labels may grow into the space the
+#: title would have occupied without landing on top of it.
+#:
+#: 0.62em is a deliberately generous advance for a monospaced face: too wide
+#: costs a little plot width, too narrow puts a label back under the title.
+#: `test_chart_interaction` pins this against the CSS so the two cannot
+#: drift apart silently.
+YLAB_DESIGN_SIZE = 16.0
+MONO_ADVANCE = 0.62
+
+
+def _pad_left(labels: Sequence[str], *, titled: bool, floor: float) -> float:
+    """How much room this chart's own y labels need, plus its title.
+
+    A constant cannot do this. The y labels are `text-anchor="end"` against
+    the pad, so they grow LEFTWARDS -- and how far depends on the unit: a
+    percent axis spells `-20.00%` and a money axis spells `100,000.00`, which
+    is three characters wider before any of it has been rendered. One pad
+    fitted to the first puts the second through the axis title and off the
+    left edge of the drawing.
+    """
+    widest = max((len(text) for text in labels), default=0)
+    room = Y_TITLE_ROOM if titled else 8.0
+    wanted = max(floor, room + widest * MONO_ADVANCE * YLAB_DESIGN_SIZE + 10.0)
+    # **Rounded here, because it is PUBLISHED as an integer.**
+    # `data-pad-l` is written `:.0f` and `chart.js` lays the crosshair out
+    # on that, so an unrounded value used for the drawing puts the line and
+    # the crosshair up to half a user unit apart -- small, invisible, and
+    # exactly the class of disagreement publishing the pad exists to end.
+    # Up, never to nearest: rounding down would hand back less room than
+    # the labels were measured to need.
+    return float(math.ceil(wanted))
+
+#: The delimiter every packed list on a figure is joined with, and it is `|`
+#: rather than `,` because **a comma is a thousands separator**.
+#:
+#: `data-t` carries each point's value already spelled by the house
+#: formatter, and `chart.js` splits it to pair values with days.
+#: `format.money` is `f"{n:,.2f}"`, so a balance of 12,345.67 contributed
+#: TWO tokens where the day list contributed one -- every later value
+#: shifted onto the wrong date, and the tooltip read "12" for a session
+#: worth 12,345.67 while the plotted line, which is a separate attribute,
+#: stayed correct. Measured on a five-point money series: the days paired
+#: with "9", "329.92", "10", "111.22", "12". Reported from production as
+#: alternating whole-number hover values on Portfolio Growth.
+#:
+#: `|` cannot appear in anything `LINE_UNITS` can produce, and `_pack`
+#: refuses rather than trusting that -- a unit added later whose formatter
+#: emits the separator is a defect that must fail at render, not a chart
+#: that silently starts lying again.
+SERIES_SEP = "|"
+
+
+def _pack(parts: Sequence[str], what: str) -> str:
+    """Join one figure's per-point strings for the browser to split apart.
+
+    Raises on a part containing `SERIES_SEP`. This is the guard the comma
+    version did not have: that code assumed no formatted value could contain
+    its own delimiter, which was true of `pct` and `ratio` and false of
+    `money` from the day that unit was added.
+    """
+    for part in parts:
+        if SERIES_SEP in part:
+            raise ValueError(
+                f"{what}: {part!r} contains the series separator "
+                f"{SERIES_SEP!r}, which would silently misalign every later "
+                "point from its day"
+            )
+    return SERIES_SEP.join(parts)
+
 
 #: How many series get a distinct treatment. Beyond this a reader cannot follow
 #: any single line, so the caller is expected to cap before it gets here; a fifth
@@ -77,6 +173,18 @@ MAX_SERIES = 5
 #: is chosen from a fixed ladder so the labels are readable numbers, and that can
 #: land on four or six.
 Y_TICKS = 5
+
+#: The y-axis titles more than one screen needs, declared once.
+#:
+#: Two screens draw a cumulative-return line and two draw a drawdown, and
+#: an axis title is a label a reader uses to decide what a number MEANS --
+#: so two spellings of one quantity is the same defect as two formatters
+#: for one figure. Decided from the SERIES rather than from the section
+#: heading: the Benchmarks overlay sits under a heading that reads
+#: "Growth", and an axis repeating that word would say nothing, while the
+#: thing it has to say is that these are cumulative returns in percent.
+CUMULATIVE_RETURN_AXIS = "Cumulative return (%)"
+DRAWDOWN_AXIS = "Drawdown from prior peak (%)"
 
 #: How a chart spells its values, on the axis and everywhere else.
 #:
@@ -306,6 +414,8 @@ def line_chart(
     unit: str = DEFAULT_UNIT,
     measure: str = "cumulative return",
     scale: str = "linear",
+    y_title: str = "",
+    x_title: str = "Date",
 ) -> str:
     """A large multi-series chart of cumulative return, with axes and a readout.
 
@@ -324,6 +434,30 @@ def line_chart(
     end values, the tooltip and the table all read one formatter, so they cannot
     disagree about what the numbers mean.
 
+    `y_title` and `x_title` are the axis titles, and they must name the
+    quantity AND its unit -- "Cumulative return (%)", not "Return". A chart
+    with no y title was the state this shipped in: every line chart in the
+    product drew a value axis that said nothing about what the numbers were,
+    and a reader's only clue was the `%` on the tick labels, which is
+    equally true of a return, a drawdown and a volatility. `y_title` is
+    defaulted to the EMPTY string rather than to a guess -- no title is true
+    of every caller and a wrong axis title is worse than none, so a caller
+    that says nothing draws nothing.
+
+    **The default is a fixture affordance, not a licence.** Every SCREEN has
+    to pass one, and `test_chart_interaction` enforces that by parsing the
+    call sites under `api/` -- rejecting a missing one AND an empty one, and
+    failing if it finds fewer sites than exist, so a rename cannot make it
+    pass over nothing. Making the parameter required instead was tried and
+    reverted: it costs forty test fixtures an axis title they have no reader
+    for, to catch what the census already catches on the paths that matter.
+
+    `measure` must AGREE with it. The two are read by different people --
+    `y_title` is drawn inside the `aria-hidden` SVG and `measure` is what
+    the figcaption says -- so a chart whose title reads "Drawdown" and
+    whose measure reads "cumulative return" tells two readers two
+    different things. That was live on the Benchmarks drawdown overlay.
+
     `measure` is what the values ARE, in words, for the caption and the table's
     accessible name. It was hardcoded to "cumulative return", which is right for
     three of the four charts in this product and announced the drawdown chart --
@@ -336,6 +470,10 @@ def line_chart(
     if not drawn:
         return ""
     fmt = unit_formatter(unit)
+    # `pad_l` shadows `PAD_L` for the whole of this function on purpose: the
+    # module constant is the floor and this is the value, and a geometry
+    # expression that reached past it to the constant would put the plot and
+    # the axis in different places. It is computed after `ticks`, below.
 
     values = [p["value"] for s in drawn for p in s["points"]]
 
@@ -453,19 +591,25 @@ def line_chart(
         last = max(len(spine_days) - 1, 1)
         position = {d: i / last for i, d in enumerate(spine_days)}
 
+    # --- the pad, now that the ticks and their spelling are both known
+    pad_l = _pad_left(
+        [fmt(t) for t in ticks], titled=bool(y_title), floor=PAD_L
+    )
+    plot_w = WIDTH - pad_l - PAD_R
+
     def x_of(day: str) -> float:
-        return PAD_L + position[day] * plot_w
+        return pad_l + position[day] * plot_w
 
     # --- gridlines and y labels
     grid = "".join(
-        f'<line class="lc-grid" x1="{PAD_L:.1f}" x2="{WIDTH - PAD_R:.1f}" '
+        f'<line class="lc-grid" x1="{pad_l:.1f}" x2="{WIDTH - PAD_R:.1f}" '
         f'y1="{y_of(t):.2f}" y2="{y_of(t):.2f}"'
         + (' data-zero="1"' if abs(t) < 1e-12 else "")
         + "/>"
         for t in ticks
     )
     y_labels = "".join(
-        f'<text class="lc-ylab" x="{PAD_L - 8:.1f}" y="{y_of(t) + 3.5:.2f}" '
+        f'<text class="lc-ylab" x="{pad_l - 8:.1f}" y="{y_of(t) + 3.5:.2f}" '
         f'text-anchor="end">{esc(fmt(t))}</text>'
         for t in ticks
     )
@@ -482,10 +626,36 @@ def line_chart(
         for i, text in _date_ticks(spine_days)
     )
 
+    # --- axis titles
+    #
+    # Drawn inside the SVG beside the ticks they explain, because that is
+    # where a reader looks -- the figcaption below carries the sentence
+    # version and a reader scanning the plot does not read it.
+    #
+    # `aria-hidden` covers the whole `<svg>`, so neither is announced at all.
+    # **The accessible path is the figcaption, not the table headers.** Those
+    # are `Date` and the series labels; what names the quantity is `measure`,
+    # which the figcaption spells and which every caller must therefore keep
+    # consistent with `y_title`. A chart whose title says drawdown and whose
+    # measure says cumulative return tells two readers two different things.
+    titles = ""
+    if y_title:
+        titles += (
+            f'<text class="lc-axis lc-axis-y" transform="translate({Y_TITLE_X:.0f},'
+            f'{PAD_T + plot_h / 2:.1f}) rotate(-90)" text-anchor="middle">'
+            f"{esc(y_title)}</text>"
+        )
+    if x_title:
+        titles += (
+            f'<text class="lc-axis lc-axis-x" x="{pad_l + plot_w / 2:.1f}" '
+            f'y="{HEIGHT - 14:.1f}" text-anchor="middle">{esc(x_title)}</text>'
+        )
+
     # --- the lines
     lines = []
     for index, s in enumerate(drawn):
         points = s["points"]
+        key = str(s["key"])
         coords = " ".join(
             f"{x_of(p['day']):.2f},{y_of(p['value']):.2f}"
             for p in points
@@ -513,8 +683,8 @@ def line_chart(
             f'<polyline class="lc-line {slot(index)}" points="{coords}" '
             f'data-key="{esc(str(s["key"]))}" '
             f'data-label="{esc(str(s["label"]))}" '
-            f'data-d="{",".join(p["day"] for p in points)}" '
-            f'data-t="{",".join(fmt(p["value"]) for p in points)}"/>'
+            f'data-d="{_pack([p["day"] for p in points], key)}" '
+            f'data-t="{_pack([fmt(p["value"]) for p in points], key)}"/>'
         )
 
     # --- the crosshair, empty until something moves it
@@ -532,7 +702,7 @@ def line_chart(
     svg = (
         f'<svg class="lc-svg" viewBox="0 0 {WIDTH:.0f} {HEIGHT:.0f}" '
         f'aria-hidden="true" focusable="false">'
-        f"{grid}{y_labels}{x_labels}"
+        f"{grid}{y_labels}{x_labels}{titles}"
         f'<g class="lc-lines">{"".join(lines)}</g>'
         f"{crosshair}"
         "</svg>"
@@ -540,13 +710,30 @@ def line_chart(
 
     # The spine's days, formatted once by the house formatter, so the readout
     # and the tooltip show the same words the tables do.
-    day_labels = ",".join(d.day(x) for x in spine_days)
+    day_labels = _pack([d.day(x) for x in spine_days], "day labels")
+
+    # **The x positions the server actually used, published for the browser.**
+    #
+    # `position` is ordinal-based whenever every point carries its `i` --
+    # which `pipeline.analytics.chart_indexes` supplies, so the Analytics
+    # growth and drawdown charts use it -- and evenly spaced otherwise.
+    # `chart.js` assumed the even-spacing rule unconditionally, so on an
+    # ordinal chart the crosshair and its dots were placed at a different x
+    # from the line the server drew for that same session, and a pointer
+    # landed on the wrong date. Publishing the positions removes the second
+    # implementation rather than correcting it.
+    positions = _pack(
+        [f"{position[day]:.6f}" for day in spine_days], "positions"
+    )
 
     return (
         f'<figure class="lc" id="{esc(id)}" data-lc '
         f'data-first="{esc(spine_days[0])}" data-last="{esc(spine_days[-1])}" '
-        f'data-days="{esc(",".join(spine_days))}" '
-        f'data-daylabels="{esc(day_labels)}">'
+        f'data-days="{esc(_pack(list(spine_days), "spine"))}" '
+        f'data-daylabels="{esc(day_labels)}" '
+        f'data-pos="{esc(positions)}" '
+        f'data-pad-l="{pad_l:.0f}" data-pad-r="{PAD_R:.0f}" '
+        f'data-pad-t="{PAD_T:.0f}" data-pad-b="{PAD_B:.0f}">'
         + _legend(series, drawn, fmt)
         + '<div class="lc-plot">'
         + svg
@@ -966,7 +1153,7 @@ def donut_chart(
 #: return, which on a real book spans from a loss to several hundred percent.
 SCATTER_W = 1000.0
 SCATTER_H = 560.0
-SC_PAD_L = 78.0
+SC_PAD_L = 96.0
 SC_PAD_R = 26.0
 SC_PAD_T = 20.0
 SC_PAD_B = 62.0
@@ -1725,10 +1912,11 @@ def frontier_chart(
         + "".join(vertices)
         + glyphs
         + f'<text class="sc-axis sc-axis-x" x="{SCATTER_W / 2:.0f}" '
-        f'y="{SCATTER_H - 12:.0f}" text-anchor="middle">Volatility (annual)</text>'
+        f'y="{SCATTER_H - 12:.0f}" text-anchor="middle">'
+        "Annualized volatility (%)</text>"
         + f'<text class="sc-axis sc-axis-y" transform="translate(16,'
         f'{SCATTER_H / 2:.0f}) rotate(-90)" text-anchor="middle">'
-        "Expected return (annual)</text>"
+        "Expected annual return (%)</text>"
         "</svg>"
     )
 
@@ -1904,7 +2092,7 @@ def frontier_chart(
 #: reads left to right and does not need vertical room for a cumulative range.
 BAR_W = 1000.0
 BAR_H = 360.0
-BR_PAD_L = 72.0
+BR_PAD_L = 86.0
 BR_PAD_R = 18.0
 BR_PAD_T = 16.0
 BR_PAD_B = 68.0
@@ -1928,6 +2116,8 @@ def grouped_bar_chart(
     unit: str = DEFAULT_UNIT,
     id: str = "bars",
     note: str = "",
+    y_title: str = "",
+    x_title: str = "",
 ) -> str:
     """Bars grouped by category, with an absence that is not a zero.
 
@@ -2081,7 +2271,24 @@ def grouped_bar_chart(
         f'x2="{BR_PAD_L + plot_w:.1f}" y2="{zero_y:.2f}"></line>'
         f'<g class="br-bars">{"".join(bars)}</g>'
         f'<g class="br-xlabs">{"".join(labels)}</g>'
-        "</svg>"
+        # The axis titles, on the same terms as the line chart's: inside the
+        # `aria-hidden` SVG, with the table below as the accessible reading.
+        # Its first column header is `Asset`, which is the same thing the x
+        # title calls `Security` -- recorded rather than silently different.
+        + (
+            f'<text class="lc-axis lc-axis-y" transform="translate(20,'
+            f'{BR_PAD_T + plot_h / 2:.1f}) rotate(-90)" text-anchor="middle">'
+            f"{esc(y_title)}</text>"
+            if y_title
+            else ""
+        )
+        + (
+            f'<text class="lc-axis lc-axis-x" x="{BR_PAD_L + plot_w / 2:.1f}" '
+            f'y="{BAR_H - 10:.1f}" text-anchor="middle">{esc(x_title)}</text>'
+            if x_title
+            else ""
+        )
+        + "</svg>"
         f'<div class="lc-legend br-legend" aria-hidden="true">{legend}</div>'
         + (f'<p class="hint">{esc(note)}</p>' if note else "")
         + d.table(head, body, caption=caption or title)

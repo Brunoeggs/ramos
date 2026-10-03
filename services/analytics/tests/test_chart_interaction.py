@@ -209,9 +209,9 @@ def test_every_point_carries_its_own_day_and_a_formatted_value():
                              id="c", label="Growth")
     days = re.search(r'class="lc-line[^"]*"[^>]*data-d="([^"]*)"', html).group(1)
     text = re.search(r'data-t="([^"]*)"', html).group(1)
-    assert days.split(",") == [p["day"] for p in points]
-    assert len(text.split(",")) == len(points)
-    assert all(v.endswith("%") for v in text.split(","))
+    assert days.split(charts.SERIES_SEP) == [p["day"] for p in points]
+    assert len(text.split(charts.SERIES_SEP)) == len(points)
+    assert all(v.endswith("%") for v in text.split(charts.SERIES_SEP))
 
 
 def test_the_spine_is_every_session_any_subject_holds():
@@ -224,7 +224,7 @@ def test_the_spine_is_every_session_any_subject_holds():
          {"key": "b", "label": "B", "points": b}],
         id="c", label="x",
     )
-    spine = re.search(r'data-days="([^"]*)"', html).group(1).split(",")
+    spine = re.search(r'data-days="([^"]*)"', html).group(1).split(charts.SERIES_SEP)
     assert spine == sorted(spine)
     assert len(spine) == 20
     assert a[7]["day"] in spine
@@ -240,7 +240,7 @@ def test_a_subject_with_no_session_on_a_date_is_absent_not_interpolated():
         id="c", label="x",
     )
     assert "this subject has no session on this date" in html
-    days_b = re.findall(r'data-d="([^"]*)"', html)[1].split(",")
+    days_b = re.findall(r'data-d="([^"]*)"', html)[1].split(charts.SERIES_SEP)
     assert a[5]["day"] not in days_b
 
 
@@ -259,8 +259,8 @@ def test_the_chart_carries_the_whole_interaction_contract():
 def test_the_day_labels_are_formatted_by_the_server():
     """So the browser never parses a date and cannot shift one by a timezone."""
     html = charts.line_chart([_series()], id="c", label="x")
-    labels = re.search(r'data-daylabels="([^"]*)"', html).group(1).split(",")
-    days = re.search(r'data-days="([^"]*)"', html).group(1).split(",")
+    labels = re.search(r'data-daylabels="([^"]*)"', html).group(1).split(charts.SERIES_SEP)
+    days = re.search(r'data-days="([^"]*)"', html).group(1).split(charts.SERIES_SEP)
     assert len(labels) == len(days)
     assert labels[0] == days[0], "this project renders a day as ISO"
 
@@ -486,7 +486,7 @@ def test_changing_the_timeframe_changes_the_observations(client, portfolio_id):
         pytest.skip("this model has no drawable series")
 
     def spine(html):
-        return re.search(r'data-days="([^"]*)"', html).group(1).split(",")
+        return re.search(r'data-days="([^"]*)"', html).group(1).split(charts.SERIES_SEP)
 
     wide_days, narrow_days = spine(wide), spine(narrow)
 
@@ -521,14 +521,14 @@ def test_changing_the_timeframe_cannot_leave_a_stale_tooltip(client, portfolio_i
     narrow = _analytics(client, portfolio_id, "3m")
     if "data-days" not in narrow:
         pytest.skip("this model has no drawable series")
-    spine = re.search(r'data-days="([^"]*)"', narrow).group(1).split(",")
+    spine = re.search(r'data-days="([^"]*)"', narrow).group(1).split(charts.SERIES_SEP)
     for line_days, line_text in zip(
         re.findall(r'data-d="([^"]*)"', narrow),
         re.findall(r'data-t="([^"]*)"', narrow),
     ):
-        days = line_days.split(",")
+        days = line_days.split(charts.SERIES_SEP)
         assert set(days) <= set(spine), "a line carries a day outside the window"
-        assert len(days) == len(line_text.split(","))
+        assert len(days) == len(line_text.split(charts.SERIES_SEP))
 
 
 def test_the_analytics_charts_state_their_window(client, portfolio_id):
@@ -549,11 +549,11 @@ def test_the_benchmark_chart_reads_every_subject_at_one_session(
     ).text
     if "data-lc" not in html:
         pytest.skip("not comparable")
-    spine = re.search(r'data-days="([^"]*)"', html).group(1).split(",")
+    spine = re.search(r'data-days="([^"]*)"', html).group(1).split(charts.SERIES_SEP)
     lines = re.findall(r'data-d="([^"]*)"', html)
     assert len(lines) >= 2, "fewer than two subjects drawn"
     for days in lines:
-        assert days.split(",") == spine, (
+        assert days.split(charts.SERIES_SEP) == spine, (
             "a subject is charted on a different calendar from the spine"
         )
 
@@ -583,31 +583,322 @@ def test_both_screens_work_with_scripting_off(client, portfolio_id):
 # ============================================================ the JS contract
 
 
-def test_the_python_pads_and_the_js_pads_agree():
-    """THE THREE-FILE CONTRACT'S SHARPEST EDGE.
+def test_the_pads_are_published_rather_than_hardcoded():
+    """THE THREE-FILE CONTRACT'S SHARPEST EDGE, closed structurally.
 
-    `chart.js` hardcodes the four plot pads despite a comment claiming they are
-    read off the viewBox -- only the width and height are. If `PAD_L` moves in
-    Python and not in the script, the crosshair maps a pointer position to the
-    wrong date, silently, with the line still drawn correctly.
+    `chart.js` used to hardcode the four plot pads, so `PAD_L` moving in Python
+    and not in the script mapped a pointer to the wrong date -- silently, with
+    the line still drawn correctly. RC16.1.2 moves `PAD_L` and `PAD_B` to make
+    room for axis titles, which is exactly the change that would have done it.
+
+    The figure publishes the pads now and the script reads them. Two
+    assertions, because both halves have to hold: the server has to SEND them,
+    and the script has to READ them rather than keeping its own copy.
     """
-    source = _js_code("chart.js")
-    found = dict(
-        re.findall(r"var pad([LRTB]) = (\d+)", source)
-        or re.findall(r"pad([LRTB]) = (\d+)", source)
+    html = charts.line_chart(
+        [{"key": "p", "label": "P", "points": [
+            {"day": "2026-01-02", "value": 0.01},
+            {"day": "2026-01-05", "value": 0.02},
+        ]}],
+        id="c", label="x", y_title="Cumulative return (%)",
     )
-    assert found, "the pads are no longer declared where this test can read them"
-    expected = {
-        "L": charts.PAD_L,
-        "R": charts.PAD_R,
-        "T": charts.PAD_T,
-        "B": charts.PAD_B,
-    }
-    for side, value in found.items():
-        assert float(value) == expected[side], (
-            f"chart.js pad{side}={value} but charts.PAD_{side}={expected[side]}; "
-            "the crosshair would resolve to the wrong date"
+    for side, value in (
+        ("r", charts.PAD_R), ("t", charts.PAD_T), ("b", charts.PAD_B),
+    ):
+        assert f'data-pad-{side}="{value:.0f}"' in html, (
+            f"the figure does not publish PAD_{side.upper()}; chart.js would "
+            "fall back to a constant that can drift"
         )
+    # The LEFT pad is no longer a constant -- `_pad_left` widens it to fit the
+    # labels this chart draws -- so what is pinned is that the published value
+    # is the one the drawing used, not a number written down twice.
+    published = float(re.search(r'data-pad-l="([^"]*)"', html).group(1))
+    assert published >= charts.PAD_L
+    first_x = float(
+        re.findall(r'class="lc-line[^"]*" points="([^"]*)"', html)[0]
+        .split()[0].split(",")[0]
+    )
+    assert abs(first_x - published) < 0.01, (
+        f"the first session is drawn at x={first_x} but the figure says the "
+        f"plot starts at {published}; chart.js would place the crosshair at the "
+        "second of those"
+    )
+
+    source = _js_code("chart.js")
+    for side in "lrtb":
+        assert f'getAttribute("data-pad-{side}")' in source, (
+            f"chart.js does not read data-pad-{side} from the figure"
+        )
+
+    # **The fallbacks are the PRE-RELEASE values, and that is deliberate.**
+    # A figure carrying no `data-pad-*` is markup rendered before this release,
+    # and that markup was drawn with 62/14/14/34. Today's numbers would be
+    # confidently wrong for the one case the fallback exists to serve. Pinned
+    # here because it reads like a mistake and is not.
+    fallbacks = dict(
+        re.findall(r'getAttribute\("data-pad-([lrtb])"\), (\d+)\)', source)
+    )
+    assert fallbacks == {"l": "62", "r": "14", "t": "14", "b": "34"}, fallbacks
+
+
+def test_the_crosshair_reads_the_x_positions_the_server_published():
+    """And it must, because drawn position is not position in time.
+
+    `chart_indexes` keeps each bucket's extremes, so two adjacent drawn points
+    can be one session apart or twenty. The server already lays the axis out on
+    each point's true session ordinal; `chart.js` assumed even spacing, so on a
+    thinned chart the crosshair and its dots sat at a different x from the line
+    they were meant to be on.
+
+    Measured on a 1,440-session fixture before the fix: 1.875 user units out.
+    """
+    n = 1200
+    days = tuple(date(2020, 1, 2) + timedelta(days=i) for i in range(n))
+    values = [0.001 * i + (0.4 if 500 < i < 560 and i % 2 else 0.0) for i in range(n)]
+    points = _points_at(days, values, chart_indexes([values], n, points=120))
+    html = charts.line_chart(
+        [{"key": "p", "label": "P", "points": points}],
+        id="c", label="x", y_title="Cumulative return (%)",
+    )
+
+    pos = [
+        float(v)
+        for v in re.search(r'data-pos="([^"]*)"', html).group(1).split(
+            charts.SERIES_SEP
+        )
+    ]
+    spine = re.search(r'data-days="([^"]*)"', html).group(1).split(charts.SERIES_SEP)
+    assert len(pos) == len(spine) == len(points)
+
+    pad_l = float(re.search(r'data-pad-l="([^"]*)"', html).group(1))
+    pad_r = float(re.search(r'data-pad-r="([^"]*)"', html).group(1))
+    plot = charts.WIDTH - pad_l - pad_r
+
+    coords = re.findall(r'class="lc-line[^"]*" points="([^"]*)"', html)[0].split()
+    drawn = [float(pair.split(",")[0]) for pair in coords]
+
+    # Two published precisions, so two rounding terms: the coordinates are
+    # `:.2f` and the fractions `:.6f`.
+    tol = 0.005 + 0.5e-6 * plot
+    mine = [pad_l + f * plot for f in pos]
+    assert max(abs(a - b) for a, b in zip(mine, drawn)) <= tol
+
+    # And the rule it replaces really does disagree here, or this proves nothing.
+    last = max(len(spine) - 1, 1)
+    even = [pad_l + (i / last) * plot for i in range(len(spine))]
+    assert max(abs(a - b) for a, b in zip(even, drawn)) > tol, (
+        "the fixture is evenly spaced, so it cannot tell the two rules apart"
+    )
+
+    source = _js_code("chart.js")
+    assert 'getAttribute("data-pos")' in source, (
+        "chart.js does not read the published positions"
+    )
+
+
+def test_the_axis_title_never_sits_on_top_of_the_tick_labels():
+    """WHAT REVIEW FOUND, measured rather than argued.
+
+    The y labels are `text-anchor="end"` against the left pad, so they grow
+    LEFTWARDS, and how far depends on the unit: a percent axis spells
+    `-20.00%` and a money axis spells `100,000.00`. At the fixed pad this
+    shipped with, the money labels began at x=0.0 -- straight through the
+    rotated title's glyph band and off the edge of the drawing -- and even the
+    percent labels began at x=23.4, inside it.
+
+    Checked at `YLAB_DESIGN_SIZE`, which is the largest step at which a title
+    is still drawn; `screens.css` hides `.lc-axis` below that, which the CSS
+    test below pins.
+    """
+    band = charts.Y_TITLE_X + 4.0        # the title's own right-hand edge
+    for unit, values in (
+        ("percent", [-0.2, 0.0, 0.2, 0.56]),
+        ("money", [9000.0, 100000.0, 135000.0]),
+        ("ratio", [0.5, 1.0, 1.5]),
+    ):
+        html = charts.line_chart(
+            [{"key": "a", "label": "P", "points": [
+                {"day": f"2026-01-{i + 1:02d}", "value": v}
+                for i, v in enumerate(values)]}],
+            id="t", label="x", unit=unit,
+            y_title="Drawdown from prior peak (%)",
+        )
+        pad = float(re.search(r'data-pad-l="([^"]*)"', html).group(1))
+        labels = re.findall(r'class="lc-ylab"[^>]*>([^<]*)<', html)
+        assert labels
+        widest = max(len(text) for text in labels)
+        starts = (pad - 8.0) - widest * charts.MONO_ADVANCE * charts.YLAB_DESIGN_SIZE
+        assert starts > band, (
+            f"{unit}: the widest y label is {widest} characters and begins at "
+            f"x={starts:.1f}, inside the axis title's band (ends at {band:.1f})"
+        )
+        assert starts > 0.0, f"{unit}: the y labels run off the left edge"
+
+
+def test_the_design_size_the_pad_is_built_for_matches_the_stylesheet():
+    """TWO FILES, ONE NUMBER, NOTHING TYPE-CHECKS IT.
+
+    `_pad_left` sizes the pad for a label at `YLAB_DESIGN_SIZE`. The labels are
+    actually sized by `.lc-ylab` in `screens.css`, which Python cannot see. If
+    the stylesheet's step for the band where titles are still drawn stops
+    matching this constant, the pad is sized for the wrong width and the
+    collision above comes back silently.
+    """
+    css = (
+        pathlib.Path(charts.__file__).parent / "static" / "css" / "screens.css"
+    ).read_text(encoding="utf-8")
+    steps = [
+        float(v) for v in re.findall(
+            r"\.lc-ylab,\s*\n\s*\.lc-xlab \{ font-size: (\d+)px", css)
+    ]
+    assert steps, "the .lc-ylab steps are no longer where this test can read them"
+    titled = [s for s in steps if s <= charts.YLAB_DESIGN_SIZE]
+    assert charts.YLAB_DESIGN_SIZE in steps, (
+        f"charts.YLAB_DESIGN_SIZE={charts.YLAB_DESIGN_SIZE} is not one of the "
+        f"declared .lc-ylab sizes {steps}"
+    )
+    # And every step ABOVE the design size must be in a block that hides the
+    # title, or the pad is undersized for it.
+    bigger = [s for s in steps if s > charts.YLAB_DESIGN_SIZE]
+    if bigger:
+        assert ".lc-axis,\n  .sc-axis { display: none; }" in css, (
+            f"the stylesheet raises .lc-ylab to {bigger} without hiding the "
+            "axis title, so the labels grow into it"
+        )
+    assert titled, steps
+
+
+def test_the_tooltip_box_is_capped_with_the_plot_it_labels():
+    """THE REGRESSION THIS PASS'S OWN CAP INTRODUCED.
+
+    `chart.js` places the tooltip in CSS pixels as `x * (plot.width / 1000)`,
+    where `x` is a viewBox coordinate. Capping `.lc-svg` alone left `.lc-plot`
+    full-width, so on any column wider than 1000px the tooltip was scaled by
+    the wrong number and drifted away from the crosshair it labels.
+    """
+    css = (
+        pathlib.Path(charts.__file__).parent / "static" / "css" / "screens.css"
+    ).read_text(encoding="utf-8")
+    cap = re.search(
+        r"\.lc-svg,\s*\n\.sc-svg,\s*\n\.fr-svg,\s*\n\.br-svg \{\s*\n\s*"
+        r"max-width: (\d+)px",
+        css,
+    )
+    assert cap, "the plot cap is no longer where this test can read it"
+    assert float(cap.group(1)) == charts.WIDTH, (
+        "the SVG is capped at a width other than its own viewBox, so a declared "
+        "font size no longer bounds the rendered one"
+    )
+    plot = re.search(r"\.lc-plot \{([^}]*)\}", css)
+    assert plot, ".lc-plot is gone"
+    assert f"max-width: {charts.WIDTH:.0f}px" in plot.group(1), (
+        "`.lc-plot` is not capped with `.lc-svg`, so chart.js scales the "
+        "tooltip by the wrong width and it detaches from the crosshair"
+    )
+    source = _js_code("chart.js")
+    assert "plot.getBoundingClientRect()" in source, (
+        "chart.js no longer reads the plot box; this test is pinning nothing"
+    )
+
+
+def test_a_formatted_value_cannot_be_split_into_two_points():
+    """THE PRODUCTION DEFECT: a thousands separator in a comma-joined list.
+
+    `data-t` carries values already spelled by the house formatter and
+    `chart.js` splits it to pair them with days. `format.money` is
+    `f"{n:,.2f}"`, so a balance of 12,345.67 contributed TWO tokens where its
+    day contributed one -- every later value paired with the wrong date, and
+    the tooltip read "12" for a session worth 12,345.67. The plotted line is a
+    separate attribute and stayed correct, which is why this was reported as
+    alternating hover values rather than as a broken chart.
+
+    Values on both sides of 1,000, so a partial misalignment shows too.
+    """
+    days = ["2026-07-01", "2026-07-02", "2026-07-03", "2026-07-06"]
+    values = [932.99, 10111.22, 12345.67, 1000000.01]
+    html = charts.line_chart(
+        [{"key": "a", "label": "Portfolio", "points": [
+            {"day": d, "value": v} for d, v in zip(days, values)]}],
+        id="g", label="Portfolio Growth", unit="money",
+        measure="balance", y_title="Balance, from a 10,000.00 start",
+    )
+    sep = charts.SERIES_SEP
+    own = re.search(r'data-d="([^"]*)"', html).group(1).split(sep)
+    text = re.search(r'data-t="([^"]*)"', html).group(1).split(sep)
+    assert len(own) == len(text) == len(days), (own, text)
+    paired = dict(zip(own, text))          # the exact pairing chart.js performs
+    for day, value in zip(days, values):
+        assert paired[day] == f"{value:,.2f}", (day, paired[day], value)
+
+
+def test_the_separator_is_one_no_formatter_can_emit():
+    """And a formatter that could is refused at render, not tolerated.
+
+    The comma version had no guard at all: it assumed no formatted value could
+    contain its own delimiter, which was true of `pct` and `ratio` and false of
+    `money` from the day that unit was added. A unit added later must fail
+    loudly rather than start the same silent misalignment.
+    """
+    assert charts.SERIES_SEP != ","
+    for unit, spell in charts.LINE_UNITS.items():
+        for probe in (-1234567.891, -0.5, 0.0, 0.123456, 9999999.99):
+            assert charts.SERIES_SEP not in spell(probe), (unit, probe)
+    with pytest.raises(ValueError):
+        charts._pack(["ok", f"bad{charts.SERIES_SEP}value"], "probe")
+
+
+def test_the_script_splits_on_what_the_server_packs_with():
+    """The two ends of one contract, in two files nothing type-checks."""
+    source = _js_code("chart.js")
+    found = re.findall(r'var SEP = "([^"]*)";', source)
+    assert found == [charts.SERIES_SEP], (found, charts.SERIES_SEP)
+    assert "value.split(SEP)" in source, (
+        "chart.js no longer splits on the declared separator"
+    )
+
+
+def test_every_line_chart_names_its_own_y_axis():
+    """A value axis that says nothing is how a wealth index reads as a return.
+
+    `y_title` is required and keyword-only, so an omitted one is a `TypeError`
+    rather than something this has to catch. What this catches is the weaker
+    failure the signature cannot: a title passed as an EMPTY string, or a
+    `measure` that contradicts it.
+
+    Parsed, never grepped -- a comment mentioning `y_title` would satisfy a
+    text search, which is the vacuous-guard trap this codebase keeps finding.
+    Three things review found wrong with the first version are fixed here: it
+    accepted `y_title=""`, it had no floor on the number of call sites (so a
+    rename or an alias made it pass over nothing), and it did not recurse.
+    """
+    root = pathlib.Path(charts.__file__).parent
+    seen, bad = [], []
+    for path in sorted(root.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            name = node.func.attr if isinstance(node.func, ast.Attribute) else (
+                node.func.id if isinstance(node.func, ast.Name) else ""
+            )
+            if name != "line_chart":
+                continue
+            where = f"{path.name}:{node.lineno}"
+            seen.append(where)
+            given = {k.arg: k.value for k in node.keywords if k.arg}
+            if "y_title" not in given and not any(
+                k.arg is None for k in node.keywords
+            ):
+                bad.append(f"{where} (no y_title)")
+                continue
+            value = given.get("y_title")
+            if isinstance(value, ast.Constant) and not str(value.value).strip():
+                bad.append(f"{where} (y_title is empty)")
+    assert not bad, "these line charts draw an unnamed value axis: " + ", ".join(bad)
+    assert len(seen) >= 7, (
+        f"only {len(seen)} line_chart call sites were found ({seen}); this "
+        "test is no longer looking at the ones that exist"
+    )
 
 
 # ==================================================== what review found
@@ -644,8 +935,14 @@ def test_x_position_follows_the_real_session_not_the_sample_position():
     xs = [float(pair.split(",")[0]) for pair in coords]
 
     lo, hi = points[0]["i"], points[-1]["i"]
-    plot = charts.WIDTH - charts.PAD_L - charts.PAD_R
-    expected = [charts.PAD_L + (p["i"] - lo) / (hi - lo) * plot for p in points]
+    # **The pad is read off the figure, not taken from `charts.PAD_L`.** That
+    # constant is the FLOOR now: `_pad_left` widens it to fit the labels this
+    # chart actually draws, so a percent axis reaching 120% reserves 88 units
+    # where the floor is 86. Pinning the constant made this test fail by
+    # exactly that difference while the drawing was correct.
+    pad_l = float(re.search(r'data-pad-l="([^"]*)"', html).group(1))
+    plot = charts.WIDTH - pad_l - charts.PAD_R
+    expected = [pad_l + (p["i"] - lo) / (hi - lo) * plot for p in points]
     assert max(abs(a - b) for a, b in zip(xs, expected)) < 0.02
 
     # And the sample-position rule it replaced genuinely differs, which is what
@@ -1011,7 +1308,7 @@ def test_an_equity_window_holds_fewer_sessions_than_calendar_days(
     days = _re.search(r'data-days="([^"]*)"', screen)
     if days is None:
         pytest.skip("this model draws nothing")
-    drawn = [date.fromisoformat(x) for x in days.group(1).split(",")]
+    drawn = [date.fromisoformat(x) for x in days.group(1).split(charts.SERIES_SEP)]
     if any(x.weekday() >= 5 for x in drawn):
         pytest.skip("this book's stored series carries weekend bars")
 

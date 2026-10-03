@@ -1943,6 +1943,12 @@ def modeled_stress(
     rows = tuple(sorted(holdings, key=lambda h: -abs(h.weight)))
     impact, direct, lookthrough_share, modeled_share, unavailable = summarise(rows)
     warnings: list[str] = []
+    # **Set wherever the path is withheld, beside the warning rather
+    # than instead of it.** The warning belongs in the section's notes
+    # with every other caveat; this is the one the CHART's own slot
+    # prints, and it is recorded here because here is the only place
+    # that knows which of the four causes applied.
+    chart_withheld = ""
 
     # --- the portfolio's own line.
     #
@@ -1991,27 +1997,43 @@ def modeled_stress(
             )
             portfolio_path = ()
             driver_wealth = ()
-            warnings.append(
-                "The scenario path could not be reconciled with the estimated "
-                "impact, so no chart is drawn. The figures below are unaffected."
+            chart_withheld = (
+                "The estimated path and the estimated impact did not agree, "
+                "so the path is withheld rather than drawn beside a figure "
+                "it contradicts. This is a fault in Ramos, not a finding "
+                "about this book."
             )
+            warnings.append(chart_withheld)
     elif not path_mode:
-        warnings.append(
+        chart_withheld = (
             f"No session-by-session path could be assembled for "
             f"{benchmark_label or 'the benchmark'} over this window, so the "
-            "estimate below is a single figure for the whole window rather "
+            "estimate above is a single figure for the whole window rather "
             f"than a series through it. {no_path_because}".strip()
         )
+        warnings.append(chart_withheld)
     elif not placed_paths:
         # **The third branch, and it had no warning at all.** A path was
         # possible and not one holding reached it, so the chart was absent for a
         # reason the reader was never given -- indistinguishable from a section
         # that never had a chart.
-        warnings.append(
-            "No holding in this book resolved to a session-by-session path, so "
-            "no chart is drawn. Every figure below is unaffected."
+        chart_withheld = (
+            "No holding in this book resolved to a session-by-session path, "
+            "so there is nothing to draw. Every figure above is unaffected."
         )
+        warnings.append(chart_withheld)
     if columns_failed:
+        # **Appended to the chart's own reason, not instead of it.** A
+        # read failure can be the whole story behind an empty path --
+        # every column fails, nothing resolves -- and the sentence that
+        # says so contains neither the word chart nor the word path,
+        # which is exactly how the old substring selector lost it.
+        if chart_withheld:
+            chart_withheld = (
+                chart_withheld
+                + " The stored price history for this book's holdings could "
+                "not be read, which may be why."
+            )
         warnings.append(
             "The stored price history for this book's holdings could not be "
             "read, so every holding below is estimated from its sensitivity "
@@ -2154,6 +2176,7 @@ def modeled_stress(
             else ScenarioStatus.PARTIAL_COVERAGE
         ),
         warnings=tuple(warnings),
+        chart_withheld=chart_withheld,
     )
 
 

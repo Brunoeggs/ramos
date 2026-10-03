@@ -779,6 +779,12 @@ def annual_asset_returns(
         ),
         id="annual-assets",
         note=partial,
+        # The bars are per-security total returns as fractions, spelled
+        # once by the percent formatter -- so the axis says percent, and
+        # says "total return" rather than "return", which on this screen
+        # could be read as price-only.
+        y_title="Total return (%)",
+        x_title="Security",
     )
     repeat = ""
     if result.colours_repeat:

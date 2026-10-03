@@ -357,6 +357,25 @@ def _overlay(
             # Both overlays are fractions: growth is the wealth index less one,
             # drawdown is already a fraction of the running peak.
             unit="percent",
+            # Named from the SERIES, not from `label`. This section is headed
+            # "Growth", and a y axis repeating that word would say nothing a
+            # reader does not already have; what it has to say is that these
+            # are cumulative returns in percent.
+            y_title=(
+                charts.DRAWDOWN_AXIS
+                if key == "drawdown"
+                else charts.CUMULATIVE_RETURN_AXIS
+            ),
+            # **And `measure` moves with it.** This caller never passed one,
+            # so both overlays took the default -- which meant the drawdown
+            # chart's figcaption and its table said "cumulative return" while
+            # everything visible said drawdown. Harmless while neither said
+            # anything; a contradiction the moment the axis gained a title.
+            measure=(
+                "drawdown from the prior peak"
+                if key == "drawdown"
+                else "cumulative return"
+            ),
         ),
         heading=label,
         meta=d.provenance(basis) + _drawn_from(series),

@@ -2748,27 +2748,86 @@ tr.sub > td {
   stroke: var(--rule-2);
 }
 
-/* Sized in USER UNITS against a 1000-wide viewBox, so the rendered size is
-   whatever the column width divides it down to. At 11u in a 360px column that
-   is about 4px -- unreadable, and page zoom narrows the column at the same
-   rate so zooming does not help. The breakpoints below raise the units as the
-   column narrows, which is the same correction the risk-and-reward scatter
-   already carries. */
+/* Sized in USER UNITS against a 1000-wide viewBox. With the cap above the
+   rendered size is at most the declared one, so 13u is a tick label of 11-13px
+   on any desktop -- between `--t-micro` and `--t-body`, which is where a tick
+   label belongs. The steps raise the units as the column narrows, because
+   below the cap the scale factor falls and a fixed unit would shrink with it:
+   at 11u in a 360px column it is about 4px, and page zoom narrows the column
+   at the same rate so zooming does not help. */
 .lc-ylab,
 .lc-xlab {
   font-family: var(--mono);
-  font-size: 15px;
+  font-size: 13px;
   fill: var(--faint);
 }
 
-@media (max-width: 1000px) {
-  .lc-ylab,
-  .lc-xlab { font-size: 19px; }
+/* The axis TITLE. One step up from a tick and carrying weight instead of size,
+   so it reads as the heading of the axis without competing with the figures on
+   the page -- it must not land anywhere near `--t-figure`, which is what the
+   20u frontier title was doing. Not the mono face: this is words, not data. */
+.lc-axis {
+  fill: var(--ink-2);
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: var(--tr-label, 0);
 }
 
-@media (max-width: 720px) {
+@media (max-width: 1180px) {
   .lc-ylab,
-  .lc-xlab { font-size: 24px; }
+  .lc-xlab { font-size: 16px; }
+  .lc-axis { font-size: 17px; }
+}
+
+/* **Below here the axis TITLES go, and the labels get the room.**
+
+   The left pad is baked into the viewBox by `charts._pad_left`, which sizes it
+   for a label at `YLAB_DESIGN_SIZE` (16u) plus `Y_TITLE_ROOM`. CSS can raise
+   the label size further but cannot widen the pad, so past that step a label
+   grows left into the space the rotated title occupies -- and two overlapping
+   strings are less readable than one. The title is the one to drop: the
+   figcaption below the plot names the measure in words, and the data table
+   carries every value, so nothing is lost but the duplicate.
+
+   Measured at the step this replaces: a `-20.00%` label at 26u is 109u wide
+   against 99u of usable pad, and it ran straight through the title. */
+@media (max-width: 760px) {
+  .lc-ylab,
+  .lc-xlab { font-size: 19px; }
+  .lc-axis,
+  .sc-axis { display: none; }
+}
+
+@media (max-width: 560px) {
+  .lc-ylab,
+  .lc-xlab { font-size: 22px; }
+}
+
+
+/* ============================================= RC16.1.2: chart type, in scale
+
+   **Every SVG chart here is sized in viewBox USER UNITS against a 1000-unit
+   box, so a declared font-size renders at `declared x (css width / 1000)`.**
+   `.content` carries no max-width -- a deliberate decision, because the tables
+   are what the width is for -- so that scale factor is UNBOUNDED. Measured: on
+   a 2560px window the plot column is about 2200px, which drew the frontier's
+   20u axis title at roughly 44px and its 19u tick labels at about 42px, beside
+   body text of 13px. That is the "giant 40, 60, 80 tick labels" this release
+   was asked to fix, and it is also why the previous correction could not work:
+   it raised the units at narrow VIEWPORTS, and the 900px column and the 2200px
+   column both occur at wide ones.
+
+   Breakpoints cannot bound a ratio whose denominator is unbounded, so the plot
+   is capped at its own viewBox width instead. The scale factor is then at most
+   1.0 and a declared unit is an upper bound in real pixels; the steps below
+   raise the units as the column narrows, which is the half the old rules got
+   right. The TABLE under each figure is not capped -- it keeps the full width
+   the content area exists to give it. */
+.lc-svg,
+.sc-svg,
+.fr-svg,
+.br-svg {
+  max-width: 1000px;
 }
 
 .lc-line {
@@ -3027,7 +3086,15 @@ tr.sub > td {
    performant choice and the one the global reduced-motion allow-list excludes --
    so it snaps rather than sliding when the preference is set. */
 
-.lc-plot { position: relative; }
+/* **Capped with the SVG it contains, and that is load-bearing.**
+
+   `chart.js` places the tooltip in CSS pixels as `x * (plot.width / 1000)`,
+   where `x` is a viewBox coordinate. Capping `.lc-svg` alone left this box
+   full-width, so on any column wider than 1000px the tooltip was scaled by
+   the wrong number and drifted away from the crosshair it labels -- about
+   600px away on a 2200px column. The flip-near-the-right-edge test read the
+   wrong width too. One box, one scale. */
+.lc-plot { position: relative; max-width: 1000px; }
 
 .lc-tip {
   position: absolute;
@@ -4036,22 +4103,25 @@ a.chip:focus-visible {
   stroke-width: 1;
 }
 
-/* Sized in USER UNITS against a 1000-unit viewBox, so the rendered size is
-   whatever the column width divides it down to. Review measured 15u at a
-   450px column -- the width this chart actually gets beside the rail between
-   about 720px and 1000px -- and it renders at under 7px. These are the sizes
-   that clear a legible floor at that width, and the breakpoints below raise
-   them further as the column narrows. */
+/* Sized in USER UNITS against a 1000-unit viewBox, and capped above so the
+   rendered size is at most the declared one.
+
+   **These were 19u and 20u and that was the complaint.** The sizes were chosen
+   against a 450px column -- the width this chart gets beside the rail between
+   about 720px and 1000px, where 15u renders under 7px -- which is a real case
+   and not the only one. Uncapped, the same declarations drew a 44px axis title
+   on a wide monitor. The cap fixes the top end and the steps below fix the
+   bottom, which is the pair the old rules were trying to do with steps alone. */
 .sc-tick {
   fill: var(--muted);
   font-family: var(--mono);
-  font-size: 19px;
+  font-size: 13px;
   font-variant-numeric: tabular-nums;
 }
 
 .sc-axis {
   fill: var(--ink-2);
-  font-size: 20px;
+  font-size: 14px;
   font-weight: 600;
   letter-spacing: var(--tr-label, 0);
 }
@@ -4087,7 +4157,7 @@ a.chip:focus-visible {
 .sc-label {
   fill: var(--ink-2);
   font-family: var(--mono);
-  font-size: 19px;
+  font-size: 13px;
   font-weight: 600;
   paint-order: stroke;
   stroke: var(--surface);
@@ -4148,16 +4218,25 @@ a.chip:focus-visible {
    range -- where the rail takes most of the width and the plot column is
    narrowest relative to the viewport -- at the unscaled size, which is the one
    band review found illegible. */
-@media (max-width: 1000px) {
-  .sc-tick { font-size: 23px; }
-  .sc-axis { font-size: 24px; }
-  .sc-label { font-size: 23px; }
+@media (max-width: 1180px) {
+  .sc-tick { font-size: 16px; }
+  .sc-axis { font-size: 17px; }
+  .sc-label { font-size: 16px; }
+  .fr-dot-label { font-size: 16px; }
 }
 
-@media (max-width: 720px) {
-  .sc-tick { font-size: 27px; }
-  .sc-axis { font-size: 28px; }
-  .sc-label { font-size: 27px; }
+/* `.sc-axis` is hidden below 760px by the rule above, for the reason given
+   there -- the pad cannot grow with the font, so the title is what gives way. */
+@media (max-width: 760px) {
+  .sc-tick { font-size: 19px; }
+  .sc-label { font-size: 19px; }
+  .fr-dot-label { font-size: 19px; }
+}
+
+@media (max-width: 560px) {
+  .sc-tick { font-size: 22px; }
+  .sc-label { font-size: 22px; }
+  .fr-dot-label { font-size: 22px; }
 }
 
 /* The dim-others emphasis is a transition on `fill-opacity`. It carries no
@@ -4481,8 +4560,11 @@ a.chip:focus-visible {
    allowed to do precisely BECAUSE every mark is also labelled. Placed by
    `charts._sc_labels`, so labels that would collide are dropped; the dot and
    its table row never are. */
+/* A security's ticker beside its dot on the frontier. On the same ladder as
+   every other label in an SVG here -- it was a bare 11u, which is 24px on a
+   wide monitor and 5px in a narrow column. */
 .fr-dot-label {
-  font-size: 11px;
+  font-size: 13px;
   fill: var(--muted);
   paint-order: stroke;
   stroke: var(--surface);
@@ -4604,19 +4686,25 @@ a.chip:focus-visible {
    as a year the security went nowhere. */
 .br-absent {
   fill: var(--muted);
-  font-size: var(--t-micro);
+  /* 13u rather than `--t-micro`: this is a viewBox unit, not a CSS pixel, and
+     a token sized for HTML text means something else inside a scaled SVG. */
+  font-size: 13px;
   font-style: italic;
 }
 
-/* The same rescale `.lc-ylab` and `.lc-xlab` get. Without it this renders at
-   about 4px on a phone -- and it is the ONLY cue distinguishing a bar that is
-   missing from one that is a genuine 0.00%. */
-@media (max-width: 1000px) {
+/* The same ladder `.lc-ylab` and `.lc-xlab` are on. Without it this renders
+   at about 4px on a phone -- and it is the ONLY cue distinguishing a bar that
+   is missing from one that is a genuine 0.00%. */
+@media (max-width: 1180px) {
+  .br-absent { font-size: 16px; }
+}
+
+@media (max-width: 760px) {
   .br-absent { font-size: 19px; }
 }
 
-@media (max-width: 720px) {
-  .br-absent { font-size: 24px; }
+@media (max-width: 560px) {
+  .br-absent { font-size: 22px; }
 }
 
 /* A filled block rather than `.lc-swatch`'s 2.5px rule: that one is a line's

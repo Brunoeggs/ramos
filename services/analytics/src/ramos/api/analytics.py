@@ -155,6 +155,7 @@ def _chart(
     note: str = "",
     caption: str = "",
     measure: str = "cumulative return",
+    y_title: str = charts.CUMULATIVE_RETURN_AXIS,
 ) -> str:
     """One analytical line, drawn by the shared interactive primitive.
 
@@ -193,6 +194,7 @@ def _chart(
         # index less one, drawdown is the underwater curve -- so both are
         # percentages. Declared rather than assumed; see `charts.LINE_UNITS`.
         unit="percent",
+        y_title=y_title,
     )
 
 
@@ -572,6 +574,7 @@ def _drawdown_panel(result: AnalyticsResult, payload: dict[str, Any]) -> str:
         label="Below the previous peak",
         id="drawdown-chart",
         measure="drawdown from the prior peak",
+        y_title=charts.DRAWDOWN_AXIS,
         caption=(
             "Each session's distance below the highest level compounded wealth "
             "had reached by then. Zero means at a new peak."

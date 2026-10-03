@@ -47,8 +47,24 @@
 
   var DOT_R = 3.5;
 
+  // **The server packs every per-point list with `|`, not `,`.**
+  //
+  // A comma is a thousands separator. `data-t` carries values already spelled
+  // by the house formatter, and `format.money` is `f"{n:,.2f}"` -- so a balance
+  // of 12,345.67 split into TWO tokens where its day contributed one, and every
+  // later value paired with the wrong date. The plotted line is a separate
+  // attribute and stayed correct, which is why this read as a tooltip bug
+  // rather than as a broken chart. See `charts.SERIES_SEP`, which refuses to
+  // emit a value containing the separator rather than trusting that none can.
+  var SEP = "|";
+
   function split(value) {
-    return value ? value.split(",") : [];
+    return value ? value.split(SEP) : [];
+  }
+
+  function num(value, fallback) {
+    var n = parseFloat(value);
+    return isFinite(n) ? n : fallback;
   }
 
   function reduced() {
@@ -98,15 +114,58 @@
     var dots = [].slice.call(cross.querySelectorAll(".lc-dot"));
     var line = cross.querySelector(".lc-cross-line");
 
-    // The geometry the server used. Read off the viewBox rather than assumed, so
-    // a change to `charts.WIDTH`/`PAD_L` in Python needs no change here.
+    // The geometry the server used. **Read from the figure, not assumed.**
+    //
+    // The comment here used to claim the pads came off the viewBox when only
+    // the width and height did; all four were hardcoded. That made
+    // `charts.PAD_L` a number which, if it ever moved in Python, would map a
+    // pointer to the wrong date with the line still drawn correctly -- and
+    // RC16.1.2 moves it, to make room for the axis titles. It is no longer a
+    // constant at all: `charts._pad_left` sizes it per chart from the labels
+    // that chart will draw, so there is nothing here that COULD be hardcoded.
+    //
+    // **The fallbacks are the OLD values, not the current ones.** A figure
+    // carrying no `data-pad-*` is markup rendered before this release, and
+    // that markup was drawn with 62/14/14/34 -- so those are the numbers
+    // that line up with it. Using today's would be confidently wrong for the
+    // one case the fallback exists to serve. In practice it is unreachable:
+    // `design.asset()` cache-busts this script by mtime, so new markup
+    // cannot pair with old script or the reverse except through bfcache.
     var box = svg.viewBox.baseVal;
-    var padL = 62, padR = 14, padT = 14, padB = 34;
+    var padL = num(figure.getAttribute("data-pad-l"), 62);
+    var padR = num(figure.getAttribute("data-pad-r"), 14);
+    var padT = num(figure.getAttribute("data-pad-t"), 14);
+    var padB = num(figure.getAttribute("data-pad-b"), 34);
     var plotW = box.width - padL - padR;
 
+    // **Where each session actually sits on the axis, as the server placed it.**
+    //
+    // Position in the DRAWN SAMPLE is only a faithful proxy for position in time
+    // while the sample is evenly spaced, and `pipeline.analytics.chart_indexes`
+    // keeps each bucket's extremes, so it is not: two adjacent drawn points can
+    // be one session apart or twenty. The server already lays the axis out on
+    // each point's true session ordinal when it has one. This read used to
+    // assume even spacing unconditionally, so on the Analytics growth and
+    // drawdown charts the crosshair and its dots were drawn at a different x
+    // from the line itself.
+    var pos = split(figure.getAttribute("data-pos")).map(function (v) {
+      return parseFloat(v);
+    });
+    // Length AND finiteness. A list of the right length carrying one
+    // unparseable token would otherwise give `xOf` a NaN, and a crosshair at
+    // NaN simply does not render -- an interaction that silently stops
+    // working, which is the shape of defect this whole change removes.
+    var even =
+      pos.length !== days.length ||
+      pos.some(function (v) { return !isFinite(v); });
+
+    function fractionAt(index) {
+      if (even) return index / Math.max(days.length - 1, 1);
+      return pos[index];
+    }
+
     function xOf(index) {
-      var n = Math.max(days.length - 1, 1);
-      return padL + (index / n) * plotW;
+      return padL + fractionAt(index) * plotW;
     }
 
     // The y scale is recovered from a drawn point rather than recomputed: the
@@ -292,8 +351,18 @@
       if (!rect.width) return 0;
       var user = ((clientX - rect.left) / rect.width) * box.width;
       var n = Math.max(days.length - 1, 1);
-      var ratio = (user - padL) / plotW;
-      return Math.round(Math.max(0, Math.min(1, ratio)) * n);
+      var ratio = Math.max(0, Math.min(1, (user - padL) / plotW));
+      if (even) return Math.round(ratio * n);
+      // Unevenly spaced: scaling the ratio back is not the inverse of `xOf`, so
+      // the nearest published position is what a pointer landed on. Linear
+      // rather than a bisection because the arrays here are at most a few
+      // hundred long and a scan cannot go wrong at a tie.
+      var best = 0, gap = Infinity;
+      for (var i = 0; i < pos.length; i++) {
+        var away = Math.abs(pos[i] - ratio);
+        if (away < gap) { gap = away; best = i; }
+      }
+      return best;
     }
 
     // --- pointer. `pointermove` covers mouse, pen and touch-drag in one.

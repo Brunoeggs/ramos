@@ -382,6 +382,49 @@ def frontier_figure(lab: FrontierLab, *, window_text: str = "") -> str:
         "it actually lies. Provided and Optimized are plotted where they "
         "actually lie too; neither is moved onto the curve."
     )
+    # **What Expected Return actually IS, beside the chart that plots it.**
+    #
+    # Production reported frontier portfolios above 100% expected annual
+    # return as though they were a defect. They are not, and the figures
+    # were audited rather than assumed: mu is the arithmetic mean of this
+    # window's daily returns multiplied by `trading_days_per_year` exactly
+    # once, against a covariance annualized by the same factor exactly
+    # once, and every point on the curve reconciles to `w'mu` and
+    # `sqrt(w'Sw)` recomputed independently from the raw return matrix.
+    # The top of a long-only curve is the single highest-mu security at
+    # full weight, so the curve ends wherever that security's own history
+    # ends up -- measured on the reference book, 180.86% a year for a
+    # holding whose COMPOUNDED growth over the same sessions was 302.46%.
+    #
+    # So the number is kept and the basis is published. Capping the axis
+    # or clamping the optimiser would hide a real property of a real
+    # window behind a figure nobody computed. What was missing is this
+    # sentence: the estimator, its window, and that it is in-sample.
+    basis = (
+        "Expected Return is an estimate read from history, not a forecast: "
+        "the arithmetic mean of each security's daily return over "
+        + (f"{esc(window_text)}, " if window_text else "the analysis window, ")
+        + "annualized once. The curve is swept over that same window, so "
+        "the frontier and the securities on it are measured over identical "
+        "sessions. A window containing a sustained run in one holding "
+        "therefore produces a high expected return at the concentrated end "
+        "of the curve -- including above 100% a year. That figure is "
+        "neither capped nor clamped; the limits you set still bound the "
+        "weights. Nothing here is a prediction of the next window."
+    )
+    # **And the sentence is only true while this screen estimates mu.**
+    # `pipeline.optimize` prefers a caller-supplied vector when one is
+    # given, and stamps the curve with which it used. No surface passes
+    # one today, so this is a guard rather than a branch anybody reaches
+    # -- but a paragraph describing an estimator that was not used would
+    # be worse than no paragraph, and would be invisible.
+    curve = getattr(lab, "frontier", None)
+    if getattr(curve, "return_source", "") != "historical_arithmetic_mean":
+        basis = (
+            "Expected Return on this chart did not come from this window's "
+            "own history, so the note describing that estimator is not "
+            "shown. It remains an estimate rather than a forecast."
+        )
     pointer = (
         '<p class="hint">Every frontier portfolio, with its weights, is a row '
         f'of the <a href="#fl-portfolios">{esc(TABLE_HEADING)}</a> table '
@@ -391,6 +434,7 @@ def frontier_figure(lab: FrontierLab, *, window_text: str = "") -> str:
         chart
         + legend(lab, label="Security colours on the frontier chart")
         + f'<p class="hint">{esc(hint)}</p>'
+        + f'<p class="hint">{basis}</p>'
         + pointer
     )
 

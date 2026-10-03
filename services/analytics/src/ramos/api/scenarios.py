@@ -549,9 +549,27 @@ def _stress_chart(block: Mapping[str, Any]) -> str:
         # the holding disclosure, which is nowhere near where a chart would be.
         # One line in the chart's own slot, so the absence is where the figure
         # would have been.
+        #
+        # **And it carries the reason itself, rather than pointing at it.**
+        # "The reason is in the notes below" is a sentence a reader has to
+        # act on, several screens from where they are looking.
+        #
+        # The reason is READ, never inferred. A first version picked the
+        # warnings whose text contained "chart" or "path", which lost a
+        # read failure -- whose sentence contains neither word -- and which
+        # a book holding UiPath (ticker `PATH`) could satisfy with an
+        # unrelated coverage note. `chart_withheld` is set by the pipeline
+        # at each of the places that actually withholds the path.
+        why = str(block.get("chart_withheld") or "")
         return d.callout(
-            "<p>No chart is drawn for this estimate. The reason is in the "
-            "notes below; the figures above are unaffected.</p>",
+            "<p><strong>No chart is drawn for this estimate.</strong> "
+            "The figures above are unaffected.</p>"
+            + (
+                f"<p>{esc(why)}</p>"
+                if why
+                else "<p>No reason was recorded. That is a fault in Ramos "
+                "rather than a result for this book.</p>"
+            ),
             icon_name="info",
         )
     label = str(block.get("portfolio_name") or "This portfolio")
@@ -596,6 +614,11 @@ def _stress_chart(block: Mapping[str, Any]) -> str:
         # Fractions, as every other line on this application is. Declared
         # rather than assumed; see `charts.LINE_UNITS`.
         unit="percent",
+        # **"Estimated" is in the axis title and that is deliberate.**
+        # The portfolio line here is modeled and the benchmark line is
+        # measured, which the series names and the caption both say -- but
+        # an axis title is what survives a screenshot of the plot alone.
+        y_title="Estimated cumulative return (%)",
         # **The disclaimer belongs in the caption, not in `note`.**
         # `charts._reading` uses `note` as the data table's `<caption>` when it
         # has one -- so passing a disclaimer there made the table's accessible
@@ -1055,6 +1078,7 @@ def _comparison(
             "the table."
         ),
         note="Cumulative return by session, per subject",
+        y_title=charts.CUMULATIVE_RETURN_AXIS,
     )
 
     absent_models = [
