@@ -25,6 +25,7 @@ from typing import Any
 
 from ramos.api import charts
 from ramos.api import design as d
+from ramos.optimize.engine import non_convergence_note
 from ramos.api.design import esc
 from ramos.optimize.allocation import PortfolioAllocation
 from ramos.optimize.comparison import OptimizationComparison, PortfolioPerformanceSummary
@@ -240,23 +241,178 @@ def weights_table(
     )
 
 
-def caveats(comparison: OptimizationComparison, extra: Sequence[Any] = ()) -> str:
-    """The sentences that travel with the numbers, deduplicated.
+#: The four conditions that get a compact status of their own, and the words
+#: that status uses. Keyed on the `Diagnostic.code` the context already stamps,
+#: never on the message text -- a reworded sentence must not silently drop a
+#: disclosure back into the undifferentiated pile.
+#:
+#: Everything NOT named here still appears, under `Analysis notes`. Stated as a
+#: recognised set rather than as a filter for the same reason
+#: `READING_ONLY_DIAGNOSTICS` is stated as an exclusion: a diagnostic added
+#: later is shown rather than swallowed.
+CAVEAT_STATUS: dict[str, tuple[str, str]] = {
+    # code -> (the chip's own words, tone)
+    "benchmark_unavailable": ("Benchmark comparison unavailable", "warn"),
+    "inflation_unavailable": ("Real return: N/A", "quiet"),
+    "in_sample_comparison": ("In-sample optimization", "warn"),
+}
 
-    A warning repeated twice teaches a reader to skip both, so the same message
-    arriving from the context and from the proposal is rendered once.
+#: The convergence status, which has no diagnostic code because it is not a
+#: context reading -- it is a property of the solve, carried on the proposal as
+#: `converged` and `iterations`.
+CONVERGENCE_STATUS = (
+    "Optimizer did not settle: this may not be the best allocation",
+    "warn",
+)
+
+#: The severities that keep a warning TONE when they fall through to the general
+#: notes block, and open it.
+#:
+#: **Keying the compact statuses on three known codes left `Diagnostic.severity`
+#: unread**, which a reviewer caught: `basis_not_pinned_to_cutoff`, a
+#: covariance-instability note and every future `critical` landed in one quiet,
+#: collapsed block beside an `info` provenance line. The recognised set decides
+#: which conditions get their own WORDS; severity decides how loudly the rest
+#: are carried. A diagnostic added later is therefore warned about on its
+#: severity rather than waiting for somebody to add it above.
+LOUD_SEVERITIES = frozenset({"warning", "critical"})
+
+
+def caveats(
+    comparison: OptimizationComparison | None,
+    extra: Sequence[Any] = (),
+    *,
+    proposal: Any = None,
+    diagnostics: Sequence[Any] | None = None,
+) -> str:
+    """The sentences that travel with the numbers. **Compact, and expandable.**
+
+    **What this replaced, and why it had to change.** Every caveat on this
+    screen -- the benchmark that could not be aligned, the absent inflation
+    series, the in-sample disclosure, a solver that stopped without settling --
+    went into one highlighted `<ul>` at the top of a successful analysis. Four
+    unrelated concepts under one warning icon, several hundred words, opening
+    every normal run with a methodology essay. A reader learns to skip a block
+    like that, and the thing they then skip is the in-sample disclosure, which
+    is the single most important sentence on the page.
+
+    So the severity and the detail are separated. Each recognised condition is
+    one short status a reader can take in at a glance, and the methodology sits
+    behind a native `<details>` they open when they want it.
+
+    **Nothing is removed and nothing is softened.** Every message that was
+    rendered before is still in the document, in full, in its own disclosure or
+    in `Analysis notes`. A non-converged solve still says it is not optimal and
+    is never relabelled; an absent benchmark still withholds every relative
+    reading; `IN_SAMPLE_NOTE` is quoted verbatim.
+
+    Deduplicated, because the same message arrives from the context and from the
+    proposal and a warning shown twice teaches a reader to skip both.
     """
+    # **One renderer, every Strategies surface.** The Assets tab is shown on a
+    # REFUSAL, where there is no comparison at all, and it used to build its own
+    # `d.callout` from the context's diagnostics -- so the one case where
+    # figures appear without a proposal was also the one case whose caveats
+    # looked different from every other tab's. `diagnostics` lets that caller
+    # reach this function instead of keeping a second idiom alive.
+    warnings: list[Any] = list(
+        diagnostics
+        if diagnostics is not None
+        else (comparison.warnings if comparison is not None else ())
+    )
     seen: set[str] = set()
-    items = ""
-    for message in [w.message for w in comparison.warnings] + list(extra):
-        text = str(message).strip()
+
+    def fresh(message: Any) -> str:
+        text = str(message or "").strip()
         if not text or text in seen:
-            continue
+            return ""
         seen.add(text)
-        items += f"<li>{esc(text)}</li>"
-    if not items:
+        return text
+
+    statuses: list[str] = []
+
+    # --- the recognised conditions, by code, with their own words.
+    for warning in warnings:
+        status = CAVEAT_STATUS.get(getattr(warning, "code", ""))
+        if status is None:
+            continue
+        text = fresh(getattr(warning, "message", ""))
+        if not text:
+            continue
+        label, tone = status
+        statuses.append(
+            d.disclosure(
+                label, f"<p>{esc(text)}</p>", cls=f"caveat caveat-{tone}"
+            )
+        )
+
+    # --- the solve's own convergence, which is a flag rather than a code.
+    #
+    # Read from `proposal.converged`, and the message it suppresses is matched
+    # by reconstructing the engine's own sentence through the one function that
+    # writes it -- so the two cannot drift into showing this twice, or neither.
+    if proposal is not None and getattr(proposal, "converged", True) is False:
+        label, tone = CONVERGENCE_STATUS
+        iterations = int(getattr(proposal, "iterations", 0) or 0)
+        text = fresh(non_convergence_note(iterations))
+        statuses.append(
+            d.disclosure(
+                label,
+                "<p>" + esc(text or non_convergence_note(iterations)) + "</p>",
+                cls=f"caveat caveat-{tone}",
+                # **Open, and the summary says what it costs in plain words.**
+                # The only sentence stating that the allocation "may not be the
+                # best one available" is this body, and it sits above the Adopt
+                # form -- so a reader who skips collapsed controls adopts a
+                # result nothing told them was unsettled. "Convergence not
+                # confirmed" is not a warning to anybody who is not a quant.
+                # Every other caveat here is methodology a reader opens when
+                # they want it; this one changes what they should do next.
+                open_=True,
+            )
+        )
+
+    # --- everything else, in one place, and carrying its own severity.
+    rest = ""
+    count = 0
+    loud = False
+    for warning in warnings:
+        text = fresh(getattr(warning, "message", ""))
+        if not text:
+            continue
+        count += 1
+        loud = loud or str(getattr(warning, "severity", "")) in LOUD_SEVERITIES
+        rest += f"<li>{esc(text)}</li>"
+    for message in extra:
+        text = fresh(message)
+        if not text:
+            continue
+        count += 1
+        # A proposal's warnings are plain strings with no severity of their own,
+        # and the engine only ever puts one there when something narrowed the
+        # answer. Treated as warnings rather than as notes, which fails towards
+        # saying too much.
+        loud = True
+        rest += f"<li>{esc(text)}</li>"
+    if rest:
+        statuses.append(
+            d.disclosure(
+                (f"Analysis warnings ({count})" if loud else f"Analysis notes ({count})"),
+                f"<ul>{rest}</ul>",
+                cls="caveat caveat-warn" if loud else "caveat caveat-quiet",
+            )
+        )
+
+    if not statuses:
         return ""
-    return d.callout(f"<ul>{items}</ul>", tone="warn", icon_name="info")
+    # A LIST rather than `role="group"`: a group announces a name and nothing
+    # else, while a list announces "3 items", which is what tells a screen-reader
+    # user how many caveats there are and lets them skip the set.
+    return (
+        '<ul class="caveat-row" aria-label="Analysis caveats">'
+        + "".join(f"<li>{item}</li>" for item in statuses)
+        + "</ul>"
+    )
 
 # ====================================================== RC16 Part 5: the report
 #

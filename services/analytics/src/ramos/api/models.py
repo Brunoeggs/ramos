@@ -1070,6 +1070,13 @@ def ws_scenarios(
     # without naming every parameter passes the `Query` *object* where a string
     # is expected" -- and the reason each wrapper mirrors its target's signature
     # rather than a generic dispatcher forwarding **kwargs.
+    # RC16.1: which of the two historical questions is being asked. Declared
+    # and forwarded for exactly the reason the paragraph above gives -- a
+    # parameter this wrapper does not name reaches the screen as the `Query`
+    # object rather than as a string, so inside a workspace the method control
+    # would have selected nothing and every link would have answered on the
+    # default.
+    method: str | None = Query(default=None),
     benchmark: list[str] = Query(default_factory=list),
 ) -> Response:
     from ramos.api import scenarios
@@ -1082,6 +1089,7 @@ def ws_scenarios(
             portfolio=str(model_id),
             mode=mode,
             scenario=scenario,
+            method=method,
             benchmark=benchmark,
         ),
     )

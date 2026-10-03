@@ -545,16 +545,64 @@ def _form(
         f'{" selected" if str(p["id"]) == chosen else ""}>{esc(p["name"])}</option>'
         for p in portfolios
     )
+    # **ONE CONTROL, NOT FIFTEEN.** This was fifteen `radio-card` labels, each
+    # carrying its objective's full description, so the setup form opened with
+    # the entire catalog and its methodology essay expanded -- about two screens
+    # of text above the constraints, every time, whatever the reader had already
+    # chosen. A `<select>` closes to the one line that answers "what am I
+    # optimising?" and opens to the catalog when that is the question.
+    #
+    # **The catalog, the values and the backend identifiers are untouched.**
+    # `Objective` still has fifteen members, the submitted field is still
+    # `objective`, and each option's value is still `o.value` -- so
+    # `pipeline.parse_objective` receives exactly what it received before and
+    # every solve, refusal, reading and `config_hash` is unchanged.
+    #
+    # Grouped by `o.family` rather than by a prefix on the label, because that
+    # is where the grouping is a contract: `_FAMILY` is a table and
+    # `test_optimize_part4` asserts its four counts, while a label prefix is one
+    # relabel from regrouping the menu silently.
+    families: dict[str, list[Objective]] = {}
+    for o in Objective:
+        families.setdefault(o.family, []).append(o)
     objectives = "".join(
-        f"""
-      <label class="radio-card">
-        <input type="radio" name="objective" value="{o.value}"
-               data-objective="{o.value}"
-               {"checked" if o.value == objective else ""}>
-        <span><b>{esc(o.menu)}</b><br>
-        <span class="hint">{esc(o.describes)}</span></span>
-      </label>"""
+        f'<optgroup label="{esc(family)}">'
+        + "".join(
+            f'<option value="{o.value}" data-objective="{o.value}"'
+            + (" selected" if o.value == objective else "")
+            + f">{esc(o.menu)}</option>"
+            for o in members
+        )
+        + "</optgroup>"
+        for family, members in families.items()
+    )
+    # The chosen method's own sentence, below the control rather than beside
+    # fifteen of them. Server-rendered, so it is right with scripting off; the
+    # script swaps it as the selection changes.
+    descriptions = "".join(
+        f'<span class="hint method-describes" data-for="{o.value}"'
+        + ("" if o.value == objective else " hidden")
+        + f">{esc(o.describes)}</span>"
         for o in Objective
+    )
+
+    # **And all fifteen, in one closed disclosure.**
+    #
+    # The cards this replaced showed every method's description at once, so a
+    # reader could compare them before choosing. Swapping one description in is
+    # better for the common case and strictly worse for the first one: without
+    # scripting nothing swaps at all, and the only way to learn what another
+    # method does would have been to submit and run an analysis that reads the
+    # whole window. The disclosure is server-rendered and native, so it works
+    # with scripting off, and it is closed so it costs the common case nothing.
+    catalogue = d.disclosure(
+        "What each method does",
+        "<dl class=\"method-list\">"
+        + "".join(
+            f"<dt>{esc(o.menu)}</dt><dd>{esc(o.describes)}</dd>"
+            for o in Objective
+        )
+        + "</dl>",
     )
 
     # ONE PANEL PER FIELD, not per objective, and the difference is a defect
@@ -697,10 +745,17 @@ def _form(
   <div class="field-row">
     {portfolio_field}
   </div>
-  <fieldset class="field">
-    <legend>Objective</legend>
-    <div class="radio-row">{objectives}</div>
-  </fieldset>
+  <div class="field-row">
+    <div class="field">
+      <label for="opt-objective">Objective</label>
+      <select id="opt-objective" name="objective" data-objective-select
+              aria-describedby="opt-objective-h">
+        {objectives}
+      </select>
+      <span class="hint" id="opt-objective-h">{descriptions}</span>
+      {catalogue}
+    </div>
+  </div>
   <fieldset class="field">
     <legend>Constraints</legend>
     <div class="field-row">
@@ -785,7 +840,9 @@ def _history(request: Request, run: Any, view: str, page: str) -> str:
             f'<p class="hint">{esc(comparison.note)}</p>'
             if comparison.note
             else ""
-        ) + strategies_ui.caveats(comparison, run.proposal.warnings)
+        ) + strategies_ui.caveats(
+            comparison, run.proposal.warnings, proposal=run.proposal
+        )
 
     if view == "risk":
         return history_ui.risk(history, caveats)
@@ -846,17 +903,16 @@ def _assets(request: Request, run: Any, year: str) -> str:
     if comparison is not None:
         caveats = (
             f'<p class="hint">{esc(comparison.note)}</p>' if comparison.note else ""
-        ) + strategies_ui.caveats(comparison, run.proposal.warnings)
+        ) + strategies_ui.caveats(
+            comparison, run.proposal.warnings, proposal=run.proposal
+        )
     else:
-        warnings = tuple(getattr(run.context, "warnings", ()) or ())
-        if warnings:
-            caveats = d.callout(
-                "<ul>"
-                + "".join(f"<li>{esc(w.message)}</li>" for w in warnings)
-                + "</ul>",
-                tone="warn",
-                icon_name="alert",
-            )
+        # Through the same renderer as every other tab. This built its own
+        # callout, so the one surface that shows figures without a proposal was
+        # also the one whose caveats did not look like anybody else's.
+        caveats = strategies_ui.caveats(
+            None, diagnostics=tuple(getattr(run.context, "warnings", ()) or ())
+        )
     # The selector offers three years and nothing else, so a default from
     # outside them would open on a chip the control does not show.
     wanted = year or result.default_year
@@ -1093,7 +1149,7 @@ def _answer(request: Request, run: Any, portfolio_id: str) -> str:
             meta="What this objective measured, for both portfolios",
         )
 
-    body += strategies_ui.caveats(comparison, p.warnings)
+    body += strategies_ui.caveats(comparison, p.warnings, proposal=p)
     body += _frontier(run)
     body += _stamp(p)
     body += _adopt_form(p, portfolio_id)

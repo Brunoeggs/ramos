@@ -72,16 +72,24 @@ from ramos.db import portfolios as portfolio_store
 from ramos.db import scenarios as scenario_store
 from ramos.pipeline.analytics import load_security_inputs
 from ramos.pipeline.risk import PortfolioNotFound, build_state
+from ramos.pipeline.analytics import build_security_inputs
+from ramos.comparison.relative import beta as ols_beta
+from ramos.analytics.stats import compound
+from ramos.db import risk as risk_store
 from ramos.portfolio.types import ConstructionMode, Holding, PortfolioDraft
 from ramos.portfolio.view import build_view
+from ramos.enrichment import etf
 from ramos.scenarios import registry
 from ramos.pipeline.analytics import analyze_version
 from ramos.scenarios.engine import replay_findings, run_shock, run_stress
 from ramos.scenarios.modeled import (
     OBSERVED_SESSION_FLOOR,
+    USABLE_COVERAGE_FLOOR,
+    LookThrough,
     ModeledStress,
     StressProvenance,
     StressedHolding,
+    look_through,
     provenance_of,
     summarise,
 )
@@ -743,6 +751,337 @@ def _betas(conn: Any, bundle: Any) -> tuple[dict[str, float | None], str]:
     return {s.ticker: s.beta for s in split.securities}, label
 
 
+
+#: How many paired sessions a constituent needs before its beta is used.
+#:
+#: The same floor `analytics` applies to any ratio built on a mean, and for the
+#: same reason: a slope fitted on a handful of days is a number rather than a
+#: measurement. A constituent below it is UNRESOLVED, never a beta of one and
+#: never a move of zero.
+MIN_LOOKTHROUGH_SESSIONS = 60
+
+#: Slack on the usable-coverage comparison, in share terms. Float addition of
+#: four ratios does not land on 0.8 exactly.
+COVERAGE_EPSILON = 1e-9
+
+
+def _security_series(
+    conn: Any, tickers: Sequence[str], *, end: date | None = None
+) -> dict[str, Any]:
+    """Each ticker's own canonical return series. **No second return engine.**
+
+    `build_security_inputs` is the function Phase 2, Phase 4 and every benchmark
+    already go through, so a constituent's returns are produced by exactly the
+    rules a holding's are -- the same adjustment basis, the same dividend
+    treatment, the same refusal where the basis is unclassified. One batched
+    read for the whole set, as `pipeline.comparison` does.
+    """
+    wanted = sorted({t.upper() for t in tickers if t})
+    if not wanted:
+        return {}
+    bars = store.load_price_bars(conn, wanted, end=end)
+    dividends = store.load_dividends(conn, wanted)
+    bases = store.load_adjustment_bases(conn, wanted)
+    facts = portfolio_store.security_facts(conn, wanted)
+    inputs = build_security_inputs(
+        wanted,
+        bars=bars,
+        dividends=dividends,
+        bases=bases,
+        facts=facts,
+        return_basis=settings.conventions.return_basis,
+    )
+    return {t: i.series for t, i in inputs.items() if i.usable and i.series is not None}
+
+
+def _window_return(series: Any, start: date, end: date, floor: float) -> tuple[
+    float | None, int
+]:
+    """What this security did over the window, if its own history covers it.
+
+    By DATE, never by position: the sessions are selected on the day itself and
+    compounded in calendar order. A series that reaches only part of the window
+    returns `None` rather than a return over a shorter period wearing this
+    window's name -- which is the defect `OBSERVED_SESSION_FLOOR` exists for one
+    layer up, applied here to a constituent.
+
+    **`start` is EXCLUDED, and the strict inequality is the whole of it.** This
+    series is built over the security's full stored history, so it carries a
+    return dated on the window's first session -- computed from the close
+    BEFORE the window, which is a move that happened outside it. Every other
+    figure this estimate is assembled from loads bars from `window.start`, so
+    its first return falls on the second session: `replay_benchmark`, which
+    produces `market_move`, and the level-1 observed pass, which produces the
+    returns these are summed beside. Including it here would give an observed
+    constituent one extra day that a beta-modeled one does not have, and a
+    window opening on a nine-percent fall is where that stops being a rounding
+    difference. It also makes the floor exact: `expected` is `spine - 1`, which
+    is the count of returns inside a window of `spine` sessions.
+    """
+    picked = [
+        r for day, r in zip(series.days, series.returns) if start < day <= end
+    ]
+    if not picked or len(picked) < floor:
+        return None, len(picked)
+    return compound(picked), len(picked)
+
+
+def _paired_beta(series: Any, benchmark: Mapping[date, float]) -> float | None:
+    """One OLS slope against the benchmark, on the days they actually share.
+
+    **Over the security's OWN lifetime, not the scenario window.** A holding
+    that listed in 2024 has no observations in 2008 and three years of real ones
+    since; those three years are what its sensitivity is measured from. Nothing
+    is extrapolated backwards and no price is invented for a day the security
+    did not exist.
+
+    Paired on the date, so a session either side has no value and is simply not
+    in the regression. Below `MIN_LOOKTHROUGH_SESSIONS` the slope is withheld.
+    """
+    xs: list[float] = []
+    ys: list[float] = []
+    for day, r in zip(series.days, series.returns):
+        market = benchmark.get(day)
+        if market is None:
+            continue
+        ys.append(r)
+        xs.append(market)
+    if len(xs) < MIN_LOOKTHROUGH_SESSIONS:
+        return None
+    return ols_beta(ys, xs)
+
+
+def _benchmark_days(conn: Any, benchmark: Any) -> dict[date, float]:
+    """The benchmark's own daily returns over its whole stored history.
+
+    Keyed by day, because every consumer of it pairs by date.
+
+    **One path, for one and for many tickers.** The first version branched: a
+    single-ticker benchmark read `_security_series` and a blend went to a second
+    function -- which called `load_security_inputs(conn, list(tickers))` when
+    that function's second parameter is a `PortfolioView` it immediately reads
+    `.holdings` off. `AttributeError` on every blended benchmark, swallowed by
+    the look-through pass's own `except`, so every fund would have fallen back
+    to beta with nothing on the screen saying so. Two reviewers found it
+    independently and neither a test nor a run could have: the default benchmark
+    is a single ETF today, so the branch is unreachable until somebody changes
+    `DEFAULT_BENCHMARK` to one of the two blends the registry already ships.
+
+    A blend is a portfolio, so it goes through the conversion Phase 3 owns and
+    the engine Phase 2 owns -- `as_draft()`, `build_view`, `analyze` -- which is
+    exactly what `pipeline.risk._benchmark_series` does and is the only reason
+    the factor model's market series is the same kind of object as a
+    portfolio's. A single ticker takes the same path; a one-holding draft is a
+    one-holding portfolio and needs no special case to stay correct.
+    """
+    tickers = sorted({t.upper() for t in benchmark.tickers if t})
+    if not tickers:
+        return {}
+    draft = benchmark.as_draft()
+    facts = portfolio_store.security_facts(conn, tickers)
+    inputs = build_security_inputs(
+        tickers,
+        bars=store.load_price_bars(conn, tickers),
+        dividends=store.load_dividends(conn, tickers),
+        bases=store.load_adjustment_bases(conn, tickers),
+        facts=facts,
+        return_basis=settings.conventions.return_basis,
+    )
+    result = analyze(
+        build_view(draft, facts),
+        inputs,
+        trading_days_per_year=settings.conventions.trading_days_per_year,
+        return_basis=settings.conventions.return_basis,
+    )
+    if result.series is None:
+        return {}
+    return dict(zip(result.series.days, result.series.returns))
+
+
+def _lookthrough(
+    conn: Any,
+    candidates: Sequence[str],
+    *,
+    start: date,
+    end: date,
+    session_floor: float,
+    market_move: float,
+    benchmark: Any,
+) -> dict[str, LookThrough]:
+    """Rebuild each candidate fund from its own published composition.
+
+    **Level 2 of the provenance hierarchy, and it is only reached where level 1
+    could not be.** A fund with real stored history over the window keeps that
+    history; this is for the fund that did not exist yet, or had not listed, and
+    whose constituents largely did.
+
+    Each constituent is resolved by exactly the two rules a top-level holding is:
+
+      1. its own stored returns over the window, compounded, where its history
+         covers the window -- OBSERVED, at the constituent grain;
+      2. otherwise `beta * market_move`, with beta an OLS slope of that
+         constituent against the SAME benchmark whose measured move is being
+         carried, fitted over the constituent's own real post-inception history.
+
+    A constituent that reaches neither resolves to nothing, and
+    `modeled.look_through` refuses the whole fund if too little of it resolves.
+
+    **The composition is today's and the arithmetic cannot pretend otherwise.**
+    `etf_holding` accumulates snapshots but nothing in this database holds a
+    2008 constituent list for a fund that listed in 2024, so what this produces
+    is what a basket like the one the fund holds NOW would have done. That is a
+    different claim from the fund's historical performance, it is labelled
+    `LOOKTHROUGH` rather than `OBSERVED` for exactly that reason, and the note
+    on every such holding says so in words.
+    """
+    out: dict[str, LookThrough] = {}
+    if not candidates or benchmark is None:
+        return out
+
+    # **Every read below is inside ONE savepoint, and that is not tidiness.**
+    #
+    # These run on the REQUEST's connection, beside `replay_comparison` and the
+    # benchmark availability read that follow them in `scenarios_screen`. In
+    # Postgres a single failed statement aborts the whole transaction, so a
+    # statement timeout here -- caught and turned into an empty result by the
+    # `except` below, exactly as intended -- would leave every LATER statement
+    # on that connection raising `InFailedSqlTransaction`, each caught by
+    # somebody else's handler and reported as something unrelated. The reader
+    # would be told the benchmark comparison could not be built, for a fault in
+    # a fund's composition. This codebase has already shipped that defect once,
+    # in RC16 Part 2.6.1's `tickers_with_composition`, and the fix is the same
+    # one: roll the failure back locally and leave the caller's transaction
+    # usable.
+    try:
+        with conn.transaction():
+            return _rebuild(
+                conn,
+                candidates,
+                start=start,
+                end=end,
+                session_floor=session_floor,
+                market_move=market_move,
+                benchmark=benchmark,
+            )
+    except Exception:  # noqa: BLE001 - one level of the hierarchy, never the page
+        log.exception("look-through: the composition pass failed")
+        # **Named, not silent.** A lost rebuild drops those holdings to level 3
+        # or 4, which changes the coverage figures and can push the whole
+        # estimate under the usable floor. `LOOKTHROUGH_FAILED` is the sentinel
+        # the caller turns into a warning, so a reader is told the rebuild was
+        # lost rather than being shown a thinner result with no explanation.
+        return {LOOKTHROUGH_FAILED: LookThrough(
+            ticker=LOOKTHROUGH_FAILED,
+            move=None,
+            resolved=0.0,
+            disclosed=0.0,
+            constituents=0,
+            reason=(
+                "The published compositions could not be read, so no fund was "
+                "rebuilt from its holdings. Every fund below is estimated from "
+                "its own sensitivity instead, or is unavailable. This is a "
+                "failure rather than a finding: it does not mean these funds "
+                "have no composition."
+            ),
+        )}
+
+
+#: The key `_lookthrough` returns a failure under. Not a ticker -- a ticker is
+#: what every other key is, and a sentinel that could collide with one is a
+#: fund silently acquiring somebody else's refusal.
+LOOKTHROUGH_FAILED = "*"
+
+
+def _rebuild(
+    conn: Any,
+    candidates: Sequence[str],
+    *,
+    start: date,
+    end: date,
+    session_floor: float,
+    market_move: float,
+    benchmark: Any,
+) -> dict[str, LookThrough]:
+    """The look-through pass proper. Runs inside `_lookthrough`'s savepoint."""
+    out: dict[str, LookThrough] = {}
+    compositions: dict[str, dict[str, Any]] = {}
+    for ticker in candidates:
+        snapshot = risk_store.preferred_snapshot(conn, ticker)
+        if snapshot and snapshot.get("constituents"):
+            compositions[ticker] = snapshot
+    if not compositions:
+        return out
+
+    # **Every weighted row, including the ones with no usable ticker.**
+    #
+    # The investable rows are what gets PRICED; the rest -- cash, a bill with
+    # no symbol, a currency line -- are what the fund is still made of. Dropping
+    # them from the denominator was a review finding and a real one: a fund 60%
+    # in unsymbolled bills would have read as 100% published and 100% resolved,
+    # and the floors that exist to stop a rescale asserting something could
+    # never have fired on it. They are carried with a move of `None`, so they
+    # count as published and unresolved, which is what they are.
+    universe = {
+        str(row.get("key") or "").upper()
+        for snapshot in compositions.values()
+        for row in snapshot["constituents"]
+        if row.get("key") and row.get("weight") is not None
+    }
+    if not universe:
+        return out
+
+    # **Narrowed to what the security master actually knows, before the bars.**
+    # Most of a broad fund's constituents are not securities this deployment
+    # holds -- SPY publishes 250 names against a master of about thirty -- and
+    # `build_security_inputs` would answer `unknown_ticker` for every one of
+    # them after `load_price_bars` had already been asked for their history.
+    known = portfolio_store.security_facts(conn, sorted(universe))
+    wanted = sorted(t for t in universe if getattr(known.get(t), "known", False))
+
+    series = _security_series(conn, wanted) if wanted else {}
+    market = _benchmark_days(conn, benchmark) if wanted else {}
+
+    moves: dict[str, float | None] = {}
+    measured: set[str] = set()
+    for ticker in wanted:
+        column = series.get(ticker)
+        if column is None:
+            moves[ticker] = None
+            continue
+        observed, _sessions = _window_return(column, start, end, session_floor)
+        if observed is not None:
+            moves[ticker] = observed
+            measured.add(ticker)
+            continue
+        slope = _paired_beta(column, market) if market else None
+        # **Never zero for an unmeasurable constituent.** A beta of zero asserts
+        # the security is uncorrelated with the market, which is a strong claim
+        # and usually a false one; the absence of a slope is a different
+        # statement and is carried as one.
+        moves[ticker] = None if slope is None else slope * market_move
+
+    for ticker, snapshot in compositions.items():
+        pairs: list[tuple[float, float | None]] = []
+        observed_count = 0
+        for row in snapshot["constituents"]:
+            weight = row.get("weight")
+            if weight is None:
+                continue
+            key = str(row.get("key") or "").upper()
+            move = moves.get(key) if key else None
+            if move is not None and key in measured:
+                observed_count += 1
+            pairs.append((float(weight), move))
+        disclosed = snapshot.get("disclosed_weight")
+        out[ticker] = look_through(
+            ticker,
+            pairs,
+            disclosed=float(disclosed) if disclosed else None,
+            observed=observed_count,
+        )
+    return out
+
+
 def modeled_stress(
     conn: Any,
     definition: ScenarioDefinition,
@@ -887,6 +1226,11 @@ def modeled_stress(
         for h in coverage.holdings
         if h.covered and expected > 0 and h.sessions >= floor
     )
+    # How many of the window's sessions each holding's OWN history covers, kept
+    # so the holding table can show the evidence behind an observed row rather
+    # than asserting one. Read from the coverage pass, which is the thing that
+    # counted them.
+    observed_sessions_by = {h.ticker: int(h.sessions) for h in coverage.holdings}
     uncovered = frozenset(
         h.ticker for h in coverage.holdings if h.ticker not in observable
     )
@@ -937,26 +1281,138 @@ def modeled_stress(
                     portfolio_id,
                 )
 
+    # --- LEVEL 2. A fund with no history of its own, rebuilt from its holdings.
+    #
+    # Only for holdings level 1 could not answer, and only for securities typed
+    # as funds -- an ordinary share has no composition and asking for one is a
+    # query per holding that can only ever come back empty. `is_fund_candidate`
+    # is the same predicate the master Bloomberg workbook uses to decide which
+    # securities to request a composition FOR, so the set this looks through is
+    # by construction the set Ramos has compositions for.
+    lookthrough: dict[str, LookThrough] = {}
+    candidates: list[str] = []
+    try:
+        facts = portfolio_store.security_facts(conn, list(state.tickers))
+        candidates = [
+            ticker
+            for ticker in state.tickers
+            if ticker not in observed
+            and etf.is_fund_candidate(getattr(facts.get(ticker), "asset_type", None))
+        ]
+        lookthrough = _lookthrough(
+            conn,
+            candidates,
+            start=window.start,
+            end=window.end,
+            session_floor=floor,
+            market_move=market_move,
+            benchmark=benchmark,
+        )
+    except Exception:  # noqa: BLE001 - one level of the hierarchy, never the page
+        # Only a fault building the CANDIDATE list can reach here; the pass
+        # itself has its own savepoint and returns the sentinel rather than
+        # raising. Either way the reader is told, below.
+        log.exception("modeled stress: look-through pass failed for %s", portfolio_id)
+        lookthrough = {LOOKTHROUGH_FAILED: LookThrough(
+            ticker=LOOKTHROUGH_FAILED,
+            move=None,
+            resolved=0.0,
+            disclosed=0.0,
+            constituents=0,
+            reason=(
+                "The published compositions could not be read, so no fund was "
+                "rebuilt from its holdings."
+            ),
+        )}
+
+    # **A lost rebuild is a warning, not a quieter number.**
+    #
+    # The first version set `lookthrough = {}` and a comment claimed the table
+    # and the coverage figures "both show" the loss. They do not: `_tag` finds
+    # no entry, writes no reason, and the holding simply appears on the beta
+    # path -- indistinguishable from a fund that has no stored composition at
+    # all. It can also push `represented` under the usable floor and withdraw
+    # the whole figure, for a reason the reader is never given. A failure is not
+    # an absence, which is a rule this codebase states in five other places.
+    lookthrough_failure = lookthrough.pop(
+        LOOKTHROUGH_FAILED, None
+    )
+
+    rebuilt = {
+        ticker: result.move
+        for ticker, result in lookthrough.items()
+        if result.move is not None
+    }
+
     moves, _diagnostics, status, note = propagate_market_beta(
         state,
         market_move,
         betas,
-        overrides=observed,
+        # **Level 1 wins, then level 2.** `observed` is applied first and is
+        # never overwritten: real stored history is not replaced by a rebuild
+        # because a rebuild is easier, which is the rule the provenance
+        # hierarchy exists to state. `rebuilt` only ever carries tickers that
+        # are not in `observed`, because that is how `candidates` was built.
+        overrides={**rebuilt, **observed},
         benchmark_label=benchmark_label,
     )
 
-    holdings = [
-        StressedHolding(
+    def _tag(move: SecurityMove) -> StressedHolding:
+        """One propagated move, in this product's own vocabulary.
+
+        **A rebuilt fund is re-tagged here and that is deliberate.**
+        `propagate_market_beta` takes an override and reports it `DIRECT`,
+        which `provenance_of` reads as OBSERVED -- correct for level 1, where
+        the override IS the security's own stored return, and false for level
+        2, where it is a weighted sum over a composition. The override
+        mechanism is reused because it is the one place a per-security move
+        enters the shock; what must not be reused is the word, so the tag is
+        corrected from the look-through result rather than inferred from the
+        move.
+        """
+        rebuild = lookthrough.get(move.ticker)
+        if rebuild is not None and rebuild.move is not None:
+            return StressedHolding(
+                ticker=move.ticker,
+                weight=move.weight,
+                move=move.move,
+                contribution=move.contribution,
+                provenance=StressProvenance.LOOKTHROUGH,
+                note=(
+                    f"Rebuilt from {rebuild.constituents} of this fund's "
+                    "published holdings, each measured over this window or "
+                    "modeled from its own history. The composition is the one "
+                    "Ramos holds today, not the one the fund held during the "
+                    "event, so this is what a basket like it would have done "
+                    "rather than what this fund did."
+                ),
+                resolved_share=rebuild.resolved,
+                disclosed_share=rebuild.disclosed,
+                constituents=rebuild.constituents,
+            )
+        note = move.note
+        if rebuild is not None and rebuild.reason:
+            # The fund WAS offered a rebuild and refused one. Saying why beside
+            # the beta estimate is the difference between "modeled because that
+            # is all there is" and "modeled because the rebuild was declined,
+            # and here is the threshold it missed".
+            note = f"{note} {rebuild.reason}".strip()
+        return StressedHolding(
             ticker=move.ticker,
             weight=move.weight,
             move=move.move,
             contribution=move.contribution,
             provenance=provenance_of(move),
             coefficient=move.coefficient,
-            note=move.note,
+            note=note,
+            observed_sessions=(
+                observed_sessions_by.get(move.ticker)
+                if move.ticker in observed
+                else None
+            ),
         )
-        for move in moves
-    ]
+
+    holdings = [_tag(move) for move in moves]
 
     # **A holding the risk model dropped is still in the book.**
     #
@@ -1008,7 +1464,7 @@ def modeled_stress(
         )
 
     rows = tuple(sorted(holdings, key=lambda h: -abs(h.weight)))
-    impact, direct, modeled_share, unavailable = summarise(rows)
+    impact, direct, lookthrough_share, modeled_share, unavailable = summarise(rows)
     warnings: list[str] = []
     if observable and not observed:
         # Said out loud. Holdings with real history over this window were found
@@ -1025,11 +1481,49 @@ def modeled_stress(
             "contributes nothing to the figure above. Its weight is kept in the "
             "denominator rather than being rescaled away."
         )
+    if lookthrough_failure is not None and candidates:
+        warnings.append(
+            f"{lookthrough_failure.reason} Every fund below is estimated from "
+            "its own sensitivity instead, or is unavailable. This is a failure "
+            "rather than a finding: it does not mean these funds have no "
+            "published composition."
+        )
     if bench_replay.status is ScenarioStatus.PARTIAL_COVERAGE:
         warnings.append(
             f"{benchmark_label or 'The benchmark'} itself has only partial history "
             "over this window, so the market move it supplies is measured over "
             "fewer sessions than the window holds."
+        )
+
+    # **The usable-coverage floor, and it is a different question from the
+    # replay's.** `replay` asks how much of the book has stored bars inside the
+    # window and refuses below 80%, which is right and unchanged -- a third of a
+    # book is not a stand-in for the book. This asks how much of the book
+    # resolved to SOME defensible basis: observed history, a rebuild from a
+    # published composition, or a measured sensitivity. A modern book over 2008
+    # scores a third on the first question and can legitimately score most of
+    # the way on the second.
+    #
+    # It still fails closed. A book that is 40% unavailable reports no figure,
+    # because an impact covering 60% of gross exposure is not this portfolio's
+    # impact however carefully it is labelled.
+    represented = direct + lookthrough_share + modeled_share
+    # The epsilon is not decoration. `represented` is a sum of ratios of sums of
+    # floats, so a book that is exactly 80% represented computes
+    # 0.7999999999999999 about as often as it computes 0.8 -- and refusing a
+    # figure for a book that meets the policy, in a sentence quoting "80.0%"
+    # back at the reader, is the least explicable failure this gate could have.
+    if status is not ScenarioStatus.INSUFFICIENT_HISTORY and (
+        represented < USABLE_COVERAGE_FLOOR - COVERAGE_EPSILON
+    ):
+        status = ScenarioStatus.INSUFFICIENT_HISTORY
+        note = (
+            f"{represented * 100:.1f}% of this book's gross exposure could be "
+            "measured, rebuilt from a published composition, or modeled from a "
+            f"measured sensitivity. Below "
+            f"{USABLE_COVERAGE_FLOOR * 100:.0f}% the remaining holdings are not "
+            "a stand-in for the book, so no estimated impact is reported. The "
+            "per-holding detail below is unaffected."
         )
 
     if status is ScenarioStatus.INSUFFICIENT_HISTORY:
@@ -1039,6 +1533,7 @@ def modeled_stress(
             market_move=market_move,
             holdings=rows,
             direct_share=direct,
+            lookthrough_share=lookthrough_share,
             modeled_share=modeled_share,
             unavailable_share=unavailable,
             cash_weight=_cash_fraction(state, draft),
@@ -1055,6 +1550,7 @@ def modeled_stress(
         holdings=rows,
         impact=impact,
         direct_share=direct,
+        lookthrough_share=lookthrough_share,
         modeled_share=modeled_share,
         unavailable_share=unavailable,
         cash_weight=_cash_fraction(state, draft),

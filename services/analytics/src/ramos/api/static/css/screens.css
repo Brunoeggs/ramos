@@ -3817,50 +3817,125 @@ a.chip:focus-visible {
 
 /* ---------------------------------------------------- Strategies (RC16 P2) */
 
-/* The objective chooser. `.radio-card` and `.radio-row` were emitted by this
-   screen and styled NOWHERE -- grepped the whole stylesheet tree, zero rules --
-   so the five options rendered as bare stacked labels whose only clickable area
-   was the text itself. Native semantics were always correct (fieldset/legend,
-   label wraps input, the global focus ring applies), so nothing was unusable;
-   what was missing was the target. A radio whose hit area is the width of its
-   own words is a hard thing to press on a touch screen, which is what WCAG's
-   target-size guidance is about. */
-.radio-row {
-  display: grid;
-  gap: var(--s-2);
+/* The objective chooser, RC16.1.
+
+   It was fifteen `.radio-card` labels in a `.radio-row` grid -- every method in
+   the catalog expanded, with its own paragraph, permanently, above the
+   constraints. Those two classes were emitted by this screen and by nothing
+   else, so they are gone with the markup rather than left as rules describing
+   an element the application no longer produces.
+
+   What replaces them needs almost no styling: a `<select>` is a native control
+   this stylesheet already dresses through `.field select`, it is keyboard
+   operable and screen-reader labelled for free, and `<optgroup>` gives the four
+   catalog families their headings without a second grouping convention. */
+
+/* The chosen method's own sentence. Every objective's is in the document and
+   exactly one is visible, so `strategies.js` swaps `hidden` rather than writing
+   text -- which is what keeps strings out of that file. `[hidden]` already
+   means display:none; this only stops a later rule on `.hint` overriding it,
+   which would show fifteen descriptions at once and undo the whole change. */
+.method-describes[hidden] { display: none; }
+.method-describes { display: block; }
+
+/* The full catalogue, behind "What each method does". A definition list
+   because that is what it is: fifteen names and what each one means. */
+.method-list { margin: 0; }
+.method-list dt { font-weight: 600; margin-top: var(--s-3); }
+.method-list dt:first-child { margin-top: 0; }
+.method-list dd {
+  margin: var(--s-1) 0 0;
+  color: var(--ink-2);
+  font-size: var(--t-micro);
+  max-width: 68ch;
 }
 
-.radio-card {
+/* The two scenario methods, both described. The live one is marked with a rule
+   and a weight rather than with colour alone, and carries a visually hidden
+   "(showing)" so the distinction survives in a screen reader. */
+.method-pairs {
   display: grid;
-  grid-template-columns: auto 1fr;
   gap: var(--s-3);
-  align-items: start;
-  padding: var(--s-3);
+  margin-top: var(--s-3);
+}
+
+.method-pair {
+  padding-left: var(--s-3);
+  border-left: 2px solid var(--rule);
+}
+
+.method-pair.on { border-left-color: var(--accent); }
+.method-pair .hint { display: block; margin-top: var(--s-1); max-width: 68ch; }
+
+/* The caveat row, RC16.1.
+
+   Every warning on this screen used to be one `<ul>` inside one highlighted
+   callout: the unaligned benchmark, the absent inflation series, the in-sample
+   disclosure and a solver that stopped without settling, four unrelated
+   concepts under one icon and several hundred words, opening every successful
+   analysis. A reader learns to skip a block that size, and what they then skip
+   is the in-sample disclosure.
+
+   So severity is the chip and methodology is behind it. Each condition is one
+   short line; `<details>` carries the paragraph. Nothing was deleted -- every
+   sentence is still in the document, which is what makes this a presentation
+   change rather than a reduction in disclosure. */
+.caveat-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s-2);
+  margin: var(--s-3) 0;
+  padding: 0;
+  list-style: none;
+}
+
+/* The row is a `<ul>` so a screen reader announces how many caveats there are.
+   Its items carry no marker and no width of their own -- the `.caveat` inside
+   each one is the box. */
+.caveat-row > li { display: contents; }
+
+/* Each one is its own box so an open disclosure pushes the row down rather
+   than stretching its neighbours. `100%` once open, because a paragraph of
+   methodology wrapped into a third of the row is unreadable. */
+.caveat {
+  flex: 0 1 auto;
+  max-width: 100%;
+  padding: var(--s-2) var(--s-3);
   border: var(--hair) solid var(--rule);
   border-radius: var(--r-sm);
   background: var(--surface);
-  cursor: pointer;
-  transition: border-color var(--d-fast) ease, background var(--d-fast) ease;
 }
 
-.radio-card:hover { background: var(--sunken); }
+/* **Full width always, rather than only once open.**
+   `flex-basis: 100%` applied on open moved the control a reader had just
+   activated: it wrapped onto its own row, its summary jumped down a line and
+   its siblings jumped up. At magnification that is losing the thing you just
+   clicked. Four of these fit on one line at the cost of a reflow on every
+   interaction, which is the wrong trade for a set that is usually one or two
+   items and is read rather than scanned. */
+.caveat { flex-basis: 100%; }
 
-/* The checked state is carried by the border and the background together, not
-   by colour alone -- and the radio itself remains visible inside the card, so
-   the native indicator is still the primary signal. */
-.radio-card:has(input:checked) {
-  border-color: var(--accent);
-  background: var(--accent-soft);
+.caveat > summary { font-size: var(--t-micro); }
+
+/* Tone is carried by the left border AND by the words in the summary, never by
+   colour alone -- "Benchmark comparison unavailable" says what it is with the
+   stylesheet switched off. */
+.caveat-warn  { border-left: 2px solid var(--warn); }
+.caveat-quiet { border-left: 2px solid var(--rule); }
+
+.caveat .disclosure-body {
+  font-size: var(--t-micro);
+  color: var(--ink-2);
+  max-width: 68ch;
 }
 
-/* Focus belongs to the card when the input inside it has focus, or the ring
-   would be drawn around a control the padding has visually absorbed. */
-.radio-card:focus-within {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-}
+.caveat .disclosure-body ul { margin: 0; padding-left: var(--s-4); }
+.caveat .disclosure-body li + li { margin-top: var(--s-2); }
 
-.radio-card .hint { color: var(--ink-2); }
+@media (max-width: 720px) {
+  /* Four chips across a phone is four truncated lines. */
+  .caveat { flex-basis: 100%; }
+}
 
 /* The two allocations, side by side and then stacked. `1fr 1fr` rather than
    `auto-fit`: these two cards are a comparison, and a grid that reflowed one
@@ -4575,6 +4650,14 @@ a.chip:focus-visible {
    the Part 8 tables need their own. Without it the ticker beside a name, the
    Portfolio/Asset kind word and the year beside a best-year figure all render
    at body size and colour, and read as content rather than as annotation. */
+/* RC16.1: the modeled stress table's Evidence column, which says what each
+   row's basis actually rests on -- session counts, a resolved share, the
+   benchmark a beta was fitted against, or the reason there is nothing. It is
+   annotation beside a figure rather than a figure, so it takes the same
+   treatment every other `.u-sub` does. Added here because this stylesheet
+   declares `.u-sub` per surface by deliberate convention; without its own rule
+   the column would render at body weight and read as a measurement. */
+#stress-holdings .u-sub,
 #assets-correlations .u-sub,
 .asset-table .u-sub {
   display: block;

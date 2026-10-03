@@ -122,6 +122,16 @@ SANCTIONED = {
     # `marketdata/sources.py` was created so an engine read-path would not have
     # to cross the line to get it.
     "pipeline/funds.py": "reads the ETF contract -- units, buckets -- never the store",
+    # RC16.1. The modeled historical stress asks `etf.is_fund_candidate` which
+    # of a book's holdings are worth looking for a composition for -- the same
+    # predicate `pipeline/enrichment.py` uses to decide which securities the
+    # master workbook requests one FOR, which is why it must be the same
+    # function and not a second list of asset types. It reads nothing else from
+    # the package, and it reaches no stored advisor value: the compositions it
+    # then loads come from `db/risk.py`, which is market reference data Ramos
+    # has consumed since Phase 0 and which deliberately does not appear in this
+    # table. No Bloomberg STATISTIC crosses, which is what the rule is about.
+    "pipeline/scenarios.py": "asks the ETF contract which holdings are funds",
     "api/funds.py": "the drill-down screen; orders the exposure buckets",
     # The advisor's model sheet, and the same crossing as `pipeline/funds.py`
     # one line up: it imports `enrichment.etf.is_confirmed_fund` to decide

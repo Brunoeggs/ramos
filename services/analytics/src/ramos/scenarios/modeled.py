@@ -63,15 +63,21 @@ import math
 from dataclasses import dataclass, field
 from datetime import date
 from enum import Enum
+from collections.abc import Sequence
 from typing import Any
 
 from ramos.scenarios.types import MoveSource, ScenarioStatus, SecurityMove
 
 __all__ = [
+    "LOOKTHROUGH_DISCLOSED_FLOOR",
+    "LOOKTHROUGH_RESOLVED_FLOOR",
     "RECONCILIATION_TOLERANCE",
+    "USABLE_COVERAGE_FLOOR",
+    "LookThrough",
     "ModeledStress",
     "StressProvenance",
     "StressedHolding",
+    "look_through",
     "provenance_of",
     "summarise",
 ]
@@ -97,6 +103,50 @@ RECONCILIATION_TOLERANCE = 1e-9
 #: every session would push sound holdings onto the beta path for no gain.
 OBSERVED_SESSION_FLOOR = 0.95
 
+#: How much of a fund must be DISCLOSED before its composition may stand in for
+#: it, and how much of that disclosure must itself resolve to a move.
+#:
+#: **Both floors exist to keep one renormalisation small enough to be honest.**
+#: A fund's own return is approximately the weighted sum over ALL its holdings.
+#: With only part of it resolvable, the best estimate of the whole is the
+#: weighted mean over the part -- which is a rescale, and rescaling a fund to
+#: its disclosed head is exactly the claim `etf_holding_summary.residual_weight`
+#: and `risk.lookthrough` were built to avoid making: SPY publishes 250 of 503
+#: holdings and IWM 250 of 1,941, and the undisclosed tail does not resemble the
+#: disclosed head.
+#:
+#: So look-through is offered only where the rescale is immaterial.
+#:
+#: **Both are measured against the WHOLE FUND, and getting that wrong was a
+#: review finding.** The resolved floor first read `resolved / covered`, which
+#: with a disclosed floor of 0.95 guarantees only `0.95 x 0.95 = 0.9025` of the
+#: fund -- a scale factor reaching 1.108, against the "within 1.053" the comment
+#: beside it claimed. Two floors composed into a weaker bound than either one
+#: stated. `resolved` is now compared against 1.0 directly, so the unresolved
+#: remainder really is at most five percent of the fund and the scale factor
+#: really is within 1.053 of one. The disclosed floor is kept because it fires
+#: FIRST and names a different repair: a fund publishing 44% of itself needs a
+#: better composition, not more price history.
+#:
+#: Below either floor the fund is NOT looked through; it falls back to its own
+#: beta, exactly as before.
+LOOKTHROUGH_DISCLOSED_FLOOR = 0.95
+LOOKTHROUGH_RESOLVED_FLOOR = 0.95
+
+#: How much of the book, by gross exposure, must resolve to SOME basis before a
+#: modeled stress figure is reported at all.
+#:
+#: Deliberately the same number as `scenarios.types.MINIMUM_GROSS_COVERAGE`,
+#: and deliberately not an import of it. That constant is the HISTORICAL
+#: coverage policy -- what fraction of the book a literal replay can speak for
+#: -- and the two answer different questions over different evidence: one counts
+#: stored bars inside the window, this one counts holdings that resolved to
+#: observed, look-through or modeled. Importing it would say the two are one
+#: policy and a later change to the replay floor would silently move this one.
+#: They agree today because 80% is this firm's threshold for "enough of the book
+#: to report on", and that judgement is the same in both places.
+USABLE_COVERAGE_FLOOR = 0.80
+
 
 class StressProvenance(str, Enum):
     """Where one holding's stressed move came from.
@@ -110,6 +160,12 @@ class StressProvenance(str, Enum):
 
     #: Real stored prices over the scenario window. It happened.
     OBSERVED = "observed"
+    #: Rebuilt from the fund's own published composition, each constituent then
+    #: observed or modeled in turn. **Not this fund's historical performance**
+    #: -- the composition is the one Ramos holds TODAY, so this says what a
+    #: basket like the one the fund holds now would have done, which is a
+    #: different claim from what the fund did and is labelled as one.
+    LOOKTHROUGH = "lookthrough"
     #: Estimated from this security's own measured sensitivity. It did not
     #: happen, and the screen has to say so.
     MODELED = "modeled"
@@ -151,6 +207,16 @@ class StressedHolding:
     #: needed no coefficient.
     coefficient: float | None = None
     note: str = ""
+    #: **Look-through only.** How much of the fund resolved to a move, and how
+    #: much of the fund its published composition covers at all. Carried so the
+    #: holding-level table can show what the estimate rests on rather than
+    #: asking a reader to take the number on trust.
+    resolved_share: float | None = None
+    disclosed_share: float | None = None
+    constituents: int = 0
+    #: The window a holding's OWN observations cover, where it has any. `None`
+    #: for a modeled or look-through holding, which observed nothing itself.
+    observed_sessions: int | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -161,6 +227,10 @@ class StressedHolding:
             "provenance": self.provenance.value,
             "coefficient": self.coefficient,
             "note": self.note,
+            "resolved_share": self.resolved_share,
+            "disclosed_share": self.disclosed_share,
+            "constituents": self.constituents,
+            "observed_sessions": self.observed_sessions,
         }
 
 
@@ -211,6 +281,8 @@ class ModeledStress:
     #: long/short book can be fully covered on net while most of its risk is
     #: missing.
     direct_share: float = 0.0
+    #: Gross exposure rebuilt from a fund's published composition.
+    lookthrough_share: float = 0.0
     modeled_share: float = 0.0
     unavailable_share: float = 0.0
     cash_weight: float = 0.0
@@ -221,8 +293,17 @@ class ModeledStress:
 
     @property
     def represented_share(self) -> float:
-        """How much of the book the impact figure actually speaks for."""
-        return self.direct_share + self.modeled_share
+        """How much of the book the impact figure actually speaks for.
+
+        Observed plus look-through plus modeled. **This is the availability test
+        for a modeled stress**, and it is a different question from the one
+        `Coverage.gross_covered` answers for a replay: that one asks how much of
+        the book has stored bars inside the window, and the answer for a book
+        holding 2024 listings is correctly a third. A modeled stress asks how
+        much of the book resolved to SOME defensible basis, which is what
+        `USABLE_COVERAGE_FLOOR` is measured against.
+        """
+        return self.direct_share + self.lookthrough_share + self.modeled_share
 
     @property
     def reconciles(self) -> bool:
@@ -232,13 +313,18 @@ class ModeledStress:
         because the first one alone could not fail.
 
         The shares summing to one is necessary and says almost nothing: they are
-        three slices of one tuple divided by that tuple's own total, so they sum
+        four slices of one tuple divided by that tuple's own total, so they sum
         to one whether or not the tuple is the whole book. The second term is
         what makes this a measurement -- the holdings accounted for here have to
         be as many as the book actually has, counted from the draft rather than
         from the same list being checked.
         """
-        total = self.direct_share + self.modeled_share + self.unavailable_share
+        total = (
+            self.direct_share
+            + self.lookthrough_share
+            + self.modeled_share
+            + self.unavailable_share
+        )
         if not self.holdings:
             return total == 0.0 and self.book_holdings == 0
         if abs(total - 1.0) > RECONCILIATION_TOLERANCE:
@@ -277,6 +363,7 @@ class ModeledStress:
             ),
             "observed_sessions": self.observed_sessions,
             "direct_share": self.direct_share,
+            "lookthrough_share": self.lookthrough_share,
             "modeled_share": self.modeled_share,
             "unavailable_share": self.unavailable_share,
             "represented_share": self.represented_share,
@@ -293,8 +380,8 @@ class ModeledStress:
 
 def summarise(
     holdings: tuple[StressedHolding, ...],
-) -> tuple[float | None, float, float, float]:
-    """`(impact, direct_share, modeled_share, unavailable_share)`.
+) -> tuple[float | None, float, float, float, float]:
+    """`(impact, direct, lookthrough, modeled, unavailable)`.
 
     Shares are of GROSS exposure and are computed from the weights the book
     carries today. Nothing is renormalized: the denominator is the whole book's
@@ -306,7 +393,7 @@ def summarise(
     """
     gross = math.fsum(abs(h.weight) for h in holdings)
     if gross <= 0.0:
-        return None, 0.0, 0.0, 0.0
+        return None, 0.0, 0.0, 0.0, 0.0
 
     def share(kind: StressProvenance) -> float:
         return (
@@ -314,9 +401,186 @@ def summarise(
         )
 
     direct = share(StressProvenance.OBSERVED)
+    lookthrough = share(StressProvenance.LOOKTHROUGH)
     modeled = share(StressProvenance.MODELED)
     unavailable = share(StressProvenance.UNAVAILABLE)
 
     placed = [h for h in holdings if h.contribution is not None]
     impact = math.fsum(h.contribution for h in placed) if placed else None
-    return impact, direct, modeled, unavailable
+    return impact, direct, lookthrough, modeled, unavailable
+
+
+@dataclass(frozen=True, slots=True)
+class LookThrough:
+    """One fund's window move, rebuilt from its own published composition.
+
+    `move` is `None` when the fund could not be rebuilt, and `reason` says which
+    of the three refusals applied. Nothing here is renormalised silently:
+    `resolved` and `disclosed` are both carried so a reader can see exactly how
+    much of the fund the estimate rests on.
+    """
+
+    ticker: str
+    move: float | None
+    #: Weight of the fund that resolved to a constituent move, as a fraction of
+    #: the fund rather than of the portfolio.
+    resolved: float
+    #: Weight of the fund its published composition covers at all.
+    disclosed: float
+    constituents: int
+    #: How the resolved constituents were resolved. **Carried because without it
+    #: a rebuild made entirely of beta estimates is indistinguishable from one
+    #: made of measured history, and the two are not the same claim.** The
+    #: holding-level table prints the split.
+    observed_constituents: int = 0
+    modeled_constituents: int = 0
+    reason: str = ""
+
+
+def look_through(
+    ticker: str,
+    constituents: Sequence[tuple[float, float | None]],
+    *,
+    disclosed: float | None = None,
+    observed: int = 0,
+) -> LookThrough:
+    """A fund's modeled window move from `(weight, move)` pairs. **Pure.**
+
+    Each pair is one published constituent: its weight as a fraction of the fund,
+    and the move estimated for it over the scenario window -- `None` where none
+    could be. Which of those moves is observed and which is itself modeled is
+    decided by the caller and recorded there; this function does the arithmetic
+    and the refusals, and nothing else.
+
+        move = sum(w_i * m_i) / sum(w_i)   over the constituents that resolved
+
+    **The division is a rescale and it is the reason both floors exist.** A
+    fund's return is the weighted sum over all of its holdings, so estimating it
+    from part of them means assuming the rest behaved like the part -- which is
+    the claim this codebase refuses to make about an ETF's undisclosed tail
+    everywhere else. It is permitted here only because the floors keep the part
+    at 95% or more of the whole, and the share it rests on is reported beside
+    the figure rather than being absorbed into it.
+
+    Refused, by name, when:
+
+      * the composition covers less than `LOOKTHROUGH_DISCLOSED_FLOOR` of the
+        fund -- a fund disclosing 44% of itself is not described by its top 250
+        names;
+      * less than `LOOKTHROUGH_RESOLVED_FLOOR` of the disclosure resolves to a
+        move -- constituents with no price history and no measurable
+        sensitivity;
+      * nothing resolves at all, or the resolved weight is not positive.
+
+    **A composition carrying a negative weight is refused outright**, and that
+    is the resolution of a contradiction review found between this code and its
+    own comment. The first version took `abs()` of every weight and then claimed
+    in prose that a published short reduced the fund's move; it did the opposite,
+    adding the short's move as though it were a long -- the exact error
+    `risk.decomposition` refuses to make one layer up.
+
+    Signing the numerator alone does not fix it, because the DIVISOR then has no
+    honest form: net resolved weight approaches zero for an offsetting
+    composition and the rescale explodes, while gross overstates the fund and
+    lets `resolved` exceed `disclosed` so the floors pass when they should not.
+    A long/short composition has no defensible single-scale rebuild, so it does
+    not get one. CLIP's shape -- positive bills against a negative cash line,
+    netting to 100% and grossing to 110% -- is the real case this refuses, and
+    refusing costs it nothing: it has its own long history and is measured or
+    modeled like any other holding.
+
+    A refusal returns `move=None`, never a zero and never a partial figure
+    presented as a whole one.
+    """
+    # **No metric in this application is ever NaN or infinity**, and a
+    # composition comes from a database rather than from a constructor that
+    # already refused one. A NaN weight would sail through every comparison
+    # below -- `nan < 0.95` is False, so the floors would PASS -- and return
+    # `move=nan`, which `Metric.of` and the `design.py` formatters would then
+    # each refuse further downstream, having already been counted into the
+    # represented share. Dropped at the door instead: a row whose weight is not
+    # a real number is not a published weight, and a move that is not a real
+    # number did not resolve.
+    pairs = [
+        (float(w), m if m is not None and math.isfinite(m) else None)
+        for w, m in constituents
+        if w
+    ]
+    count = sum(1 for _, m in pairs if m is not None)
+    unreadable = [w for w, _ in pairs if not math.isfinite(w)]
+    negative = [w for w, _ in pairs if w < 0.0]
+    published = math.fsum(w for w, _ in pairs)
+    # The summary's own disclosed weight where the caller has one and it says
+    # something, because that is the fund's statement about itself. A NULL
+    # `disclosed_weight` is coerced to 0.0 one layer down, so zero means "the
+    # summary does not know" rather than "the fund publishes nothing" -- the
+    # published rows are the fallback, and `_lookthrough` now hands over EVERY
+    # weighted row including the ones with no usable ticker, so that fallback is
+    # the whole composition rather than only its investable part.
+    covered = (
+        float(disclosed) if disclosed is not None and disclosed > 0.0 else published
+    )
+    resolved = math.fsum(w for w, m in pairs if m is not None)
+
+    def no(reason: str) -> LookThrough:
+        return LookThrough(
+            ticker=ticker,
+            move=None,
+            resolved=resolved,
+            disclosed=covered,
+            constituents=count,
+            observed_constituents=min(observed, count),
+            modeled_constituents=max(0, count - min(observed, count)),
+            reason=reason,
+        )
+
+    if unreadable:
+        # **Refused, not dropped.** Skipping the row would take its weight out
+        # of the denominator too, so a fund with one unreadable line would read
+        # as fully published and fully resolved -- the floors would pass on a
+        # composition nobody can total. A weight that is not a real number means
+        # this snapshot cannot be totalled, which is a refusal.
+        return no(
+            f"{ticker} publishes {len(unreadable)} holding(s) whose weight is "
+            "not a readable number, so its composition cannot be totalled."
+        )
+    if not pairs or covered <= 0.0 or not math.isfinite(covered):
+        return no(f"{ticker} has no stored composition to rebuild it from.")
+    if negative:
+        return no(
+            f"{ticker} publishes {len(negative)} holding(s) at a negative "
+            "weight, so it has no single scale a rebuild could be measured on. "
+            "It is estimated from its own sensitivity instead rather than "
+            "having a short counted as a long."
+        )
+    if covered < LOOKTHROUGH_DISCLOSED_FLOOR:
+        return no(
+            f"{ticker} publishes {covered * 100:.1f}% of itself, below the "
+            f"{LOOKTHROUGH_DISCLOSED_FLOOR * 100:.0f}% a rebuild needs. Its "
+            "undisclosed remainder is not assumed to resemble what it does "
+            "publish."
+        )
+    if resolved <= 0.0:
+        return no(
+            f"None of {ticker}'s published holdings could be measured or "
+            "modeled over this window."
+        )
+    # **Against the whole fund, not against what it discloses.** See the note on
+    # the floors: composing two 95% checks guarantees only 90.25%.
+    if resolved < LOOKTHROUGH_RESOLVED_FLOOR:
+        return no(
+            f"Only {resolved * 100:.1f}% of {ticker} could be measured or "
+            f"modeled holding by holding, below the "
+            f"{LOOKTHROUGH_RESOLVED_FLOOR * 100:.0f}% a rebuild needs."
+        )
+
+    weighted = math.fsum(w * m for w, m in pairs if m is not None)
+    return LookThrough(
+        ticker=ticker,
+        move=weighted / resolved,
+        resolved=resolved,
+        disclosed=covered,
+        constituents=count,
+        observed_constituents=min(observed, count),
+        modeled_constituents=max(0, count - min(observed, count)),
+    )

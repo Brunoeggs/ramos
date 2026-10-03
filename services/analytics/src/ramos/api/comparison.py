@@ -895,8 +895,9 @@ def _selector(
     registry: list[Any],
     chosen_portfolio: str,
     chosen_benchmark: str,
+    window: str = "",
 ) -> str:
-    """Which portfolio, against which benchmark. Plain links, no scripting.
+    """Which portfolio, against which benchmark. No scripting.
 
     The engine compares any number of subjects; this screen offers one portfolio
     against one benchmark, which is what a line chart and a verdict can carry. The
@@ -916,34 +917,36 @@ def _selector(
     # half of this control is a choice. The portfolio links are dropped rather than
     # rendered inert.
     fixed = workspace.active() is not None
+    # The window travels with the model too, for the reason it travels with the
+    # benchmark: changing which book is on screen is not a request to change
+    # the period it is measured over.
+    hold = f"&amp;window={esc(window)}" if window else ""
     portfolio_links = "" if fixed else "".join(
         link(
             p["name"],
-            f"/benchmarks?portfolio={esc(str(p['id']))}&benchmark={esc(chosen_benchmark)}",
+            f"/benchmarks?portfolio={esc(str(p['id']))}"
+            f"&amp;benchmark={esc(chosen_benchmark)}{hold}",
             str(p["id"]) == chosen_portfolio,
         )
         for p in portfolios
     )
-    benchmark_links = "".join(
-        link(
-            b.definition.name,
-            f"/benchmarks?portfolio={esc(chosen_portfolio)}&benchmark={esc(b.definition.key)}",
-            b.definition.key == chosen_benchmark,
-            b.note,
-        )
-        for b in registry
-        if b.available
-    )
 
+    control = benchmark_control(chosen_portfolio, chosen_benchmark, registry, window)
+    if not control:
+        return ""
     return (
         '<div class="setting-group">'
-        + d.section(
-            f'<div class="actions">{portfolio_links}</div>',
-            heading="Portfolio",
-            meta=f"{len(portfolios)} saved",
+        + (
+            d.section(
+                f'<div class="actions">{portfolio_links}</div>',
+                heading="Portfolio",
+                meta=f"{len(portfolios)} saved",
+            )
+            if portfolio_links
+            else ""
         )
         + d.section(
-            f'<div class="actions">{benchmark_links}</div>',
+            control,
             heading="Benchmark",
             meta=f"{sum(1 for b in registry if b.available)} available",
             note="Every benchmark here is an exchange-traded fund standing in for "
@@ -952,6 +955,68 @@ def _selector(
                  "index is real and is not corrected for.",
         )
         + "</div>"
+    )
+
+
+def benchmark_control(
+    chosen_portfolio: str,
+    chosen_benchmark: str,
+    registry: list[Any],
+    window: str = "",
+) -> str:
+    """Which index every relative figure on this screen is measured against.
+
+    **A real `<select>` inside a GET form, and the submit button is real too.**
+    This was eight link-buttons at the very bottom of the page, below the
+    attribution and overlap tables -- so the control that decides what the two
+    charts at the TOP are drawn against was the last thing on the screen, and a
+    reader looking at the Growth chart had no visible way to change it. It is a
+    labelled dropdown beside the timeframe now, above the figures it governs.
+
+    **It carries the window.** The links it replaces named `portfolio` and
+    `benchmark` and nothing else, so choosing a different index silently reset a
+    1Y comparison to MAX -- the same defect this codebase already recorded on the
+    Stats screen's own `_href`, where changing the benchmark reset the timeframe,
+    the subjects and the columns. One definition of "the whole state", and the
+    hidden field below is it.
+
+    No scripting: the form submits on the button, so this works with JavaScript
+    off exactly as the links did. There is deliberately no `onchange` submit --
+    a select that navigates the moment a keyboard user arrows past an option is
+    a control they cannot reach the end of.
+    """
+    options = "".join(
+        f'<option value="{esc(b.definition.key)}"'
+        + (" selected" if b.definition.key == chosen_benchmark else "")
+        + f">{esc(b.definition.name)}</option>"
+        for b in registry
+        if b.available
+    )
+    if not options:
+        return ""
+    ws = workspace.active()
+    action = (
+        workspace.href(ws.model_id, "/benchmarks") if ws is not None else "/benchmarks"
+    )
+    hidden = ""
+    if ws is None and chosen_portfolio:
+        hidden += (
+            f'<input type="hidden" name="portfolio" value="{esc(chosen_portfolio)}">'
+        )
+    if window:
+        hidden += f'<input type="hidden" name="window" value="{esc(window)}">'
+    return (
+        f'<form method="get" action="{esc(action)}" class="field-row cmp-benchmark">'
+        f"{hidden}"
+        '<div class="field">'
+        '<label for="cmp-benchmark">Benchmark</label>'
+        f'<select id="cmp-benchmark" name="benchmark">{options}</select>'
+        "</div>"
+        '<div class="field">'
+        '<button class="btn primary" type="submit">'
+        '<span class="btn-label">Compare</span></button>'
+        "</div>"
+        "</form>"
     )
 
 
@@ -1209,6 +1274,7 @@ def _render(
             title=f"Benchmarks / {esc(title)} / {d.APP_NAME}",
             section=SECTION,
             health=d.health_chip(True, "connected"),
+            scripts=("js/chart.js",),
         )
 
     key = subject["key"] if subject else ""
@@ -1220,11 +1286,13 @@ def _render(
     # this screen are measured over the one window it selects.
     # The tab marks the window that was MEASURED. `frame` is `None` on every
     # fallback path, so MAX is current and the caption agrees with it.
-    body += _frames(
-        chosen_portfolio,
-        chosen_benchmark,
-        offers,
-        frame.key if frame is not None else timeframes.DEFAULT,
+    current_window = frame.key if frame is not None else timeframes.DEFAULT
+    body += _frames(chosen_portfolio, chosen_benchmark, offers, current_window)
+    # **Above the charts it governs.** Both overlays, every relative metric, the
+    # attribution and the overlap table are measured against whatever this names,
+    # and it used to be the last control on the page.
+    body += _selector(
+        portfolios, registry, chosen_portfolio, chosen_benchmark, current_window
     )
     body += _verdict_panel(payload["verdicts"].get(key, {}))
     body += _overlay(
@@ -1279,7 +1347,6 @@ def _render(
         payload["overlap"].get(key, {}), subject_label, benchmark_label
     )
     body += _conflicts(payload)
-    body += _selector(portfolios, registry, chosen_portfolio, chosen_benchmark)
     body += _registry_panel(registry)
     body += _methodology(payload)
 
@@ -1288,4 +1355,5 @@ def _render(
         title=f"Benchmarks / {esc(title)} / {d.APP_NAME}",
         section=SECTION,
         health=d.health_chip(True, "connected"),
+        scripts=("js/chart.js",),
     )

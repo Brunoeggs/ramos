@@ -1172,7 +1172,16 @@ def test_optimising_writes_nothing(monkeypatch):
 
 
 def test_the_selector_offers_every_objective_and_sends_its_own_value():
-    """Fifteen cards, each carrying the enum value the server parses back."""
+    """One dropdown, fifteen options, each carrying the value the server parses.
+
+    RC16.1 replaced fifteen `radio-card` labels with a single `<select>` -- the
+    catalog and the submitted identifiers are untouched, so what this asserts is
+    unchanged in substance: every objective is offered exactly once, under its
+    own enum value, and `parse_objective` reads that value back to the member it
+    came from. The count is of OPTIONS now rather than of cards, and the
+    grouping is asserted beside it because `optgroup` is where the menu could
+    silently stop matching `_FAMILY`.
+    """
     from ramos.api.optimizer import _form
     from ramos.pipeline import optimize as pipeline
 
@@ -1180,10 +1189,26 @@ def test_the_selector_offers_every_objective_and_sends_its_own_value():
         [{"id": "p1", "name": "Model 1"}], "p1", "min_variance",
         "35", "0", "0", "1", "", "5", "12", "95", "2", "4", "4",
     )
-    assert html.count("radio-card") == len(Objective)
+    # **The objective control alone.** The form also carries a portfolio
+    # `<select>`, so counting options over the whole document would have been a
+    # count of two controls -- and would have passed had the objective control
+    # lost an option while the portfolio list gained one.
+    head = html.index('<select id="opt-objective"')
+    menu = html[head : html.index("</select>", head)]
+
+    assert menu.count("<option value=") == len(Objective)
+    assert html.count("radio-card") == 0, "the card chooser was not removed"
+    # One group per family, and no family invented by the menu.
+    families = {o.family for o in Objective}
+    assert menu.count("<optgroup ") == len(families)
+    for family in families:
+        assert f'<optgroup label="{family}"' in menu, family
     for o in Objective:
-        assert f'value="{o.value}"' in html, o
+        assert f'<option value="{o.value}"' in menu, o
         assert pipeline.parse_objective(o.value) is o
+    # Exactly one option is preselected, and it is the one that was asked for.
+    assert menu.count(" selected>") == 1
+    assert '<option value="min_variance" data-objective="min_variance" selected>' in menu
 
 
 def test_no_two_panels_share_a_field_name():

@@ -180,6 +180,30 @@ def _limit_tolerance(order: int, magnitudes: Sequence[float]) -> float:
 MINIMUM_WEIGHT = 5e-5
 
 
+
+def non_convergence_note(iterations: int) -> str:
+    """What a feasible-but-unsettled solve says about itself. **One spelling.**
+
+    The solver's own sentence, written here rather than inline, because two
+    readers need the identical string: `optimize` puts it on
+    `OptimizationProposal.warnings`, and `api.strategies_ui` has to recognise it
+    so the compact `Feasible, convergence not confirmed` disclosure does not
+    appear beside a second copy of the same words in the general notes list.
+    Matching on a substring would be one rewording away from showing both, and a
+    second hand-written copy would be one rewording away from showing neither.
+
+    Note what it does NOT say. An unsettled solve is **feasible** -- every
+    constraint is satisfied on the weights returned, which `optimize` re-measures
+    after the dust is zeroed -- and it is **not** optimal, and nothing anywhere
+    is allowed to relabel it as converged.
+    """
+    return (
+        f"The solver stopped after {iterations} iterations without settling. "
+        "The allocation below satisfies every constraint but may not be the "
+        "best one available."
+    )
+
+
 def optimize(
     state: RiskState,
     objective: Objective,
@@ -834,11 +858,7 @@ def optimize(
 
     warnings: list[str] = []
     if not solution.converged:
-        warnings.append(
-            f"The solver stopped after {solution.iterations} iterations without "
-            "settling. The allocation below satisfies every constraint but may not "
-            "be the best one available."
-        )
+        warnings.append(non_convergence_note(solution.iterations))
 
     # ------------------------------------------------- measure both portfolios
     before_vol = volatility_of(state)

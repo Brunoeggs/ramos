@@ -1137,16 +1137,25 @@ def segmented(
     )
 
 
-def disclosure(summary: str, body: str, *, open_: bool = False) -> str:
+def disclosure(
+    summary: str, body: str, *, open_: bool = False, cls: str = ""
+) -> str:
     """Native `<details>`. The honest expand: no height animation, works with JS off.
 
     Animating a disclosure means animating `height`, which is a layout property
     and janks on a long body. The native element opens instantly and correctly,
     and the chevron rotation the CSS already carries is the whole affordance.
+
+    `cls` adds classes beside `disclosure`, so a caller can make one compact or
+    tone it without a second `<details>` idiom appearing in the tree. It is
+    escaped like any other interpolated value -- `esc()` is manual here and a
+    class name is no more trustworthy than a label.
     """
     state = " open" if open_ else ""
+    extra = f" {esc(cls)}" if cls else ""
     return (
-        f'<details class="disclosure"{state}><summary>{icon("chevron-right")}'
+        f'<details class="disclosure{extra}"{state}>'
+        f'<summary>{icon("chevron-right")}'
         f"{esc(summary)}</summary>"
         f'<div class="disclosure-body">{body}</div></details>'
     )

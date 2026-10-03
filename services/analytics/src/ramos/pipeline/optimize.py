@@ -441,6 +441,18 @@ def _benchmark_context(bundle: Any, days: Any) -> BenchmarkContext:
             )
         )
     returns = tuple(bundle.benchmark_returns)
+    if not days:
+        # Nothing to align TO. A window with no sessions is a fact about the
+        # portfolio, and saying the benchmark could not be aligned to it would
+        # point a reader at the index when the book is what has no history.
+        return BenchmarkContext(
+            key=definition.key,
+            name=definition.name,
+            note=(
+                "This analysis has no sessions, so there is no calendar for "
+                f"{definition.name} to be measured on."
+            ),
+        )
     if getattr(bundle, "benchmark_error", ""):
         # A fault, not a gap. Reported under its own status and its own words,
         # because "this reference has no history here" is something a reader
@@ -458,14 +470,37 @@ def _benchmark_context(bundle: Any, days: Any) -> BenchmarkContext:
             ),
         )
     if not returns or len(returns) != len(days):
+        # **The reason comes from the pass that measured it.**
+        #
+        # This sentence used to be written here, from the absence of a series
+        # and from nothing else -- so a benchmark Phase 2 had refused outright
+        # was reported as one that could not be lined up, and a benchmark short
+        # by a single session was reported the same way as one with no history
+        # over the window at all. `pipeline.risk._benchmark_series` knows which
+        # of those happened, because it is the function that found out, and it
+        # now says so. The withholding is unchanged: a benchmark that cannot be
+        # paired day for day still withholds every relative reading, and no
+        # value is substituted for a missing session.
+        gap = str(getattr(bundle, "benchmark_gap", "") or "")
+        if not gap and returns:
+            # Unreachable through `_benchmark_series`, which returns either an
+            # empty tuple or exactly one value per day. Kept because this is the
+            # boundary where a future second producer would land, and a length
+            # that disagrees with the calendar must never be zipped over.
+            gap = (
+                f"{definition.name} returned {len(returns)} observations for a "
+                f"window of {len(days)} sessions, so the two are not the same "
+                "calendar."
+            )
         return BenchmarkContext(
             key=definition.key,
             name=definition.name,
             note=(
-                f"{definition.name} could not be aligned to this window, so every "
-                "benchmark-relative reading is withheld. An empty series is not a "
-                "benchmark that went nowhere."
-            ),
+                gap
+                or f"{definition.name} has no return series over this window."
+            )
+            + " Every benchmark-relative reading is withheld; an empty series "
+            "is not a benchmark that went nowhere.",
         )
     return BenchmarkContext(
         key=definition.key,

@@ -33,6 +33,7 @@ from fastapi.responses import HTMLResponse
 
 from ramos.api import charts
 from ramos import provenance
+from urllib.parse import urlencode
 from ramos.api import design as d
 from ramos.deliverables import format as fmt
 from ramos.api import workspace
@@ -203,6 +204,107 @@ def _path_chart(payload: dict[str, Any]) -> str:
     )
 
 
+#: The two questions a named historical event can be asked, and the words the
+#: control uses. **Modeled leads, and is the default.**
+#:
+#: They are genuinely different questions, not two settings of one:
+#:
+#:   Strict Historical Replay   what did THESE securities return during the
+#:                              event, from stored prices, refusing below
+#:                              `MINIMUM_GROSS_COVERAGE`
+#:   Modeled Historical Stress  what would THIS book be estimated to do if
+#:                              conditions like the event's recurred
+#:
+#: A portfolio of 2024 listings has no answer to the first and a defensible one
+#: to the second, which is why the second opens by default -- the first was
+#: previously the whole of the historical surface, and a modern book met it with
+#: a refusal and nothing else.
+SCENARIO_METHODS: tuple[tuple[str, str], ...] = (
+    ("modeled", "Modeled Historical Stress"),
+    ("strict", "Strict Historical Replay"),
+)
+
+#: What a method answers, under the control. One sentence each.
+_METHOD_DESCRIBES = {
+    "modeled": (
+        "Estimates how this book, as it stands today, would behave if market "
+        "conditions like this event's recurred. A hypothetical stress estimate, "
+        "not this portfolio's history."
+    ),
+    "strict": (
+        "Reconstructs what this composition actually returned from stored "
+        "prices. Reports nothing when too little of the book has history over "
+        "the window, which is correct and is not a failure."
+    ),
+}
+
+DEFAULT_METHOD = SCENARIO_METHODS[0][0]
+
+
+def _method(value: str | None) -> str:
+    """Which of the two methods was asked for. Unknown falls back to the default."""
+    wanted = str(value or "").strip().lower()
+    return wanted if wanted in dict(SCENARIO_METHODS) else DEFAULT_METHOD
+
+
+def _method_control(
+    portfolio_id: str, scenario: str, method: str, benchmarks: Sequence[str] = ()
+) -> str:
+    """Which question this screen is answering. Links, so it needs no scripting.
+
+    `d.segmented` rather than a `<select>`: there are two options, both are
+    worth reading at once because they are different claims rather than
+    different settings, and a segmented control states which one is live through
+    `aria-current` -- the convention the timeframe tabs and the Active/Drafts
+    filter already use on this application.
+
+    **Every link carries the whole state.** The portfolio, the window and the
+    chosen comparisons all survive a method change, because switching the
+    question must not silently re-answer a different one -- the defect this
+    codebase recorded on the Stats screen's own `_href` and again on the
+    scenario window cards one release later.
+    """
+    # **Raw ampersands, and no `esc` here.** `d.segmented` escapes the whole
+    # href itself, so pre-escaping would send `&amp;amp;` to the browser and the
+    # second parameter of every link would be read as part of the first value.
+    parts = [("portfolio", portfolio_id), ("mode", "historical")]
+    if scenario:
+        parts.append(("scenario", scenario))
+    parts.extend(("benchmark", str(x)) for x in benchmarks)
+    action = d.workspace_action("/scenarios", "/scenarios")
+    items = [
+        (
+            f"{action}?{urlencode(parts + [('method', key)])}",
+            label,
+            key == method,
+        )
+        for key, label in SCENARIO_METHODS
+    ]
+    # **Both are described, not only the one that is live.** A reader choosing
+    # between two links has to know what the other one answers BEFORE
+    # activating it -- and each switch here is a full page load, so finding out
+    # by clicking costs a round trip and loses their place. The selected one is
+    # marked, which is also what makes the pair readable with the stylesheet
+    # off.
+    described = "".join(
+        f'<div class="method-pair{" on" if key == method else ""}">'
+        f"<b>{esc(label)}</b>"
+        + (
+            '<span class="u-sr"> (showing)</span>'
+            if key == method
+            else ""
+        )
+        + f'<span class="hint">{esc(_METHOD_DESCRIBES[key])}</span></div>'
+        for key, label in SCENARIO_METHODS
+    )
+    return d.section(
+        d.segmented(items, label="Scenario method")
+        + f'<div class="method-pairs">{described}</div>',
+        heading="Scenario method",
+        meta="two different questions",
+    )
+
+
 # ================================================================ replay result
 
 
@@ -242,13 +344,17 @@ def _modeled_stress(block: dict[str, Any] | None) -> str:
     meta = d.provenance(basis) + d.evidence_chip("modeled")
 
     lead = (
-        "<p><b>This is an estimate, not history.</b> It applies the market move "
+        "<p><b>This is an estimate, not history.</b> The historical event "
+        "supplies the market conditions: the move "
         f"{esc(str(block.get('benchmark_label') or 'the benchmark'))} actually "
-        f"made over {name} to the book as it stands today, carrying that move to "
-        "each holding by the sensitivity Phase 4 measured for it over this "
-        "book's own shared return history. No price is invented for a security "
-        "that did not exist then, and no holding is dropped to make the total "
-        "reach 100%.</p>"
+        f"made over {name}, measured from stored prices. Each holding is then "
+        "resolved in order -- its own stored history over the window where it "
+        "has any, otherwise its fund's published holdings rebuilt one by one, "
+        "otherwise the sensitivity Phase 4 measured for it over its own real "
+        "post-inception history, otherwise nothing at all. No price is invented "
+        "for a security that did not exist then, no holding is dropped to make "
+        "the total reach 100%, and this is not this portfolio's actual return "
+        "during the original event.</p>"
     )
 
     if status not in ("available", "partial_coverage"):
@@ -271,10 +377,10 @@ def _modeled_stress(block: dict[str, Any] | None) -> str:
         return d.section(
             d.callout(
                 lead
-                + "<p>The observed, modeled and unavailable shares of this book "
-                "do not account for all of it, so the estimate is withheld "
-                "rather than presented against figures that cannot be "
-                "reconciled.</p>",
+                + "<p>The observed, look-through, modeled and unavailable "
+                "shares of this book do not account for all of it, so the "
+                "estimate is withheld rather than presented against figures "
+                "that cannot be reconciled.</p>",
                 tone="warn",
                 icon_name="alert",
             ),
@@ -300,7 +406,7 @@ def _modeled_stress(block: dict[str, Any] | None) -> str:
             d.figure(
                 "Represented exposure",
                 f'<span class="figure-v">{d.pct(block.get("represented_share"))}</span>',
-                note="of gross, observed plus modeled",
+                note="of gross: observed, look-through and modeled",
             ),
         ]
     )
@@ -308,9 +414,13 @@ def _modeled_stress(block: dict[str, Any] | None) -> str:
     shares = d.table(
         '<tr><th scope="col">Basis</th><th scope="col" class="num">Gross exposure</th>'
         '<th scope="col">What it means</th></tr>',
-        f'<tr><th scope="row">Direct historical</th>'
+        f'<tr><th scope="row">Observed history</th>'
         f'<td class="num u-num">{d.pct(block.get("direct_share"))}</td>'
         f"<td>Real stored prices over this window.</td></tr>"
+        f'<tr><th scope="row">Look-through</th>'
+        f'<td class="num u-num">{d.pct(block.get("lookthrough_share"))}</td>'
+        f"<td>Rebuilt from the fund's published holdings, each measured or "
+        f"modeled in turn. Today's composition, not the event's.</td></tr>"
         f'<tr><th scope="row">Modeled</th>'
         f'<td class="num u-num">{d.pct(block.get("modeled_share"))}</td>'
         f"<td>Estimated from the holding's own measured sensitivity.</td></tr>"
@@ -323,13 +433,40 @@ def _modeled_stress(block: dict[str, Any] | None) -> str:
         caption="How much of the book this estimate covers",
     )
 
+    def _evidence(h: dict[str, Any]) -> str:
+        """What this row's basis actually rests on. **No black box.**
+
+        Each provenance answers a different question, so each states a
+        different thing rather than a shared column that is blank for two of
+        the four. An unavailable row carries its reason, which is the one a
+        reader most needs and the one an absence cannot supply.
+        """
+        kind = str(h.get("provenance"))
+        if kind == "observed":
+            sessions = h.get("observed_sessions")
+            return (
+                f"{d.count(sessions)} stored sessions in this window"
+                if sessions
+                else "Stored prices over this window"
+            )
+        if kind == "lookthrough":
+            return (
+                f'{d.count(h.get("constituents"))} holdings, '
+                f'{d.pct(h.get("resolved_share"))} of the fund resolved'
+            )
+        if kind == "modeled":
+            label = esc(str(block.get("benchmark_label") or "the benchmark"))
+            return f"Beta against {label}, over its own history"
+        return esc(str(h.get("note") or "No basis available."))
+
     rows = "".join(
-        f'<tr><td class="tick">{esc(str(h.get("ticker")))}</td>'
+        f'<tr><th scope="row" class="tick">{esc(str(h.get("ticker")))}</th>'
         f'<td>{_PROVENANCE_WORD.get(str(h.get("provenance")), "—")}</td>'
         f'<td class="num u-num">{d.pct(h.get("weight"))}</td>'
         f'<td class="num u-num">{d.signed_pct(h.get("move"))}</td>'
         f'<td class="num u-num">{d.signed_pct(h.get("contribution"))}</td>'
-        f'<td class="num u-num">{d.ratio(h.get("coefficient"))}</td></tr>'
+        f'<td class="num u-num">{d.ratio(h.get("coefficient"))}</td>'
+        f"<td><span class=\"u-sub\">{_evidence(h)}</span></td></tr>"
         for h in (block.get("holdings") or ())
     )
     detail = d.table(
@@ -337,9 +474,11 @@ def _modeled_stress(block: dict[str, Any] | None) -> str:
         '<th scope="col" class="num">Weight</th>'
         '<th scope="col" class="num">Move</th>'
         '<th scope="col" class="num">Contribution</th>'
-        '<th scope="col" class="num">Beta</th></tr>',
+        '<th scope="col" class="num">Beta</th>'
+        '<th scope="col">Evidence</th></tr>',
         rows,
-        caption="Every holding, its basis and its modeled move",
+        caption="Every holding, its basis, and what that basis rests on",
+        id="stress-holdings",
     )
 
     warnings = "".join(
@@ -369,6 +508,7 @@ def _modeled_stress(block: dict[str, Any] | None) -> str:
 #: for, and "modeled" has to read as a claim rather than as a status code.
 _PROVENANCE_WORD = {
     "observed": "Observed",
+    "lookthrough": "Look-through",
     "modeled": "Modeled",
     "unavailable": "Unavailable",
 }
@@ -485,6 +625,7 @@ def _comparison_controls(
     scenario_key: str,
     chosen: Sequence[str],
     offered: Sequence[Mapping[str, Any]],
+    method: str = DEFAULT_METHOD,
 ) -> str:
     """Which benchmarks are on the chart, and how to change them.
 
@@ -503,10 +644,22 @@ def _comparison_controls(
     picked = list(chosen)
 
     def href(keys: Sequence[str]) -> str:
+        # **The method, and the workspace.** Two things this was dropping.
+        #
+        # `method` because adding a comparison must not silently re-answer the
+        # other question -- the whole-state rule every other control on this
+        # screen already follows.
+        #
+        # And the path: these links were hardcoded to the legacy `/scenarios`,
+        # which has no ambient model, so a reader inside a model workspace who
+        # toggled a comparison was walked out of it and landed on whichever
+        # book came first. `_frames` on the Benchmarks screen records the same
+        # defect and the same fix; `d.workspace_action` is the one place that
+        # decision is made.
         parts = [f"portfolio={quote(portfolio_id)}", "mode=historical",
-                 f"scenario={quote(scenario_key)}"]
+                 f"scenario={quote(scenario_key)}", f"method={quote(method)}"]
         parts += [f"benchmark={quote(k)}" for k in keys]
-        return "/scenarios?" + "&amp;".join(parts)
+        return d.workspace_action("/scenarios", "/scenarios") + "?" + "&amp;".join(parts)
 
     chips = []
     for item in offered:
@@ -757,11 +910,16 @@ def _comparison(
     portfolio_id: str,
     scenario_key: str,
     offered: Sequence[Mapping[str, Any]],
+    method: str = DEFAULT_METHOD,
 ) -> str:
     """The model against its benchmarks, over one scenario window."""
     subjects = list(comparison.get("subjects") or [])
     controls = _comparison_controls(
-        portfolio_id, scenario_key, comparison.get("requested_benchmarks") or [], offered
+        portfolio_id,
+        scenario_key,
+        comparison.get("requested_benchmarks") or [],
+        offered,
+        method,
     )
 
     if comparison.get("refused") and not comparison.get("drawn"):
@@ -1140,6 +1298,7 @@ def _historical_form(
     portfolio_id: str,
     chosen: str,
     benchmarks: Sequence[str] = (),
+    method: str = DEFAULT_METHOD,
 ) -> str:
     """The shipped windows as links, each stating why its dates are its dates.
 
@@ -1150,7 +1309,12 @@ def _historical_form(
     both, falling back to the default single line with nothing saying so. Moving
     between windows is the whole point of having several.
     """
-    keep = "".join(f"&amp;benchmark={esc(str(b))}" for b in benchmarks)
+    # The method travels with the window for the same reason the comparisons
+    # do: moving between windows is the point of having several, and landing on
+    # the other question each time is not a window change.
+    keep = f"&amp;method={esc(method)}" + "".join(
+        f"&amp;benchmark={esc(str(b))}" for b in benchmarks
+    )
     items = ""
     for s in catalogue.get("scenarios", []):
         window = s.get("window") or {}
@@ -1467,6 +1631,7 @@ def scenarios_screen(
     portfolio: str | None = Query(default=None),
     mode: str = Query(default="historical"),
     scenario: str | None = Query(default=None),
+    method: str | None = Query(default=None),
     benchmark: list[str] = Query(default_factory=list),
 ) -> HTMLResponse:
     from ramos.db import portfolios as portfolio_store
@@ -1610,7 +1775,12 @@ def scenarios_screen(
             # this is an estimate offered beside the replay, and the replay's own
             # figures do not depend on it. Losing the estimate must not lose the
             # refusal it sits under -- which is the more important of the two.
-            if mode == "historical" and definition is not None:
+            chosen_method = _method(method)
+            if (
+                mode == "historical"
+                and definition is not None
+                and chosen_method == "modeled"
+            ):
                 try:
                     payload["modeled_stress"] = modeled_stress(
                         conn, definition, chosen
@@ -1717,6 +1887,7 @@ def scenarios_screen(
                     scenario or "",
                     comparison=comparison,
                     offered=offered,
+                    method=chosen_method,
                 )
             )
     except Exception as exc:  # noqa: BLE001
@@ -1740,9 +1911,14 @@ def _render(
     chosen_scenario: str,
     comparison: dict[str, Any] | None = None,
     offered: Sequence[Mapping[str, Any]] = (),
+    method: str = DEFAULT_METHOD,
 ) -> str:
     subtitles = {
-        "historical": "what this composition would have done through a measured crisis",
+        "historical": (
+            "how this book would be estimated to behave in conditions like a "
+            "measured crisis, or what this composition actually returned through "
+            "one"
+        ),
         "shock": "what happens if named holdings move by an assumed amount",
         "stress": "what happens to risk if volatility rises or diversification fails",
     }
@@ -1759,17 +1935,24 @@ def _render(
     )
 
     if mode == "historical":
+        picked = chosen_scenario or (
+            catalogue_data["scenarios"][0]["key"]
+            if catalogue_data.get("scenarios")
+            else ""
+        )
+        keep = (comparison or {}).get("requested_benchmarks") or []
         body += _historical_form(
             catalogue_data,
             portfolio_id,
-            chosen_scenario
-            or (
-                catalogue_data["scenarios"][0]["key"]
-                if catalogue_data.get("scenarios")
-                else ""
-            ),
-            benchmarks=(comparison or {}).get("requested_benchmarks") or [],
+            picked,
+            benchmarks=keep,
+            method=method,
         )
+        # **Which question, before the answer.** A reader has to know whether
+        # they are looking at what these securities did or at what this book
+        # would be estimated to do, and the distinction is not one a figure can
+        # carry on its own.
+        body += _method_control(portfolio_id, picked, method, keep)
         # **The comparison comes first, and the order is the point.**
         #
         # §10 of the brief sets the structure: scenario definition, then model
@@ -1779,14 +1962,50 @@ def _render(
         # answers "which holdings caused it", which is the question they ask
         # second. Neither replaces the other and both are still here.
         if comparison and (comparison.get("subjects") or comparison.get("refused")):
+            # **The chart is observed history and says so, in both methods.**
+            #
+            # Under Strict Historical Replay it is the same claim as the figures
+            # below it. Under Modeled Historical Stress it is NOT the estimate
+            # drawn as a line -- a single-factor estimate of a window's total
+            # move has no daily path, which is why `ModeledStress` has no field
+            # to put one in. What it is, is the evidence the estimate rests on:
+            # the benchmark's own measured move over this window is the market
+            # condition being carried to each holding, and the model's line is
+            # drawn only where it could genuinely be replayed. Saying that here
+            # is the difference between a chart that supports the headline and
+            # one a reader reads as the headline's own path.
+            if method == "modeled":
+                body += d.callout(
+                    "<p>Everything in this chart is <b>observed history</b>: "
+                    "stored prices for the subjects that have them over this "
+                    "window. It is not the estimate below drawn as a line. The "
+                    "benchmark's measured move here is the market condition "
+                    "that estimate carries to each holding, and a model with "
+                    "too little history to replay is named rather than "
+                    "drawn.</p>",
+                    icon_name="info",
+                )
             body += _comparison(
-                comparison, portfolio_id, chosen_scenario or "", offered
+                comparison, portfolio_id, chosen_scenario or "", offered, method
             )
-        if payload.get("replay"):
-            body += _replay(payload["replay"], payload.get("definition") or {})
-            # SEPARATE, and below the replay on purpose. The replay is the
-            # stronger claim and is read first; the estimate answers the
-            # question the replay's refusal leaves open.
+        # **One method answers at a time, and the other is one click away.**
+        #
+        # Both used to render, the replay first and the estimate under it -- so
+        # a modern book opened on a refusal, scrolled past a coverage table
+        # explaining why there was no figure, and found the figure below it.
+        # The replay's refusal is correct and is not weakened by any of this;
+        # what changed is that it is no longer the only thing a book holding
+        # 2024 listings is offered.
+        #
+        # Neither path can reach the other's numbers: a strict replay renders
+        # `payload["replay"]` and a modeled stress renders
+        # `payload["modeled_stress"]`, the pipeline builds only the one that was
+        # asked for, and the two are different types with no field in common
+        # that a figure could cross through.
+        if method == "strict":
+            if payload.get("replay"):
+                body += _replay(payload["replay"], payload.get("definition") or {})
+        else:
             body += _modeled_stress(payload.get("modeled_stress"))
     elif mode == "shock":
         body += _shock_form(portfolio_id, tickers, entered, problems)

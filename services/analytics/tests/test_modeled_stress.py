@@ -119,7 +119,7 @@ def test_the_replay_never_renormalises_a_covered_sleeve_into_the_whole_book():
 def test_current_weights_are_preserved_exactly():
     """THE RULE THE BRIEF STATES TWICE. No holding is dropped and nothing is
     rescaled to make the total reach one."""
-    impact, direct, modeled, unavailable = summarise(BOOK)
+    impact, direct, through, modeled, unavailable = summarise(BOOK)
     assert sum(h.weight for h in BOOK) == pytest.approx(1.0)
     assert [h.weight for h in BOOK] == [0.33, 0.64, 0.03]
     assert unavailable > 0.0
@@ -132,13 +132,18 @@ def test_the_unavailable_sliver_keeps_its_weight_and_contributes_nothing():
 
 
 def test_the_four_shares_reconcile():
-    impact, direct, modeled, unavailable = summarise(BOOK)
+    impact, direct, through, modeled, unavailable = summarise(BOOK)
     result = ModeledStress(
         scenario_key="k", scenario_name="n", holdings=BOOK, impact=impact,
         direct_share=direct, modeled_share=modeled, unavailable_share=unavailable,
         book_holdings=len(BOOK),
     )
     assert result.direct_share == pytest.approx(0.33)
+    # RC16.1: no holding here is a rebuilt fund, so the look-through share is a
+    # measured zero rather than an unset field. Asserted so a rebuild leaking
+    # into a book that has none fails here rather than silently inflating the
+    # represented share.
+    assert through == 0.0 and result.lookthrough_share == 0.0
     assert result.modeled_share == pytest.approx(0.64)
     assert result.unavailable_share == pytest.approx(0.03)
     assert result.represented_share == pytest.approx(0.97)
@@ -167,7 +172,7 @@ def test_a_short_reduces_the_impact_rather_than_adding_to_it():
         holding("LONG", 0.9, -0.40, MODELED),
         holding("HEDGE", -0.3, -0.40, MODELED),
     )
-    impact, direct, modeled, unavailable = summarise(hedged)
+    impact, direct, through, modeled, unavailable = summarise(hedged)
     assert impact == pytest.approx(0.9 * -0.40 + -0.3 * -0.40)
     assert impact > 0.9 * -0.40, "the hedge has to offset"
     # and the shares are of GROSS, so the hedge is 25% of the book's risk
@@ -177,7 +182,7 @@ def test_a_short_reduces_the_impact_rather_than_adding_to_it():
 def test_nothing_placed_is_an_absence_rather_than_an_impact_of_zero():
     """Zero is a number somebody could mean. It is not what "we could model
     none of this book" says."""
-    impact, direct, modeled, unavailable = summarise(
+    impact, direct, through, modeled, unavailable = summarise(
         (holding("A", 0.5, None, UNAVAILABLE), holding("B", 0.5, None, UNAVAILABLE))
     )
     assert impact is None
@@ -186,7 +191,7 @@ def test_nothing_placed_is_an_absence_rather_than_an_impact_of_zero():
 
 
 def test_an_empty_book_produces_no_shares_at_all():
-    assert summarise(()) == (None, 0.0, 0.0, 0.0)
+    assert summarise(()) == (None, 0.0, 0.0, 0.0, 0.0)
 
 
 # ==================================================== provenance per security
@@ -364,7 +369,7 @@ def test_the_estimate_states_that_it_is_not_history_before_any_number():
     reach a reader, not merely exist."""
     from ramos.api import scenarios as screen
 
-    impact, direct, modeled, unavailable = summarise(BOOK)
+    impact, direct, through, modeled, unavailable = summarise(BOOK)
     block = ModeledStress(
         scenario_key="gfc_2008",
         scenario_name="Global financial crisis",
@@ -387,8 +392,20 @@ def test_the_estimate_states_that_it_is_not_history_before_any_number():
         "the claim has to be made before the first number a reader meets"
     )
     assert "Modeled full-portfolio stress" in html
-    for word in ("Direct historical", "Modeled", "Unavailable", "Represented"):
+    # RC16.1 renamed the first row and added the second: "Direct historical"
+    # became "Observed history", which is the word the per-holding Basis column
+    # and the provenance enum already used, and a look-through row joined them.
+    # Four bases, four rows, and the represented share is the sum of the first
+    # three.
+    for word in (
+        "Observed history",
+        "Look-through",
+        "Modeled",
+        "Unavailable",
+        "Represented",
+    ):
         assert word in text, word
+    assert "Direct historical" not in text, "the renamed row is still being drawn"
 
 
 def test_a_block_whose_shares_do_not_reconcile_is_withheld_rather_than_drawn():
@@ -418,7 +435,7 @@ def test_the_screen_never_prints_a_raw_status_word():
     the same rule for the three bases, which are enum values underneath."""
     from ramos.api import scenarios as screen
 
-    impact, direct, modeled, unavailable = summarise(BOOK)
+    impact, direct, through, modeled, unavailable = summarise(BOOK)
     html = screen._modeled_stress(
         ModeledStress(
             scenario_key="k", scenario_name="n",

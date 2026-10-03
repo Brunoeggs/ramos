@@ -88,6 +88,11 @@ class RiskBundle:
     #: The exception is still caught and still not propagated -- a missing
     #: reference is not a risk failure -- it is simply no longer anonymous.
     benchmark_error: str = ""
+    #: Why `benchmark_returns` is empty when nothing raised. Empty when the
+    #: series is present, and distinct from `benchmark_error`, which means
+    #: something threw: a gap is a fact about the data and a fault is a fact
+    #: about the code, and the two send a reader to different people.
+    benchmark_gap: str = ""
     #: The Phase 2 `Metric`, status included — not a bare float.
     realized_volatility: Any = None
     #: The Phase 2 analysis this state was built from — the very call, not a
@@ -112,12 +117,38 @@ def _benchmark_series(
     bars: dict[str, Any],
     dividends: dict[str, Any],
     bases: dict[str, Any],
-) -> tuple[float, ...]:
+) -> tuple[tuple[float, ...], str]:
     """The benchmark's own return series, restricted to the portfolio's calendar.
 
     Runs through `analytics.analyze` like everything else — there is no second
     return engine, which is what makes the factor model's market series the same
     kind of object as the portfolio's own returns.
+
+    **Alignment is by date identity and has always been.** `index` is keyed on
+    the day itself, so a return is paired with the session it was measured on
+    and never with the position it happens to occupy. Nothing here zips two
+    independently built series, compares their lengths as a proxy for their
+    calendars, or truncates one to the other.
+
+    What changed in RC16.1 is the second half of the sentence, not the first.
+    This returned a bare `()` for **three different failures** and the caller
+    then printed one message about all of them:
+
+      1. the benchmark could not be ANALYSED at all — an unclassified
+         adjustment basis, no stored bars, a ticker absent from the master.
+         Phase 2 has its own sentence for each and every one of them was
+         discarded, so a benchmark that was never measured was reported as one
+         that could not be lined up;
+      2. the benchmark's calendar does not reach every session in the window.
+         One missing session — a vendor gap, a half-day one holding traded
+         through — withheld every benchmark-relative reading for the whole
+         window, with nothing saying it was one session rather than the
+         benchmark having no history here at all;
+      3. the window is empty, which is a fact about the portfolio.
+
+    Those send a reader to three different places. The returns are unchanged
+    and no value is substituted for a missing one; what the second element
+    carries is why there are none, in words the screen can print.
     """
     draft = definition.as_draft()
     facts = portfolio_store.security_facts(conn, list(definition.tickers))
@@ -137,12 +168,29 @@ def _benchmark_series(
         return_basis=settings.conventions.return_basis,
     )
     if result.series is None:
-        return ()
+        # Phase 2's own words, which name the security and the problem. The
+        # fallback is only reached if the engine refused without one.
+        return (), (
+            result.message
+            or f"{definition.name} has no analysable return series of its own."
+        )
 
     index = {day: i for i, day in enumerate(result.series.days)}
-    if not all(day in index for day in days):
-        return ()
-    return tuple(result.series.returns[index[day]] for day in days)
+    missing = [day for day in days if day not in index]
+    if missing:
+        first, last = missing[0], missing[-1]
+        span = (
+            f"{first.isoformat()}"
+            if first == last
+            else f"{first.isoformat()} to {last.isoformat()}"
+        )
+        return (), (
+            f"{definition.name} has no stored observation for "
+            f"{len(missing)} of this window's {len(days)} sessions ({span}), so "
+            "it cannot be paired with this portfolio day for day. The missing "
+            "sessions stay missing rather than being filled in."
+        )
+    return tuple(result.series.returns[index[day]] for day in days), ""
 
 
 def build_state(
@@ -392,9 +440,10 @@ def build_state(
 
     benchmark_returns: tuple[float, ...] = ()
     benchmark_error = ""
+    benchmark_gap = ""
     if benchmark is not None:
         try:
-            benchmark_returns = _benchmark_series(
+            benchmark_returns, benchmark_gap = _benchmark_series(
                 conn, benchmark, days, bars=bars, dividends=dividends, bases=bases
             )
         except Exception as exc:  # noqa: BLE001 - a missing reference is not a risk failure
@@ -416,6 +465,7 @@ def build_state(
         benchmark=benchmark,
         benchmark_returns=benchmark_returns,
         benchmark_error=benchmark_error,
+        benchmark_gap=benchmark_gap,
         realized_volatility=realized,
         analysis=analysis,
         compute_ms=int((time.perf_counter() - started) * 1000),
