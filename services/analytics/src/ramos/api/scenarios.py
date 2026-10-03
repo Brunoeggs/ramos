@@ -36,6 +36,7 @@ from ramos import provenance
 from urllib.parse import urlencode
 from ramos.api import design as d
 from ramos.deliverables import format as fmt
+from ramos.scenarios import modeled
 from ramos.api import workspace
 from ramos.api.design import esc
 
@@ -316,6 +317,282 @@ def _method_control(
 # ================================================================ replay result
 
 
+#: What each withheld-stress code means to the person who has to act on it.
+#:
+#: **One sentence per code, and every one of them names a DIFFERENT repair.**
+#: That is the whole reason the codes exist rather than a single "modeled
+#: stress unavailable": a driver whose stored history stops short of the event
+#: needs price data loaded, a hole inside the window needs one session
+#: backfilled, an unmeasurable sensitivity needs a longer post-inception
+#: sample, and a failed reconciliation is a fault in Ramos. Collapsing them
+#: sends three readers in four to the wrong place.
+#:
+#: A code with no entry here still renders -- as itself, under the engine's
+#: own sentence. An unknown code is a missed mapping, not a reason to print
+#: nothing.
+_WITHHELD_MEANING: dict[str, str] = {
+    modeled.StressWithheld.INVALID_SCENARIO.value: (
+        "The scenario itself does not describe a usable window."
+    ),
+    modeled.StressWithheld.NO_HOLDINGS.value: (
+        "This version of the portfolio has nothing in it to stress."
+    ),
+    modeled.StressWithheld.MODELED_STRESS_FAILED.value: (
+        "Building this estimate raised an error, so nothing below was "
+        "reached. This is a failure rather than a finding: it says "
+        "nothing about this book, this window or the data behind "
+        "either."
+    ),
+    modeled.StressWithheld.RISK_MODEL_UNAVAILABLE.value: (
+        "This book carries no usable return history, so no holding has a "
+        "measurable sensitivity to anything. An adjustment basis Ramos "
+        "cannot settle for one holding will do this, and the model page "
+        "names that holding where it is the cause."
+    ),
+    modeled.StressWithheld.RISK_MODEL_FAILED.value: (
+        "Building the risk model raised an error. A failure rather than "
+        "a finding: it does not mean this book lacks the history to "
+        "build one."
+    ),
+    modeled.StressWithheld.DRIVER_UNRESOLVED.value: (
+        "No benchmark is resolved for this book, so there is no index whose "
+        "measured behaviour could carry the historical environment to its "
+        "holdings."
+    ),
+    modeled.StressWithheld.DRIVER_HISTORY_UNAVAILABLE.value: (
+        "No measured market move could be taken from the benchmark over "
+        "this window, and nothing is assumed in its place. **The driver "
+        "history below is the evidence, not this sentence**: where those "
+        "two dates do not span the window, the deployment is missing the "
+        "benchmark price history this estimate needs. Where they do span "
+        "it, the benchmark reaches the window and was refused for its "
+        "own coverage or data quality, which the model page reports."
+    ),
+    modeled.StressWithheld.DRIVER_WINDOW_TOO_SHORT.value: (
+        "The benchmark reaches this window and the window holds fewer "
+        "than two of its sessions, so there is a point rather than a "
+        "path. The headline is unaffected by this; only the line is."
+    ),
+    modeled.StressWithheld.DRIVER_READ_FAILED.value: (
+        "The benchmark's daily returns could not be read. This is a failure "
+        "rather than a finding -- it says nothing about what the market did "
+        "over this window."
+    ),
+    modeled.StressWithheld.DRIVER_PATH_INCOMPLETE.value: (
+        "The benchmark reaches this window but not every session of it. A "
+        "hole in the driver is a hole in every estimated holding at once, "
+        "and is not filled in. The two driver-session counts below are "
+        "how big the hole is."
+    ),
+    modeled.StressWithheld.DRIVER_COMPOUNDING_MISMATCH.value: (
+        "Nothing is missing from the benchmark: its daily returns and "
+        "its own measured move over this window disagree about what the "
+        "market did, so no path is drawn from either. A blended "
+        "benchmark whose weights drift can produce this."
+    ),
+    modeled.StressWithheld.BETA_UNAVAILABLE.value: (
+        "No holding in this book carries a measurable sensitivity to the "
+        "benchmark, so there is nothing to carry the market's behaviour to. "
+        "A sensitivity needs enough of a holding's own post-inception "
+        "history to regress."
+    ),
+    modeled.StressWithheld.MODELED_PATH_UNAVAILABLE.value: (
+        "Sensitivities exist and no holding still resolved to a "
+        "session-by-session line over this window -- every estimated "
+        "line ran to a total loss, or the stored price columns could "
+        "not be read. The sentence above says which."
+    ),
+    modeled.StressWithheld.PATH_RECONCILIATION_FAILED.value: (
+        "The estimated line and the estimated headline disagree. They are "
+        "the same arithmetic by construction, so this is a fault in Ramos "
+        "rather than a finding about this book."
+    ),
+    modeled.StressWithheld.REPRESENTED_COVERAGE_BELOW_THRESHOLD.value: (
+        "Too little of this book resolved to any basis for the estimate to "
+        "speak for it. The shares below say how much did."
+    ),
+    modeled.StressWithheld.SHARES_DO_NOT_RECONCILE.value: (
+        "The four exposure shares do not account for the whole book, so the "
+        "estimate is withheld rather than shown against figures that cannot "
+        "be reconciled. This is a fault in Ramos."
+    ),
+}
+
+
+def _withheld_detail(block: Mapping[str, Any], code: str) -> str:
+    """The stable code, and the few facts that separate one cause from another.
+
+    **This exists because a sentence cannot diagnose a deployment.** The same
+    English -- "the benchmark has no stored history over this window" -- is
+    produced by a series that was never loaded, one that begins after the
+    event, and one with a gap inside it, and those are three different
+    repairs. The code is what a reader can quote back without interpretation;
+    the table is what tells those three apart.
+
+    **Nothing here is sensitive, and the omissions are deliberate.** No query,
+    no stack, no filesystem path, no identifier, no credential, no
+    per-security enumeration. Every figure below is already on this page in
+    some form, except the driver's own first and last stored day, which are
+    two dates about an index the section names in full one paragraph above.
+
+    **It is OPEN, and that was a correction.** Closed, the two driver
+    dates -- the evidence the sentence above points at -- were absent
+    from any screenshot of the fault, which is the one artefact a reader
+    reporting this actually sends. It is only ever rendered beside a
+    withheld figure or a withheld chart, so there is nothing for it to
+    be noise on top of.
+
+    It is NOT true that this renders only where the whole figure is
+    withheld: `_stress_chart` renders it where only the line is gone and
+    every figure above it stands, which is what that callout says.
+    """
+    meaning = _WITHHELD_MEANING.get(code, "")
+    diag = block.get("diagnostic") or {}
+    holdings = list(block.get("holdings") or ())
+
+    rows: list[tuple[str, str]] = [
+        ("Scenario", str(block.get("scenario_name") or "—")),
+        (
+            "Window",
+            f"{block.get('start') or '—'} to {block.get('end') or '—'}",
+        ),
+    ]
+    # **The driver row appears only once a driver has been LOOKED FOR.**
+    # `INVALID_SCENARIO`, `NO_HOLDINGS`, the two risk-model codes and a
+    # crash all return before any benchmark is resolved, and the first
+    # version printed "Driver: none resolved" for every one of them --
+    # asserting that a book has no benchmark when nobody had asked. An
+    # unasked question is not a negative answer.
+    label = str(block.get("benchmark_label") or "")
+    if label:
+        rows.append(("Driver", label))
+    elif code == modeled.StressWithheld.DRIVER_UNRESOLVED.value:
+        rows.append(("Driver", "none resolved for this book"))
+    if diag:
+        # **Every one of these is a dash when it was not measured.**
+        # `d.count(None)` is `d.DASH`, and the engine leaves the field
+        # `None` rather than zero on a refusal that returned before the
+        # measurement -- so a window nobody counted cannot read as a
+        # window holding nothing.
+        #
+        # The first is named an upper bound because that is what it is:
+        # Ramos holds no market calendar, so it counts the distinct days
+        # stored history carries inside the window across every security,
+        # and a fixture with weekend bars inflates it.
+        rows.append(
+            (
+                "Stored days in window (upper bound)",
+                d.count(diag.get("window_sessions")),
+            )
+        )
+        rows.append(
+            (
+                "Sessions in the benchmark's own replay",
+                d.count(diag.get("driver_sessions")),
+            )
+        )
+        # Counted, never assumed equal to the line above. They differ by
+        # exactly the hole `DRIVER_PATH_INCOMPLETE` names, so printing the
+        # same number twice would show a driver with a hole as complete.
+        rows.append(
+            (
+                "...of those, with a stored return",
+                d.count(diag.get("driver_returns_in_window")),
+            )
+        )
+        # A failed read is not an empty history. Both would otherwise be
+        # two dashes under a sentence telling the reader to load price
+        # data, and only one of them should go and do that.
+        if diag.get("driver_bounds_failed"):
+            rows.append(
+                ("Driver history", "could not be read -- not known to be absent")
+            )
+        else:
+            rows.append(
+                (
+                    "Driver history",
+                    f"{diag.get('driver_first') or d.DASH} to "
+                    f"{diag.get('driver_last') or d.DASH}",
+                )
+            )
+    if holdings:
+        counts: dict[str, int] = {}
+        for h in holdings:
+            # **No `or "unavailable"`.** Defaulting an unrecognised or
+            # missing provenance to the unavailable bucket reports a
+            # mislabelled row as a measurement about the book, in the one
+            # table whose purpose is to be audited. An unknown value is
+            # counted under itself and surfaces below as unclassified.
+            counts[str(h.get("provenance"))] = (
+                counts.get(str(h.get("provenance")), 0) + 1
+            )
+        for key, label in (
+            ("observed", "Observed"),
+            ("lookthrough", "Look-through"),
+            ("modeled", "Modeled"),
+            ("unavailable", "Unavailable"),
+        ):
+            share = block.get(f"{'direct' if key == 'observed' else key}_share")
+            rows.append(
+                (
+                    label,
+                    f"{d.count(counts.get(key, 0))} of "
+                    f"{d.count(len(holdings))} holdings, "
+                    f"{d.pct(share)} of gross exposure",
+                )
+            )
+        # **The four classes have to add up, and when they do not the
+        # table says so rather than quietly totalling less than it
+        # claims.** This is unreachable while the engine only ever writes
+        # the four, which is exactly why it must not be silent if that
+        # changes.
+        classified = sum(
+            counts.get(k, 0)
+            for k in ("observed", "lookthrough", "modeled", "unavailable")
+        )
+        if classified != len(holdings):
+            rows.append(
+                (
+                    "Unclassified",
+                    f"{d.count(len(holdings) - classified)} of "
+                    f"{d.count(len(holdings))} holdings carry a basis this "
+                    "screen does not recognise",
+                )
+            )
+        rows.append(
+            ("Represented", f"{d.pct(block.get('represented_share'))} of gross")
+        )
+
+    body = "".join(
+        f'<tr><th scope="row">{esc(k)}</th><td>{esc(v)}</td></tr>'
+        for k, v in rows
+    )
+    return (
+        (f'<p>{esc(meaning)}</p>' if meaning else "")
+        # **`<code>`, not a styled span.** It carries the semantics a
+        # screen reader needs for an identifier, and it is the element
+        # `test_frontend._text_nodes` strips -- so an upper-case
+        # snake_case token can appear on screen deliberately without
+        # defeating the guard that keeps storage identifiers off every
+        # other screen. `.reason-code` wraps it: 36 unbroken characters
+        # overflow a 320px viewport, on the one string a reader is
+        # explicitly asked to copy.
+        + '<p class="hint">Reason code '
+        + f'<code class="mono reason-code">{esc(code)}</code>. Quote this '
+        "when reporting it.</p>"
+        + d.disclosure(
+            "What this estimate was working from",
+            d.table(
+                "",
+                body,
+                kv=True,
+                caption="The scenario, the driver and how much of the book resolved",
+            ),
+            open_=True,
+        )
+    )
+
+
 def _modeled_stress(block: dict[str, Any] | None) -> str:
     """Today's book against a historical environment, as a SEPARATE product.
 
@@ -373,11 +650,27 @@ def _modeled_stress(block: dict[str, Any] | None) -> str:
         f'<p class="note">{esc(str(w))}</p>' for w in (block.get("warnings") or ())
     )
 
+    refusal_code = str(block.get("chart_withheld_code") or "")
     if status not in ("available", "partial_coverage"):
+        # **The refusal names its STAGE, not only its symptom.** This
+        # branch is where an unresolved benchmark, a driver whose stored
+        # history stops short of the event and a represented share under
+        # the floor all land, and the engine's own sentence is the only
+        # thing that distinguished them -- which is not something a
+        # reader can compare between two deployments.
         return d.section(
             d.callout(
                 lead
-                + f"<p>{esc(str(block.get('note') or 'No estimate could be formed.'))}</p>",
+                + f"<p>{esc(str(block.get('note') or 'No estimate could be formed.'))}</p>"
+                # Guarded, exactly as `_stress_chart` is. A block with no
+                # code reaches here, and rendering the table for it printed
+                # an empty `Reason code` beside a row asserting the book has
+                # no benchmark -- about a refusal that never looked for one.
+                + (
+                    _withheld_detail(block, refusal_code)
+                    if refusal_code
+                    else ""
+                ),
                 tone="warn",
                 icon_name="alert",
             )
@@ -397,7 +690,16 @@ def _modeled_stress(block: dict[str, Any] | None) -> str:
                 + "<p>The observed, look-through, modeled and unavailable "
                 "shares of this book do not account for all of it, so the "
                 "estimate is withheld rather than presented against figures "
-                "that cannot be reconciled.</p>",
+                "that cannot be reconciled.</p>"
+                # Read off the payload. The engine stamps this code when
+                # its own `reconciles` property is false, so an API
+                # consumer gets the same answer the screen does -- it used
+                # to be injected here and the payload carried none.
+                + _withheld_detail(
+                    block,
+                    refusal_code
+                    or modeled.StressWithheld.SHARES_DO_NOT_RECONCILE.value,
+                ),
                 tone="warn",
                 icon_name="alert",
             )
@@ -561,6 +863,7 @@ def _stress_chart(block: Mapping[str, Any]) -> str:
         # unrelated coverage note. `chart_withheld` is set by the pipeline
         # at each of the places that actually withholds the path.
         why = str(block.get("chart_withheld") or "")
+        code = str(block.get("chart_withheld_code") or "")
         return d.callout(
             "<p><strong>No chart is drawn for this estimate.</strong> "
             "The figures above are unaffected.</p>"
@@ -569,7 +872,12 @@ def _stress_chart(block: Mapping[str, Any]) -> str:
                 if why
                 else "<p>No reason was recorded. That is a fault in Ramos "
                 "rather than a result for this book.</p>"
-            ),
+            )
+            # **A code even when the sentence is missing.** The two are
+            # recorded at the same sites, so one without the other is a
+            # defect -- and a reader who can still quote the stage is
+            # better served than one told only that nothing was recorded.
+            + (_withheld_detail(block, code) if code else ""),
             icon_name="info",
         )
     label = str(block.get("portfolio_name") or "This portfolio")
@@ -1938,8 +2246,34 @@ def scenarios_screen(
                     # refresh against an absent one -- and it matters most here,
                     # where the missing section is the answer to the refusal
                     # printed directly above it.
+                    # **It carries a CODE and its own scenario.** Without
+                    # them this block fell through the refusal branch with
+                    # an empty reason and a table reading "Scenario -- /
+                    # Window -- to -- / Driver none resolved": a crash
+                    # rendered as an absence, asserting three things nobody
+                    # had looked up. This is the likeliest production
+                    # failure and the one the codes exist for.
+                    failed_window = definition.window
                     payload["modeled_stress"] = {
                         "status": "error",
+                        "chart_withheld_code": (
+                            modeled.StressWithheld.MODELED_STRESS_FAILED.value
+                        ),
+                        "scenario_name": (
+                            failed_window.name
+                            if failed_window
+                            else definition.key
+                        ),
+                        "start": (
+                            failed_window.start.isoformat()
+                            if failed_window
+                            else None
+                        ),
+                        "end": (
+                            failed_window.end.isoformat()
+                            if failed_window
+                            else None
+                        ),
                         "note": (
                             "The modeled estimate could not be built for this "
                             "book over this window. This is a failure rather "

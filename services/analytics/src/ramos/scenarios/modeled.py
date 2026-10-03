@@ -111,7 +111,9 @@ __all__ = [
     "USABLE_COVERAGE_FLOOR",
     "LookThrough",
     "ModeledStress",
+    "StressDiagnostic",
     "StressProvenance",
+    "StressWithheld",
     "StressedHolding",
     "look_through",
     "levered_path",
@@ -186,6 +188,170 @@ LOOKTHROUGH_RESOLVED_FLOOR = 0.95
 #: They agree today because 80% is this firm's threshold for "enough of the book
 #: to report on", and that judgement is the same in both places.
 USABLE_COVERAGE_FLOOR = 0.80
+
+
+class StressWithheld(str, Enum):
+    """Why a modeled stress has no chart, or no figure at all.
+
+    **A sentence is for the reader; this is for the diagnosis.** `note` and
+    `chart_withheld` say what happened in words, which is what a portfolio
+    manager needs and is the wrong instrument for telling two deployments
+    apart: prose cannot be compared, and two unrelated causes can be phrased
+    alike. A code can be read off a screenshot and matched against this list
+    with no interpretation in between.
+
+    **Every member names a DIFFERENT repair.** That is the point of having
+    more than one, and the reason none of them may be collapsed into a
+    generic "unavailable": a driver with no history needs price data loaded,
+    a hole in the driver's path needs one session backfilled, an
+    unmeasurable sensitivity needs a longer post-inception sample, a
+    represented share under the floor needs more of the book to resolve, and
+    a failed reconciliation is a fault in Ramos that needs a fix here.
+    Telling a reader "no data" for all five sends four of them to the wrong
+    place.
+
+    A FAILURE is never filed as an ABSENCE. `DRIVER_READ_FAILED` is a
+    statement about a query, not about the market -- it says nothing
+    whatever about what the benchmark did over the window -- and it is kept
+    apart from `DRIVER_HISTORY_UNAVAILABLE` for the reason this codebase
+    separates `ScoreStatus.ERROR` from `RISK_UNAVAILABLE`.
+    """
+
+    #: The scenario itself does not describe a window.
+    INVALID_SCENARIO = "INVALID_SCENARIO"
+    #: The version carries nothing to stress.
+    NO_HOLDINGS = "NO_HOLDINGS"
+    #: The whole estimate raised. Nothing below it was reached, so
+    #: nothing below it may be reported as measured either.
+    MODELED_STRESS_FAILED = "MODELED_STRESS_FAILED"
+    #: Phase 4's state carries no usable return history, so no holding
+    #: has a measurable sensitivity to anything. An ABSENCE.
+    RISK_MODEL_UNAVAILABLE = "RISK_MODEL_UNAVAILABLE"
+    #: Building that state RAISED. A failure, and kept apart from the
+    #: line above for the reason the whole enum exists: the absence is
+    #: usually an adjustment basis nobody can settle, and the failure is
+    #: usually transient. One sentence cannot serve both.
+    RISK_MODEL_FAILED = "RISK_MODEL_FAILED"
+    #: No benchmark is resolved for this book at all, so there is no driver
+    #: to carry a historical environment to its holdings.
+    DRIVER_UNRESOLVED = "DRIVER_UNRESOLVED"
+    #: A benchmark is resolved and its stored history does not reach this
+    #: window -- no measured move, or too few sessions to form a series.
+    #: **This is the one a deployment missing deep benchmark history
+    #: produces**, and `driver_first`/`driver_last` on the diagnostic are how
+    #: a reader confirms it without a database.
+    DRIVER_HISTORY_UNAVAILABLE = "DRIVER_HISTORY_UNAVAILABLE"
+    #: The driver reaches the window and the window holds fewer than two
+    #: of its sessions. A point is not a path. Distinct from the line
+    #: above because the benchmark has a measured move here -- telling
+    #: this operator to load benchmark history would be wrong.
+    DRIVER_WINDOW_TOO_SHORT = "DRIVER_WINDOW_TOO_SHORT"
+    #: The driver's own returns could not be READ. A failure, not an
+    #: absence: it says nothing about what the market did.
+    DRIVER_READ_FAILED = "DRIVER_READ_FAILED"
+    #: The driver reaches the window but not every session of it -- a
+    #: missing stored return inside the span, or daily returns that do not
+    #: compound back to the measured move. A hole in the driver is a hole in
+    #: every modeled holding at once and is never filled in.
+    DRIVER_PATH_INCOMPLETE = "DRIVER_PATH_INCOMPLETE"
+    #: The driver has every session and its daily returns do not
+    #: compound back to its own measured move over the window. Nothing
+    #: is missing; the two readings disagree, which a blended benchmark
+    #: whose weights drift can produce. Not a hole, so not the code for
+    #: one.
+    DRIVER_COMPOUNDING_MISMATCH = "DRIVER_COMPOUNDING_MISMATCH"
+    #: A driver exists and not one holding carries a usable sensitivity, so
+    #: nothing could be levered along it.
+    BETA_UNAVAILABLE = "BETA_UNAVAILABLE"
+    #: A driver exists, sensitivities exist, and no holding still resolved
+    #: to a session-by-session line -- every levered path wiped out, or the
+    #: stored columns could not be read.
+    MODELED_PATH_UNAVAILABLE = "MODELED_PATH_UNAVAILABLE"
+    #: The assembled path does not end where the headline says it should.
+    #: Exact by construction, so reaching this is a defect in Ramos rather
+    #: than a condition of the data.
+    PATH_RECONCILIATION_FAILED = "PATH_RECONCILIATION_FAILED"
+    #: Less of the book than `USABLE_COVERAGE_FLOOR` resolved to any basis,
+    #: so no estimated impact is reported for it.
+    REPRESENTED_COVERAGE_BELOW_THRESHOLD = "REPRESENTED_COVERAGE_BELOW_THRESHOLD"
+    #: The four exposure shares do not account for the whole book. Decided
+    #: on the screen off `reconciles`, and named here so the vocabulary has
+    #: one home.
+    SHARES_DO_NOT_RECONCILE = "SHARES_DO_NOT_RECONCILE"
+
+
+@dataclass(frozen=True)
+class StressDiagnostic:
+    """What separates one withheld stress from another.
+
+    **Deliberately only what is NOT already on the payload.** The scenario,
+    its window, the benchmark's name, the four exposure shares and every
+    holding's provenance all travel on `ModeledStress` already; repeating
+    them here would be a second copy to keep in agreement. What is missing
+    from that payload, and what a reader comparing two deployments actually
+    needs, is how far the DRIVER reaches.
+
+    **Nothing here is sensitive.** Three counts, two dates and a flag,
+    about an index this screen already names in full. No query text, no
+    path, no identifier, no stack, no per-security enumeration.
+
+    **Every count is `int | None` and every absence stays absent.** A
+    field this object could not measure renders as a dash, because a
+    zero in any of these rows is a sentence -- "this window has no
+    stored data", "the driver supplied nothing" -- and a refusal that
+    returned before the measurement has said no such thing.
+    """
+
+    #: How many sessions this window is expected to hold, from the coverage
+    #: pass. Counted across stored history rather than from a market
+    #: calendar -- Ramos has no market calendar -- so it is an upper bound
+    #: and is labelled as one on the screen.
+    #:
+    #: **`None`, never `0`.** The coverage pass runs well into
+    #: `modeled_stress`, so the refusals before it have not measured this
+    #: and must not appear to have. A zero here reads as "this window
+    #: holds no stored data", which on the branch this diagnostic exists
+    #: for -- a benchmark that cannot reach 2008 -- is both false and
+    #: exactly the wrong conclusion.
+    window_sessions: int | None = None
+    #: How many sessions the benchmark's own replay of this window
+    #: covers. **The window's length as the replay measured it, not a
+    #: count of stored returns found** -- those are the line below, and
+    #: conflating them would make a driver with a hole in it look
+    #: complete.
+    driver_sessions: int | None = None
+    #: How many of those sessions the driver actually has a stored return
+    #: for. Short of `driver_sessions` means a hole, which is a hole in
+    #: every modeled holding at once.
+    driver_returns_in_window: int | None = None
+    #: The earliest and latest day the driver has a stored return for, over
+    #: its WHOLE history rather than this window. A deployment whose
+    #: benchmark series begins in 2015 cannot model 2008, and these two
+    #: dates say so without anybody opening a database.
+    driver_first: date | None = None
+    driver_last: date | None = None
+    #: Whether the attempt to read those two dates RAISED.
+    #:
+    #: Without it a failed read and a benchmark with no stored history at
+    #: all both render as two dashes, under a code whose own text tells
+    #: the operator to go and load price data. One of those two readers
+    #: would be sent to fix something that is not broken, which is the
+    #: failure-as-absence conflation this whole pass is about.
+    driver_bounds_failed: bool = False
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "window_sessions": self.window_sessions,
+            "driver_sessions": self.driver_sessions,
+            "driver_returns_in_window": self.driver_returns_in_window,
+            "driver_bounds_failed": self.driver_bounds_failed,
+            "driver_first": (
+                self.driver_first.isoformat() if self.driver_first else None
+            ),
+            "driver_last": (
+                self.driver_last.isoformat() if self.driver_last else None
+            ),
+        }
 
 
 class StressProvenance(str, Enum):
@@ -503,6 +669,22 @@ class ModeledStress:
     #: none: it sends the reader to fix something that is not broken.
     chart_withheld: str = ""
 
+    #: The same reason as a `StressWithheld` value. **Set wherever
+    #: `chart_withheld` is, and also on the branches that withhold the
+    #: whole FIGURE rather than only the chart** -- an unresolved
+    #: benchmark, a window the driver does not reach, a represented
+    #: share under the floor. Those return before a chart is ever
+    #: considered, so a code carried only beside `chart_withheld`
+    #: would be empty for exactly the cases that most need
+    #: identifying.
+    chart_withheld_code: str = ""
+
+    #: How far the driver reaches, for a reader comparing two
+    #: deployments. Populated on every refusal that got far enough to
+    #: know, and on success too, so the figures a reader checks
+    #: against are the same ones either way.
+    diagnostic: StressDiagnostic | None = None
+
     @property
     def represented_share(self) -> float:
         """How much of the book the impact figure actually speaks for.
@@ -600,6 +782,10 @@ class ModeledStress:
             "note": self.note,
             "warnings": list(self.warnings),
             "chart_withheld": self.chart_withheld,
+            "chart_withheld_code": self.chart_withheld_code,
+            "diagnostic": (
+                self.diagnostic.as_dict() if self.diagnostic else None
+            ),
             #: Said in the payload as well as on the screen, so an API consumer
             #: cannot read these as observed history either.
             "evidence": "modeled",

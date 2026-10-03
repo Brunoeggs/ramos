@@ -393,8 +393,20 @@ def frontier_figure(lab: FrontierLab, *, window_text: str = "") -> str:
     # `sqrt(w'Sw)` recomputed independently from the raw return matrix.
     # The top of a long-only curve is the single highest-mu security at
     # full weight, so the curve ends wherever that security's own history
-    # ends up -- measured on the reference book, 180.86% a year for a
-    # holding whose COMPOUNDED growth over the same sessions was 302.46%.
+    # ends up -- measured on the reference book, 180.86% a year.
+    #
+    # **That figure is not a conservative reading of anything, and an
+    # earlier note here implied it was.** It set the 180.86% annualized
+    # arithmetic mean beside the 302.46% the same holding compounded in
+    # TOTAL over the window, which invites the inference that the
+    # estimator understates. The two are not comparable: one is a rate
+    # per year and the other is a cumulative multiple over a window of
+    # its own length, so their ratio is a fact about how long the window
+    # is. An arithmetic mean exceeds a geometric one by roughly half the
+    # variance, which makes it the HIGHER of the two estimators at the
+    # same horizon -- the opposite of the reassurance the comparison
+    # read as. The paragraph the reader sees never made the comparison
+    # and must not acquire it.
     #
     # So the number is kept and the basis is published. Capping the axis
     # or clamping the optimiser would hide a real property of a real
@@ -406,7 +418,8 @@ def frontier_figure(lab: FrontierLab, *, window_text: str = "") -> str:
         + (f"{esc(window_text)}, " if window_text else "the analysis window, ")
         + "annualized once. The curve is swept over that same window, so "
         "the frontier and the securities on it are measured over identical "
-        "sessions. A window containing a sustained run in one holding "
+        "sessions -- it is in-sample, fitted to the very history it is drawn "
+        "over. A window containing a sustained run in one holding "
         "therefore produces a high expected return at the concentrated end "
         "of the curve -- including above 100% a year. That figure is "
         "neither capped nor clamped; the limits you set still bound the "
@@ -474,9 +487,14 @@ def transition_map(lab: FrontierLab) -> str:
         columns,
         [{"ticker": a.ticker, "tone": a.tone} for a in lab.assets],
         id="fl-transition",
+        # The ordering is described ONCE, by `charts.TRANSITION_BASIS`,
+        # which the figcaption appends. This said "lowest-risk to
+        # highest-risk" where the axis title says "by expected-return
+        # target" -- both true of an efficient frontier and two different
+        # vocabularies for one thing, on one figure.
         caption=(
             "Each column is one solved efficient portfolio, left to right "
-            "from the lowest-risk to the highest-risk end of the frontier."
+            "along the frontier."
         ),
         total_requested=lab.requested,
     )

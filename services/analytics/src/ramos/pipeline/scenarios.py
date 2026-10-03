@@ -87,7 +87,9 @@ from ramos.scenarios.modeled import (
     USABLE_COVERAGE_FLOOR,
     LookThrough,
     ModeledStress,
+    StressDiagnostic,
     StressProvenance,
+    StressWithheld,
     StressedHolding,
     levered_path,
     look_through,
@@ -917,7 +919,9 @@ def _benchmark_days(conn: Any, benchmark: Any) -> dict[date, float]:
 
 def _driver(
     conn: Any, bench_replay: Any, benchmark: Any
-) -> tuple[tuple[date, ...], tuple[float, ...], dict[date, float], str]:
+) -> tuple[
+    tuple[date, ...], tuple[float, ...], dict[date, float], str, str
+]:
     """The historical event's own market path: one measured return per session.
 
     This is the thing the whole modeled estimate is carried by, so where it
@@ -959,10 +963,17 @@ def _driver(
     codebase has shipped that defect once already, in RC16 Part 2.6.1's
     `tickers_with_composition`, and the fix is the same one.
 
-    Returns `(spine, driver, by_day, reason)`. `by_day` is handed back so the
-    look-through pass can pair its constituents against the same map rather
-    than running the benchmark's whole-history analysis a second time in the
-    same request.
+    Returns `(spine, driver, by_day, reason, code)`. `by_day` is handed back
+    so the look-through pass can pair its constituents against the same map
+    rather than running the benchmark's whole-history analysis a second time
+    in the same request. **It is a computational input, not a report**, so a
+    branch that refuses before the map is wanted returns it empty rather
+    than filling it in for a reader's benefit -- see the short-spine guard.
+
+    `code` is a `StressWithheld` value beside the sentence. The sentence is
+    for the reader and the code is for telling two deployments apart, which
+    prose cannot do: a missing nineteen years of benchmark history and a
+    one-session hole in a window both read as 'the benchmark has no ...'.
     """
     # `bench_replay.path_days` directly rather than through `getattr(..., ())`.
     # A default would turn a renamed attribute into a feature that disables
@@ -971,19 +982,33 @@ def _driver(
     spine = tuple(bench_replay.path_days or ())
     target = bench_replay.cumulative_return
     if benchmark is None:
-        return (), (), {}, "This book has no resolved benchmark to drive a path."
+        return (), (), {}, (
+            "This book has no resolved benchmark to drive a path."
+        ), StressWithheld.DRIVER_UNRESOLVED.value
     if target is None:
         return (), (), {}, (
             "The benchmark has no measured move over this window to drive a "
             "path with."
-        )
+        ), StressWithheld.DRIVER_HISTORY_UNAVAILABLE.value
     # A single session is a point, not a path, and `_stress_chart` would drop it
     # with nothing said. Refused here so the reason reaches the reader.
+    #
+    # **It returns an EMPTY map, and that is load-bearing rather than
+    # tidy.** RC16.1.2 briefly read `by_day` above this guard so the
+    # caller could report the driver's own first and last stored day on
+    # this branch. `market_days` is passed to `_lookthrough`, which does
+    # `market = dict(market_days)` and then runs `_paired_beta` over it --
+    # so populating it here turns a constituent that was correctly
+    # unmeasurable into `slope * market_move`, moving the look-through
+    # figures, the represented share and possibly the 80% gate for a
+    # one-session window. A diagnostic that changes a number is not a
+    # diagnostic. The caller reads the bounds through `_driver_bounds`
+    # instead, which touches nothing.
     if len(spine) < 2:
         return (), (), {}, (
             f"This window holds {len(spine)} benchmark session(s), which is not "
             "enough to draw a series through."
-        )
+        ), StressWithheld.DRIVER_WINDOW_TOO_SHORT.value
     try:
         with conn.transaction():
             by_day = _benchmark_days(conn, benchmark)
@@ -993,7 +1018,7 @@ def _driver(
             "The benchmark's own daily returns could not be read. This is a "
             "failure rather than a finding: it says nothing about what the "
             "market did over this window."
-        )
+        ), StressWithheld.DRIVER_READ_FAILED.value
     values: list[float] = []
     for day in spine:
         move = by_day.get(day)
@@ -1008,7 +1033,7 @@ def _driver(
                 "one of this window's own sessions, so the market path has a "
                 "hole in it. A hole in the driver is a hole in every modeled "
                 "holding at once, and is not filled in."
-            )
+            ), StressWithheld.DRIVER_PATH_INCOMPLETE.value
         values.append(float(move))
     rebuilt = compound(values)
     if not math.isfinite(rebuilt) or abs(rebuilt - target) > DRIVER_TOLERANCE:
@@ -1023,8 +1048,51 @@ def _driver(
             "measured move over this window, so the two disagree about what "
             "the market did and no path is drawn from either. A blended "
             "benchmark whose weights drift can reach this."
-        )
-    return spine, tuple(values), by_day, ""
+        ), StressWithheld.DRIVER_COMPOUNDING_MISMATCH.value
+    return spine, tuple(values), by_day, "", ""
+
+
+def _driver_bounds(
+    conn: Any, benchmark: Any
+) -> tuple[date | None, date | None, bool]:
+    """The first and last day the driver has a stored return for.
+
+    **Only ever called on a refusal.** It costs one benchmark analysis, which
+    is why it is not folded into the success path: there `_driver` has already
+    read the same map and the bounds come off it for free.
+
+    It exists for one question, and it is the question this whole closure pass
+    is about: *does this deployment hold enough benchmark history to model
+    2008 at all?* A screen that says "no measured market move over the global
+    financial crisis" is true and answers nothing -- the reader cannot tell a
+    missing nineteen years of SPY from a scenario Ramos got wrong. Two dates
+    settle it without anybody opening a database.
+
+    Runs inside its own savepoint, because a diagnostic that can abort the
+    caller's transaction is worse than no diagnostic: this is on the
+    request's connection beside every other read in the section.
+
+    Returns `(first, last, failed)`. **The third value is the point.**
+    Without it a read that RAISED and a benchmark with no stored history
+    at all both come back as two `None`s, render as two dashes, and sit
+    under a sentence telling the operator to go and load price data --
+    which is right for one of them and sends the other to fix something
+    that is not broken.
+    """
+    if benchmark is None:
+        return None, None, False
+    try:
+        with conn.transaction():
+            by_day = _benchmark_days(conn, benchmark)
+    except Exception:  # noqa: BLE001 - a diagnostic never costs the section
+        # `exception`, not `warning`: this is the read whose failure the
+        # flag above exists to report, so the trace belongs in the log
+        # where somebody can act on it.
+        log.exception("modeled stress: driver bounds could not be read")
+        return None, None, True
+    if not by_day:
+        return None, None, False
+    return min(by_day), max(by_day), False
 
 
 def _lookthrough(
@@ -1376,6 +1444,7 @@ def modeled_stress(
             base,
             status=ScenarioStatus.INVALID_SCENARIO,
             note=problem or "This scenario has no window.",
+            chart_withheld_code=StressWithheld.INVALID_SCENARIO.value,
         )
 
     record = portfolio_store.get_portfolio(conn, portfolio_id, version_no=version_no)
@@ -1390,6 +1459,7 @@ def modeled_stress(
             base,
             status=ScenarioStatus.INSUFFICIENT_HISTORY,
             note="This portfolio version has no holdings to stress.",
+            chart_withheld_code=StressWithheld.NO_HOLDINGS.value,
         )
 
     try:
@@ -1403,6 +1473,7 @@ def modeled_stress(
                 "This book's risk model could not be built, so no sensitivity "
                 "could be measured for any holding."
             ),
+            chart_withheld_code=StressWithheld.RISK_MODEL_FAILED.value,
         )
     state = bundle.state
     if state is None or not state.tickers:
@@ -1412,6 +1483,9 @@ def modeled_stress(
             note=(
                 "This book has no usable return history, so no holding's "
                 "sensitivity to the market could be estimated."
+            ),
+            chart_withheld_code=(
+                StressWithheld.RISK_MODEL_UNAVAILABLE.value
             ),
         )
 
@@ -1425,11 +1499,20 @@ def modeled_stress(
                 "No benchmark is resolved for this book, so there is no measured "
                 "market move to carry to its holdings."
             ),
+            chart_withheld_code=StressWithheld.DRIVER_UNRESOLVED.value,
         )
 
     bench_replay = replay_benchmark(conn, definition, benchmark)
     market_move = bench_replay.cumulative_return
     if market_move is None:
+        # **The branch a deployment without deep benchmark history lands
+        # on, and the one the sentence alone cannot diagnose.** "No stored
+        # history over the global financial crisis" is true whether the
+        # series begins in 2006 and has a gap, begins in 2015, or was
+        # never loaded -- three different repairs. The driver's own first
+        # and last stored day separate them, and are read here rather than
+        # left to a database somebody may not have.
+        first, last, bounds_failed = _driver_bounds(conn, benchmark)
         return dataclasses.replace(
             base,
             benchmark_label=benchmark_label,
@@ -1438,6 +1521,19 @@ def modeled_stress(
                 f"{benchmark_label or 'The benchmark'} has no stored history over "
                 f"{window.name}, so there is no measured market move to model "
                 "anything against. Nothing is assumed in its place."
+            ),
+            chart_withheld_code=(
+                StressWithheld.DRIVER_HISTORY_UNAVAILABLE.value
+            ),
+            diagnostic=StressDiagnostic(
+                # `window_sessions` is deliberately left unset. The
+                # coverage pass has not run at this point, so this
+                # refusal has not measured the window and must not
+                # print a zero that reads as having measured it.
+                driver_sessions=len(bench_replay.path_days or ()),
+                driver_first=first,
+                driver_last=last,
+                driver_bounds_failed=bounds_failed,
             ),
         )
 
@@ -1493,7 +1589,7 @@ def modeled_stress(
     # none, this is RC16.1's single-period arithmetic exactly as it shipped. The
     # fallback is deliberate rather than defensive: a chart that cannot be drawn
     # must not take the headline with it.
-    spine, driver, market_days, no_path_because = _driver(
+    spine, driver, market_days, no_path_because, driver_code = _driver(
         conn, bench_replay, benchmark
     )
     path_mode = bool(spine) and bool(driver)
@@ -1942,6 +2038,55 @@ def modeled_stress(
 
     rows = tuple(sorted(holdings, key=lambda h: -abs(h.weight)))
     impact, direct, lookthrough_share, modeled_share, unavailable = summarise(rows)
+    # How many holdings carry a usable sensitivity at all. Counted off the
+    # betas rather than off the paths, because the two refusals below are
+    # distinguished by exactly this: no beta anywhere is a different fact
+    # about the book from betas that existed and produced no line.
+    usable_betas = sum(
+        1
+        for t in state.tickers
+        if betas.get(t) is not None and math.isfinite(betas[t])
+    )
+    # How far the driver reaches, for a reader comparing two deployments.
+    #
+    # `market_days` is the map `_driver` already read, so where it is
+    # populated the bounds and the found-count cost nothing. Where it is
+    # not -- `_driver` refused before wanting it -- the bounds are read
+    # separately rather than inferred, because this is the one figure a
+    # reader comparing two deployments actually needs and it must not be
+    # absent on the refusals.
+    #
+    # `driver_returns_in_window` is counted rather than assumed equal to
+    # the spine. They differ by exactly the hole that
+    # `DRIVER_PATH_INCOMPLETE` names, so reporting the spine twice would
+    # show a driver with a hole in it as complete.
+    driver_days = tuple(bench_replay.path_days or ())
+    if market_days:
+        first_day: date | None = min(market_days)
+        last_day: date | None = max(market_days)
+        bounds_failed = False
+        # **The same test `_driver` applies**, not merely "is the key there".
+        # `_driver` refuses a session whose stored return is absent OR not
+        # finite, so counting membership alone would report a driver with a
+        # NaN in it as complete -- and complete is exactly what
+        # `DRIVER_PATH_INCOMPLETE` says it is not.
+        found: int | None = sum(
+            1
+            for day in driver_days
+            if (value := market_days.get(day)) is not None
+            and math.isfinite(value)
+        )
+    else:
+        first_day, last_day, bounds_failed = _driver_bounds(conn, benchmark)
+        found = None
+    diagnostic = StressDiagnostic(
+        window_sessions=spine_sessions,
+        driver_sessions=len(driver_days),
+        driver_returns_in_window=found,
+        driver_first=first_day,
+        driver_last=last_day,
+        driver_bounds_failed=bounds_failed,
+    )
     warnings: list[str] = []
     # **Set wherever the path is withheld, beside the warning rather
     # than instead of it.** The warning belongs in the section's notes
@@ -1949,6 +2094,22 @@ def modeled_stress(
     # prints, and it is recorded here because here is the only place
     # that knows which of the four causes applied.
     chart_withheld = ""
+    chart_withheld_code = ""
+    # **The CHART's reason and the FIGURE's reason are two different
+    # questions, and one field could not answer both.**
+    #
+    # A book can lose its chart to a driver fault and then lose its
+    # headline to a coverage shortfall -- both true, different stages,
+    # different repairs. The first version assigned them to one name, so
+    # the coverage gate overwrote a recorded Ramos FAULT with a data
+    # ABSENCE, and the refusal return inherited a chart-stage code while
+    # printing a note about sensitivities.
+    #
+    # The rule is that **the code always names the stage the sentence
+    # beside it names**, because that sentence is what the reader is
+    # shown. So the figure keeps its own, set only where the figure is
+    # refused, and the chart's survives in `warnings` either way.
+    figure_withheld_code = ""
 
     # --- the portfolio's own line.
     #
@@ -2003,6 +2164,9 @@ def modeled_stress(
                 "it contradicts. This is a fault in Ramos, not a finding "
                 "about this book."
             )
+            chart_withheld_code = (
+                StressWithheld.PATH_RECONCILIATION_FAILED.value
+            )
             warnings.append(chart_withheld)
     elif not path_mode:
         chart_withheld = (
@@ -2010,6 +2174,14 @@ def modeled_stress(
             f"{benchmark_label or 'the benchmark'} over this window, so the "
             "estimate above is a single figure for the whole window rather "
             f"than a series through it. {no_path_because}".strip()
+        )
+        # **The driver's own code, carried rather than re-derived.**
+        # `_driver` is the only thing that knows which of its five
+        # refusals applied, and a second classification here -- off the
+        # sentence, or off whatever happens to be empty -- is exactly the
+        # inference-from-prose this pass exists to remove.
+        chart_withheld_code = (
+            driver_code or StressWithheld.DRIVER_PATH_INCOMPLETE.value
         )
         warnings.append(chart_withheld)
     elif not placed_paths:
@@ -2020,6 +2192,18 @@ def modeled_stress(
         chart_withheld = (
             "No holding in this book resolved to a session-by-session path, "
             "so there is nothing to draw. Every figure above is unaffected."
+        )
+        # **Two different repairs, so two different codes.** A book no
+        # holding of which carries a measurable sensitivity needs longer
+        # post-inception samples; a book whose sensitivities exist and
+        # whose levered paths all wiped out, or whose stored columns could
+        # not be read, does not. Collapsing them sends one of the two
+        # readers to the wrong place, which is what a generic "no data"
+        # does to all of them.
+        chart_withheld_code = (
+            StressWithheld.BETA_UNAVAILABLE.value
+            if not usable_betas
+            else StressWithheld.MODELED_PATH_UNAVAILABLE.value
         )
         warnings.append(chart_withheld)
     if columns_failed:
@@ -2114,6 +2298,9 @@ def modeled_stress(
             "a stand-in for the book, so no estimated impact is reported. The "
             "per-holding detail below is unaffected."
         )
+        figure_withheld_code = (
+            StressWithheld.REPRESENTED_COVERAGE_BELOW_THRESHOLD.value
+        )
 
     if status is ScenarioStatus.INSUFFICIENT_HISTORY:
         return dataclasses.replace(
@@ -2130,9 +2317,21 @@ def modeled_stress(
             status=status,
             note=note,
             warnings=tuple(warnings),
+            # **The whole FIGURE is withheld here, and this names why the
+            # FIGURE is gone -- never why the chart was.** `note` on this
+            # branch is either the coverage gate's sentence or
+            # `propagate_market_beta`'s, and that one refuses for a single
+            # reason: no holding carries a usable sensitivity. Inheriting
+            # the chart's code here printed a driver-stage code above a
+            # sentence about betas.
+            chart_withheld_code=(
+                figure_withheld_code
+                or StressWithheld.BETA_UNAVAILABLE.value
+            ),
+            diagnostic=diagnostic,
         )
 
-    return dataclasses.replace(
+    result = dataclasses.replace(
         base,
         benchmark_label=benchmark_label,
         market_move=market_move,
@@ -2177,7 +2376,23 @@ def modeled_stress(
         ),
         warnings=tuple(warnings),
         chart_withheld=chart_withheld,
+        chart_withheld_code=chart_withheld_code,
+        diagnostic=diagnostic,
     )
+    # **The shares not accounting for the whole book is a refusal too, and
+    # it had no code because only the screen was testing for it.** An API
+    # consumer therefore got a withheld figure with an empty reason. Read
+    # off the property rather than recomputed, so there is one definition
+    # of "reconciles" and this cannot drift from the thing the screen
+    # checks.
+    if not result.reconciles:
+        return dataclasses.replace(
+            result,
+            chart_withheld_code=(
+                StressWithheld.SHARES_DO_NOT_RECONCILE.value
+            ),
+        )
+    return result
 
 
 def _cash_fraction(state: Any, draft: Any) -> float:

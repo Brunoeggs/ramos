@@ -2826,7 +2826,13 @@ tr.sub > td {
 .lc-svg,
 .sc-svg,
 .fr-svg,
-.br-svg {
+.br-svg,
+/* The transition map was left out of this list when it was written and
+   was therefore the one chart still drawing its 13u ticks at about 29px
+   on a 2200px column -- the exact defect the paragraph above describes,
+   surviving on the one figure nobody checked. It shares `.sc-tick` and
+   `.sc-axis` with the scatter, so it also shares their ladder. */
+.tr-svg {
   max-width: 1000px;
 }
 
@@ -4520,6 +4526,17 @@ a.chip:focus-visible {
    accident. The stroke is the band's own edge, not a second fill, so cash
    still reads as quieter than every holding beside it. */
 .tr-cash { fill: var(--sunken); stroke: var(--ink-2); stroke-width: 0.6; }
+
+/* A withheld modeled-stress reason code: one unbroken 36-character token
+   the reader is asked to quote back. At 320px -- a 400% zoom of a phone
+   viewport -- it is wider than the callout it sits in, and nothing in
+   this stylesheet wraps unbroken text globally. Breaking anywhere is
+   right for an identifier whose shape is already carried by the
+   underscores. */
+.reason-code {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
 
 /* The legend that names a band or a dot. A swatch plus the ticker, because a
    colour on its own identifies nothing -- and the ticker is the accessible

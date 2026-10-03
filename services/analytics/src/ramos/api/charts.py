@@ -1487,11 +1487,73 @@ def scatter_chart(
 #: than the scatter's, because it is read left-to-right as a progression and
 #: wants to be wider than it is tall.
 TRANS_W = 1000.0
-TRANS_H = 300.0
+#: Taller by exactly the room the x-axis title needs, and `TR_PAD_B`
+#: grows by the same 24 units -- so `plot_h` is 242 before and after and
+#: not one band moves. A title squeezed into the existing bottom pad
+#: would have sat on the two end labels.
+TRANS_H = 324.0
+#: A FLOOR, not the pad. `_pad_left` sizes the real one from the labels
+#: this chart will draw: `100%` at the 16u design size the stylesheet
+#: steps to needs 40u, and 54u less the title's own 30u of room left 24.
+#: The ticks ran through the title on every render.
 TR_PAD_L = 54.0
 TR_PAD_R = 16.0
 TR_PAD_T = 12.0
-TR_PAD_B = 46.0
+TR_PAD_B = 70.0
+
+#: Where the y axis is ticked. One tuple, because the labels are
+#: measured for the pad and then drawn, and two spellings of this is how
+#: a chart comes to reserve room for ticks it does not draw.
+TR_TICKS = (0.0, 0.25, 0.5, 0.75, 1.0)
+
+#: **What a column IS, rather than which way the axis runs.**
+#:
+#: Read off `optimize.frontier.build` rather than inferred from the
+#: picture: the sweep's targets are `low_return + span * i / (n - 1)`,
+#: evenly spaced in EXPECTED RETURN from the minimum-volatility
+#: portfolio's own expected return up to the greatest the box allows. So
+#: the axis is an index over those solved targets -- `#1` is the calmest
+#: end and `#n` the highest-return end -- and it is not a continuous
+#: risk scale, which is why the columns stand at their own numbers and a
+#: refused target leaves a gap.
+#:
+#: Kept SHORT on purpose: `.sc-axis` steps to 17u below 1180px, and the
+#: plot is 904u wide, so a title much past sixty characters runs off its
+#: own axis. The full statement lives in `TRANSITION_BASIS`, which the
+#: figcaption carries -- where it is also available to a screen reader
+#: and to a reader below 760px, both of whom get no axis titles at all.
+TRANSITION_X_AXIS = "Constrained efficient portfolio, by expected-return target"
+
+#: GROSS, and the unit is spelled, because each column is normalised by
+#: the sum of the magnitudes plus cash. For a long-only book gross is one
+#: and the two readings coincide; where shorts are permitted they do not,
+#: and an axis labelled 'weight' would show a 30% holding as 23% with
+#: nothing on the chart to explain it.
+#:
+#: It says "gross" rather than "gross exposure" because CASH IS IN THE
+#: DENOMINATOR and cash is not an exposure -- a reader taking the longer
+#: phrase to mean securities only would read a book holding 10% cash as
+#: fully invested. The caption spells the whole basis out. It is also
+#: short because it is rotated, so its length is bounded by the 242u plot
+#: HEIGHT rather than by the width.
+TRANSITION_Y_AXIS = "Share of gross (%)"
+
+#: The basis, in full, for the figcaption -- which is the ACCESSIBLE
+#: reading of this figure and the only one a screen reader or a narrow
+#: viewport gets, since the SVG is `aria-hidden` and `.sc-axis` is hidden
+#: below 760px. Without it the gross denominator and the ordering lived
+#: only in the two visible titles, which is to say nowhere for a reader
+#: who cannot see them.
+#:
+#: It says what a BAND is and what the ordering varies, and leaves what a
+#: COLUMN is to the caller's own caption -- which every caller already
+#: states. Saying it twice read as two sentences about two things.
+TRANSITION_BASIS = (
+    "Each band is a holding's share of gross -- the sum of the weight "
+    "magnitudes plus cash -- so a column always fills the height. "
+    "Portfolios are ordered by expected-return target, in equal steps "
+    "from the minimum-volatility end to the highest reachable return."
+)
 
 
 def transition_chart(
@@ -1536,7 +1598,14 @@ def transition_chart(
     if len(usable) < 2 or not assets:
         return ""
 
-    plot_w = TRANS_W - TR_PAD_L - TR_PAD_R
+    # The ticks are spelled BEFORE the geometry, because the geometry
+    # depends on them. A y label is `text-anchor="end"` against the pad
+    # and grows leftwards, so the pad has to be sized from the widest
+    # label this chart will actually draw -- the same reason `line_chart`
+    # stopped using a constant for it.
+    tick_labels = [d.pct(frac, 0) for frac in TR_TICKS]
+    pad_l = _pad_left(tick_labels, titled=True, floor=TR_PAD_L)
+    plot_w = TRANS_W - pad_l - TR_PAD_R
     plot_h = TRANS_H - TR_PAD_T - TR_PAD_B
     # **A column stands at its own portfolio NUMBER, not at its rank among the
     # survivors.** Packing the solved ones side by side draws #11 touching #13
@@ -1548,7 +1617,7 @@ def transition_chart(
 
     def column_x(number: int) -> float:
         place = min(max(int(number) - 1, 0), span - 1)
-        return TR_PAD_L + place * slot
+        return pad_l + place * slot
     # A hairline between columns, but never more than a fifth of one: at a
     # hundred columns the gap would otherwise be most of the width.
     gap = min(1.0, slot * 0.2)
@@ -1604,13 +1673,24 @@ def transition_chart(
             )
 
     first, last = usable[0], usable[-1]
+    tick_y = TRANS_H - TR_PAD_B + 20.0
     axis = (
-        f'<text class="sc-tick sc-tick-x" x="{TR_PAD_L:.1f}" '
-        f'y="{TRANS_H - TR_PAD_B + 20:.1f}" text-anchor="start">'
+        f'<text class="sc-tick sc-tick-x" x="{pad_l:.1f}" '
+        f'y="{tick_y:.1f}" text-anchor="start">'
         f"Lower risk \u00b7 #{esc(str(first['number']))}</text>"
         f'<text class="sc-tick sc-tick-x" x="{TRANS_W - TR_PAD_R:.1f}" '
-        f'y="{TRANS_H - TR_PAD_B + 20:.1f}" text-anchor="end">'
+        f'y="{tick_y:.1f}" text-anchor="end">'
         f"Higher risk \u00b7 #{esc(str(last['number']))}</text>"
+        # **The end labels say which way, and the title says what.** A
+        # reader who arrives at this figure cold learns from `Lower risk`
+        # and `Higher risk` that the chart runs calm to aggressive, and
+        # nothing at all about what one column is -- which is the
+        # question the summary table below answers in words and the
+        # picture did not.
+        f'<text class="sc-axis sc-axis-x" '
+        f'x="{pad_l + plot_w / 2.0:.1f}" y="{TRANS_H - 12:.1f}" '
+        f'text-anchor="middle">'
+        f"{esc(TRANSITION_X_AXIS)}</text>"
     )
     # **The axis is a share of GROSS exposure, and says so.** Each column is
     # normalised by the sum of the magnitudes plus cash, because a short cannot
@@ -1619,14 +1699,18 @@ def transition_chart(
     # are permitted they do not, and an axis labelled "weight" would show a
     # 30% holding as 23% with nothing to explain it.
     scale = "".join(
-        f'<text class="sc-tick sc-tick-y" x="{TR_PAD_L - 10:.1f}" '
+        f'<text class="sc-tick sc-tick-y" x="{pad_l - 10:.1f}" '
         f'y="{TR_PAD_T + plot_h * (1.0 - frac):.2f}" text-anchor="end" '
-        f'dominant-baseline="middle">{esc(d.pct(frac, 0))}</text>'
-        for frac in (0.0, 0.25, 0.5, 0.75, 1.0)
+        f'dominant-baseline="middle">{esc(label)}</text>'
+        for frac, label in zip(TR_TICKS, tick_labels)
     ) + (
-        f'<text class="sc-axis sc-axis-y" transform="translate(14,'
-        f'{TRANS_H / 2:.0f}) rotate(-90)" text-anchor="middle">'
-        "Share of gross exposure</text>"
+        # Centred on the PLOT, not on the drawing. They were the same
+        # number only by accident of the old pads, and the title now sits
+        # beside the band it names rather than below it.
+        f'<text class="sc-axis sc-axis-y" transform="translate'
+        f'({Y_TITLE_X:.0f},{TR_PAD_T + plot_h / 2.0:.0f}) rotate(-90)" '
+        f'text-anchor="middle">'
+        f"{esc(TRANSITION_Y_AXIS)}</text>"
     )
 
     note = ""
@@ -1645,12 +1729,16 @@ def transition_chart(
         + "".join(bands)
         + axis
         + "</svg>"
+        # **The basis is always in the caption, caption or no caption.**
+        # The SVG is `aria-hidden` and both axis titles vanish below
+        # 760px, so this is the only place the gross denominator and the
+        # ordering reach a reader who is not looking at the picture.
         + (
-            f'<figcaption class="hint">{esc(caption)}'
+            '<figcaption class="hint">'
+            + (f"{esc(caption)} " if caption else "")
+            + esc(TRANSITION_BASIS)
             + (f" {esc(note)}" if note else "")
             + "</figcaption>"
-            if caption or note
-            else ""
         )
         + "</figure>"
     )
