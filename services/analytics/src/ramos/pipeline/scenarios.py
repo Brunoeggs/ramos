@@ -743,17 +743,36 @@ def _betas(conn: Any, bundle: Any) -> tuple[dict[str, float | None], str]:
     series it loaded; this reuses those numbers rather than fitting new ones, so a
     market shock and the Risk screen's factor table cannot disagree about a
     holding's beta.
+
+    **The map and the label are independent.** An empty map means Phase 4
+    produced no per-security regression; the label still names the benchmark,
+    because that is a different question and a caller printing it is not
+    asserting a beta. `modeled_stress` fills a gap in the map through
+    `_measured_betas` and shows the label either way.
     """
     from ramos.risk.factor import factor_split
 
+    # **The label names the benchmark, not the regression**, so it is resolved
+    # before anything can refuse. It used to come back empty alongside an empty
+    # map -- one value standing for two independent facts, where the benchmark
+    # can be perfectly well resolved and named while the regression over it is
+    # withheld. `modeled_stress` carries this string onto the result, so an
+    # empty one reached the screen: the "Market move" figure's note read
+    # ", measured" with nothing in front of the comma, and the withheld page's
+    # Driver row went blank about a benchmark the run had resolved.
+    #
+    # It matters more now than it did. Before `_measured_betas` an empty map
+    # meant no modeled rows at all, so the label's one per-row consumer was
+    # unreachable; with the fill a book can have modeled rows and no Phase 4
+    # split, which is exactly the case this returned nothing for.
+    label = bundle.benchmark.name if bundle.benchmark else "the market"
     if not bundle.benchmark_returns:
-        return {}, ""
+        return {}, label
     split = factor_split(
         bundle.state,
         list(bundle.benchmark_returns),
         benchmark_label=bundle.benchmark.name if bundle.benchmark else "",
     )
-    label = bundle.benchmark.name if bundle.benchmark else "the market"
     return {s.ticker: s.beta for s in split.securities}, label
 
 
@@ -784,10 +803,12 @@ COVERAGE_EPSILON = 1e-9
 DRIVER_TOLERANCE = 1e-7
 
 
-def _security_series(
+def _security_inputs(
     conn: Any, tickers: Sequence[str], *, end: date | None = None
 ) -> dict[str, Any]:
-    """Each ticker's own canonical return series. **No second return engine.**
+    """Each ticker as Phase 2 sees it: its series, or why there is none.
+
+    **No second return engine.**
 
     `build_security_inputs` is the function Phase 2, Phase 4 and every benchmark
     already go through, so a constituent's returns are produced by exactly the
@@ -802,7 +823,7 @@ def _security_series(
     dividends = store.load_dividends(conn, wanted)
     bases = store.load_adjustment_bases(conn, wanted)
     facts = portfolio_store.security_facts(conn, wanted)
-    inputs = build_security_inputs(
+    return build_security_inputs(
         wanted,
         bars=bars,
         dividends=dividends,
@@ -810,6 +831,18 @@ def _security_series(
         facts=facts,
         return_basis=settings.conventions.return_basis,
     )
+
+
+def _security_series(
+    conn: Any, tickers: Sequence[str], *, end: date | None = None
+) -> dict[str, Any]:
+    """The usable half of `_security_inputs`, which is what most callers want.
+
+    Split rather than duplicated: a caller that has to SAY WHY a security has no
+    series needs the input Phase 2 refused, and this one discards it. Two reads
+    of the same bars would be two reads; one read with two views is one.
+    """
+    inputs = _security_inputs(conn, tickers, end=end)
     return {t: i.series for t, i in inputs.items() if i.usable and i.series is not None}
 
 
@@ -868,6 +901,194 @@ def _paired_beta(series: Any, benchmark: Mapping[date, float]) -> float | None:
     if len(xs) < MIN_LOOKTHROUGH_SESSIONS:
         return None
     return ols_beta(ys, xs)
+
+
+#: Why a holding has no measured sensitivity, at the grain a reader can act on.
+#:
+#: Four different repairs hide behind one empty beta, and "no sensitivity could
+#: be measured" sends a reader to look for all four. These are appended to the
+#: holding's own note, which is the per-row mechanism this product already has
+#: -- not a second diagnostics system beside `StressWithheld`, which answers the
+#: PAGE's question rather than this one.
+BETA_STAGE_NO_HISTORY = (
+    "Ramos holds no return series for this holding, so there is nothing to "
+    "regress against the market."
+)
+#: **A quarantined basis is not an absence of history and must not read as
+#: one.** `_security_series` returns only the inputs Phase 2 calls usable, so a
+#: security with twenty years of bars and an undetermined adjustment basis
+#: arrives here looking exactly like one with no bars at all -- and the repair
+#: for the first is a reclassification, not more data. Phase 2's own sentence
+#: for that security is carried through rather than replaced.
+BETA_STAGE_UNUSABLE = "This holding's return series could not be used. %s"
+BETA_STAGE_NO_OVERLAP = (
+    "This holding and the benchmark share %d sessions of stored history, under "
+    "the %d a regression slope is reported from, so its sensitivity is withheld "
+    "rather than fitted on too few days."
+)
+BETA_STAGE_NO_FIT = (
+    "A sensitivity could not be fitted for this holding over the %d sessions it "
+    "shares with the benchmark."
+)
+BETA_STAGE_READ_FAILED = (
+    "The read that would have measured this holding's sensitivity failed. That "
+    "is a fault to be looked into rather than a statement about this holding."
+)
+#: Keyed on the `StressWithheld` value `_driver` returned, because an empty
+#: driver map has four causes and only one of them is "the benchmark has no
+#: daily returns". A short window never asked for them; a failed read is a
+#: fault rather than a finding. The default is the honest general case: they
+#: were not read for this run.
+BETA_STAGE_NO_DRIVER = {
+    StressWithheld.DRIVER_READ_FAILED.value: (
+        "The benchmark's own daily returns could not be read, so nothing could "
+        "be measured against them. A failure, not a finding."
+    ),
+    StressWithheld.DRIVER_WINDOW_TOO_SHORT.value: (
+        "This window is too short to drive a path, so the benchmark's daily "
+        "returns were never read and no sensitivity was measured against them."
+    ),
+    StressWithheld.DRIVER_UNRESOLVED.value: (
+        "No benchmark is resolved for this book, so there is nothing to measure "
+        "this holding's sensitivity against."
+    ),
+}
+BETA_STAGE_NO_DRIVER_DEFAULT = (
+    "The benchmark's own daily returns were not read for this run, so no "
+    "sensitivity was measured against them."
+)
+
+
+def _measured_betas(
+    conn: Any,
+    known: Mapping[str, float | None],
+    tickers: Sequence[str],
+    market: Mapping[date, float],
+    *,
+    driver_code: str = "",
+) -> tuple[dict[str, float | None], dict[str, str], set[str], bool]:
+    """Fill in a sensitivity Phase 4 did not produce, by Phase 4's own regression.
+
+    **Phase 4's per-security betas are all-or-nothing, and that is the defect
+    this exists for.** `_betas` reads them off `risk.factor.factor_split`, which
+    returns `securities=()` -- every beta, gone -- on SEVEN early returns, none
+    of which is a statement about any holding in it: a factor series that is not
+    on the state's calendar, a shared window under `MIN_DAYS_FOR_FACTOR`, no
+    holdings, a benchmark that never moved, a portfolio series with no variance,
+    a book whose positions offset to under `MIN_VOLATILITY_FOR_SPLIT`, and a
+    portfolio-level slope that could not be computed. `_betas` short-circuits
+    before any of them on an eighth: an empty `RiskBundle.benchmark_returns`,
+    itself all-or-nothing, since `pipeline.risk._benchmark_series` returns `()`
+    if the benchmark lacks a stored observation for ONE session of the
+    portfolio's window, or cannot be analysed at all.
+
+    Any one of those eight leaves level 3 with `beta is None` for every holding
+    at once -- including holdings carrying years of real post-inception history,
+    against a benchmark carrying years of it too. Each then falls to UNAVAILABLE
+    and the modeled share is exactly zero, beside a driver the same run has just
+    proved complete. Measured here against a real book: with the map emptied,
+    nineteen holdings give 33.3% observed, 0.0% modeled, 66.7% unavailable and a
+    withheld figure; with the fill, 33.3% observed and 66.7% modeled.
+
+    **No second definition of beta.** `_paired_beta` calls
+    `comparison.relative.beta`, which is the identical OLS slope `factor_split`
+    runs per security, against the identical benchmark. It is already this
+    module's way of measuring a LOOK-THROUGH constituent that did not exist
+    during the event; this is that same measurement at the holding grain, which
+    is what the waterfall said the modeled level was all along.
+
+    Two things differ from `factor_split`'s number and both are deliberate. The
+    WINDOW: `factor_split` regresses over the risk state's own calendar and this
+    pairs by date over the security's whole overlap with the benchmark, so the
+    two coincide exactly where the calendars do -- measured on a real book, all
+    nineteen agree to 0.0 when this is given the state's own days. And the
+    FLOOR: `MIN_LOOKTHROUGH_SESSIONS` is equal in value to
+    `MIN_DAYS_FOR_FACTOR` but is not the same rule -- that one floors the shared
+    window once, this one floors each security's paired days.
+
+    Phase 4's figure therefore WINS wherever it exists -- `known` is never
+    overwritten -- so a holding the Risk screen reports a beta for carries that
+    beta here, and this only ever fills a gap Phase 4 left.
+
+    Returns the merged map; for each ticker still without one, the stage it
+    stopped at; which tickers this measured rather than inherited, so a row can
+    say which window its number came from; and whether the read itself failed,
+    which the caller must report as a FAULT rather than as an absence.
+    """
+    filled: dict[str, float | None] = dict(known)
+    stage: dict[str, str] = {}
+    measured: set[str] = set()
+
+    def _missing(ticker: str) -> bool:
+        value = filled.get(ticker)
+        return value is None or not math.isfinite(float(value))
+
+    # **Keyed by the caller's own spelling, read by the uppercase one.**
+    # `_security_series` normalises its keys and every other map here --
+    # `betas`, `observed`, `rebuilt_paths` -- is keyed by the ticker as the
+    # risk state carries it. Writing the measured slope back under a
+    # normalised key instead would file it where nothing looks for it, and a
+    # beta nobody reads is indistinguishable from one that was never measured.
+    wanted = {t.upper(): t for t in tickers if t and _missing(t)}
+    if not wanted:
+        return filled, stage, measured, False
+    if not market:
+        # `_driver` returns an EMPTY map on the branches that refuse before the
+        # benchmark's own history is wanted, and leaves it empty deliberately --
+        # populating it there would move the look-through figures. Honoured
+        # rather than worked around: no history is read here either, and each
+        # holding says which of the four causes applied, from the code `_driver`
+        # itself returned.
+        reason = BETA_STAGE_NO_DRIVER.get(driver_code, BETA_STAGE_NO_DRIVER_DEFAULT)
+        for original in wanted.values():
+            stage[original] = reason
+        return filled, stage, measured, False
+    try:
+        # Savepointed for the reason `_driver` and `_lookthrough` are: this runs
+        # on the request's connection, and in Postgres one failed statement
+        # aborts the whole transaction, so a statement timeout here would
+        # surface as `InFailedSqlTransaction` inside somebody else's handler and
+        # be reported as something unrelated.
+        with conn.transaction():
+            inputs = _security_inputs(conn, sorted(wanted))
+    except Exception:  # noqa: BLE001 - one level of the hierarchy, never the page
+        log.exception("modeled stress: the per-holding sensitivity read failed")
+        for original in wanted.values():
+            stage[original] = BETA_STAGE_READ_FAILED
+        # **Reported as a fault, not as an absence.** The caller turns this into
+        # a warning and a code of its own; without it a failed read rendered as
+        # "no holding carries a measurable sensitivity", which tells a reader to
+        # wait for longer history about a database that did not answer.
+        return filled, stage, measured, True
+    for key, original in sorted(wanted.items()):
+        entry = inputs.get(key)
+        if entry is None or not entry.usable or entry.series is None:
+            # Phase 2's own sentence, which names the security and the problem,
+            # rather than one sentence covering four different repairs.
+            detail = getattr(entry, "problem_note", "") if entry else ""
+            stage[original] = (
+                BETA_STAGE_UNUSABLE % detail.strip()
+                if detail and detail.strip()
+                else BETA_STAGE_NO_HISTORY
+            )
+            continue
+        column = entry.series
+        slope = _paired_beta(column, market)
+        if slope is None or not math.isfinite(slope):
+            # Counted, not assumed. `_paired_beta` withholds for too few paired
+            # sessions and for a slope it could not compute, and a reader who
+            # is told "insufficient overlap" about the second one goes looking
+            # for history that is already there.
+            overlap = sum(1 for day in column.days if day in market)
+            stage[original] = (
+                BETA_STAGE_NO_OVERLAP % (overlap, MIN_LOOKTHROUGH_SESSIONS)
+                if overlap < MIN_LOOKTHROUGH_SESSIONS
+                else BETA_STAGE_NO_FIT % overlap
+            )
+            continue
+        filled[original] = float(slope)
+        measured.add(original)
+    return filled, stage, measured, False
 
 
 def _benchmark_days(conn: Any, benchmark: Any) -> dict[date, float]:
@@ -1817,6 +2038,40 @@ def modeled_stress(
     # session of the event, compounded. That is the §4 methodology and it is
     # also what makes the holding's figure and the holding's line the same
     # object.
+    #
+    # **The sensitivities are completed first, and that is the RC16.1.3 repair.**
+    # `_betas` alone is all-or-nothing -- see `_measured_betas` for the eight
+    # book-level conditions that empty it -- so a deployment could reach this
+    # line with a complete driver, every holding carrying years of real
+    # post-inception history, and not one beta. Every one of them then fell to
+    # UNAVAILABLE and the modeled share was exactly zero. Phase 4's figure still
+    # wins wherever Phase 4 produced one; this only fills the gaps, by the same
+    # regression against the same benchmark.
+    #
+    # **It runs in both modes, and the non-path case is a change rather than a
+    # no-op.** `_driver` hands back a populated map on
+    # `DRIVER_PATH_INCOMPLETE` and `DRIVER_COMPOUNDING_MISMATCH`, where
+    # `path_mode` is False and the single-period `beta * market_move` is what
+    # the holding gets -- so a filled beta can move the headline and the
+    # represented share on exactly the branches whose daily driver is in doubt.
+    # Run anyway, for two reasons: `market_move` is `replay_benchmark`'s own
+    # measured total return and is not what either of those codes impugns, and
+    # `_lookthrough` has always fitted its constituents against that same map.
+    # Refusing here would leave a constituent measurable and the holding that
+    # contains it not. The driver's own refusal still reaches the reader as a
+    # warning, unchanged.
+    placed_already = (
+        set(observed_paths) | set(rebuilt_paths)
+        if path_mode
+        else set(observed) | set(rebuilt)
+    )
+    betas, beta_stage, beta_measured, beta_read_failed = _measured_betas(
+        conn,
+        betas,
+        [t for t in state.tickers if t not in placed_already],
+        market_days,
+        driver_code=driver_code,
+    )
     modeled_paths: dict[str, tuple[float, ...]] = {}
     wiped: set[str] = set()
     if path_mode:
@@ -1937,13 +2192,25 @@ def modeled_stress(
         # mechanism is reused because it is the one place a per-security move
         # enters the shock; what must not be reused is the word.
         beta = betas.get(move.ticker)
+        # **Which window the number came from.** A Phase 4 beta is regressed
+        # over the risk state's own shared calendar and a filled one over this
+        # security's whole overlap with the benchmark. They are the same
+        # regression and they are not the same sample, so a table mixing them
+        # says which is which rather than printing two windows under one word.
+        beta_window = (
+            " It is measured over this holding's whole stored overlap with "
+            "that index rather than over the risk model's shared window, "
+            "which Phase 4 could not fit here."
+            if move.ticker in beta_measured
+            else ""
+        )
         if path_mode and move.ticker in modeled_paths:
             kind = StressProvenance.MODELED
             coefficient = beta
             note = (
                 f"Beta of {beta:.2f} against {benchmark_label}, applied to that "
                 "index's measured return on each session of this window and "
-                "compounded."
+                f"compounded.{beta_window}"
                 if benchmark_label and beta is not None
                 else "Estimated from this holding's own measured sensitivity."
             )
@@ -1964,6 +2231,16 @@ def modeled_stress(
             kind = provenance_of(move)
             coefficient = move.coefficient
             note = move.note
+            if kind is StressProvenance.UNAVAILABLE:
+                # **The stage it actually stopped at.** Without this every one
+                # of these rows says the same sentence about a sensitivity that
+                # could not be measured, which is true of a holding with no
+                # stored history, a holding with eleven sessions against the
+                # benchmark, and a read that failed -- three different repairs
+                # behind one word.
+                reason = beta_stage.get(move.ticker)
+                if reason:
+                    note = f"{note} {reason}".strip()
         if rebuild is not None and rebuild.reason:
             # The fund WAS offered a rebuild and refused one. Saying why beside
             # the beta estimate is the difference between "modeled because that
@@ -2206,6 +2483,20 @@ def modeled_stress(
             else StressWithheld.MODELED_PATH_UNAVAILABLE.value
         )
         warnings.append(chart_withheld)
+    if beta_read_failed:
+        # **A failure, said at the page's own grain.** Every affected row
+        # already carries `BETA_STAGE_READ_FAILED`, but the figure's own
+        # refusal is chosen from `usable_betas` -- which a failed read drives to
+        # zero -- so without this the headline told the reader no holding
+        # carries a measurable sensitivity and to wait for longer history, about
+        # a database that did not answer. The same distinction `columns_failed`
+        # draws one level up.
+        warnings.append(
+            "The read that measures each holding's sensitivity failed, so "
+            "holdings Phase 4 had no beta for could not be estimated either. "
+            "That is a fault to be looked into rather than a statement about "
+            "this book."
+        )
     if columns_failed:
         # **Appended to the chart's own reason, not instead of it.** A
         # read failure can be the whole story behind an empty path --

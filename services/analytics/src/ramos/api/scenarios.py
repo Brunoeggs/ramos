@@ -1939,23 +1939,161 @@ def _context(payload: dict[str, Any]) -> str:
 
 
 def _methodology(payload: dict[str, Any]) -> str:
+    """How the figure above it was produced. **The one above it, not another.**
+
+    Two things were wrong here and they are different defects.
+
+    **A row with nothing in it was still a row.** Every entry was emitted
+    whether or not the payload held a value for it, so a payload carrying no
+    definition rendered as a table of labels over blank cells under a heading
+    promising an explanation. An empty cell is not a disclosure: a row that
+    cannot be filled is left out, and a block with nothing to say renders
+    nothing rather than an empty frame.
+
+    **And on the modeled method it described the replay.** The rows come off
+    `definition`, which is the HISTORICAL REPLAY's registry entry -- so a reader
+    who had chosen Modeled Historical Stress, and was looking at an estimate,
+    was told `Kind: historical replay` and `Evidence: observed`. Both true of
+    the scenario and false of the product on the screen, in the one box whose
+    job is to say what was done.
+
+    The estimate now states its own method instead. The scenario, the window and
+    the driver are read off the payload; the coverage floor is the engine's own
+    constant; the three resolution bases are this product's documented waterfall,
+    written out, and the modeled one is phrased from what the run actually did
+    rather than from what the method can do -- `beta x move` and a session-by-
+    session path are different sentences and only one of them is true per run.
+    A crashed estimate describes no method at all and falls back to the
+    scenario's own rows.
+    """
     definition = payload.get("definition") or {}
-    rows = [
-        ("Scenario", str(definition.get("name") or "")),
-        ("Kind", d.humanize(str(definition.get("kind") or ""))),
-        ("Evidence", d.humanize(str(definition.get("evidence") or ""))),
-        ("Registry version", str(definition.get("version") or "")),
-        ("Propagation model", d.humanize(str(definition.get("propagation") or "none"))),
-        ("Scenario fingerprint", str(definition.get("config_hash") or "")),
+    stress = payload.get("modeled_stress") or {}
+    if not definition and not stress:
+        # Nothing here describes anything. See the docstring: a frame with no
+        # content is worse than no frame, because it reads as an explanation
+        # that was given and says nothing.
+        return ""
+    # **A crash describes no method.** The error block is a truthy
+    # `modeled_stress`, so without this the box said "Method: Modeled historical
+    # stress", named three resolution bases and quoted the coverage floor over a
+    # run that reached none of them.
+    if str(stress.get("status") or "") == "error":
+        stress = {}
+    # `(label, value, mono)`. Only the identifiers are monospaced, which is what
+    # they were before this function was touched; the prose rows are prose.
+    rows: list[tuple[str, str, bool]] = [
+        (
+            "Scenario",
+            str(definition.get("name") or stress.get("scenario_name") or ""),
+            False,
+        ),
+    ]
+    if stress:
+        window = ""
+        if stress.get("start") and stress.get("end"):
+            window = f'{stress["start"]} to {stress["end"]}'
+        driver = str(stress.get("benchmark_label") or "")
+        index = driver or "the benchmark"
+        # **What the run did, not what the method can do.** With a driver every
+        # modeled holding is levered along its sessions and compounded; without
+        # one the estimate falls back to a single `beta x move`. Printing the
+        # first sentence over the second would describe a path that was never
+        # walked.
+        applied = (
+            f"applied to {index}'s own return on each session of the window and "
+            "compounded"
+            if stress.get("path_sessions")
+            else f"applied to {index}'s measured move over the window"
+        )
+        rows += [
+            ("Method", "Modeled historical stress", False),
+            (
+                "Evidence",
+                "Modeled -- an estimate of today's book against this "
+                "environment, not what this portfolio did",
+                False,
+            ),
+            ("Window", window, False),
+            (
+                "Driver",
+                f"{driver}, its own measured return over the window" if driver
+                else "",
+                False,
+            ),
+            (
+                "Observed basis",
+                "The holding's own stored prices over the window, where its "
+                "history covers them",
+                False,
+            ),
+            (
+                "Look-through basis",
+                "Otherwise the fund rebuilt from the composition Ramos holds "
+                "today, each constituent measured or modeled in turn",
+                False,
+            ),
+            (
+                "Modeled basis",
+                # Deliberately does not name the regression's window. Two
+                # sources reach this table -- Phase 4's split, over the risk
+                # model's shared calendar, and a per-holding fit over that
+                # security's whole overlap with the index -- and a book can
+                # carry both. The holding table says which, per row, because
+                # that is the only grain at which it is a fact.
+                f"Otherwise an OLS beta against {index}, {applied}",
+                False,
+            ),
+            (
+                "Unavailable",
+                "Otherwise nothing. The holding keeps its weight and "
+                "contributes no move.",
+                False,
+            ),
+            (
+                "Represented-coverage floor",
+                f"{d.pct(modeled.USABLE_COVERAGE_FLOOR)} of gross, below which "
+                "the estimate is withheld rather than reported over part of "
+                "the book",
+                False,
+            ),
+        ]
+    else:
+        rows += [
+            ("Kind", d.humanize(str(definition.get("kind") or "")), False),
+            ("Evidence", d.humanize(str(definition.get("evidence") or "")), False),
+            # No `or "none"` default. A definition that states no propagation
+            # model is not a definition that states "none" -- and on a payload
+            # carrying no definition at all it was the one row that always had
+            # a value, so a table the rest of this function had emptied still
+            # rendered, over a single meaningless entry. Every definition the
+            # registry ships carries the field, so no real scenario loses it.
+            (
+                "Propagation model",
+                d.humanize(str(definition.get("propagation") or "")),
+                False,
+            ),
+        ]
+    rows += [
+        ("Registry version", str(definition.get("version") or ""), True),
+        ("Scenario fingerprint", str(definition.get("config_hash") or ""), True),
     ]
     replay = payload.get("replay") or {}
     if replay.get("data_fingerprint"):
-        rows.append(("Data fingerprint", replay["data_fingerprint"]))
+        rows.append(("Data fingerprint", str(replay["data_fingerprint"]), True))
         rows.append(
-            ("Rebalancing", d.policy_label(replay.get("rebalance_policy") or ""))
+            ("Rebalancing", d.policy_label(replay.get("rebalance_policy") or ""),
+             False)
         )
+    # **A row with no value is dropped, not printed empty.** See the docstring:
+    # a blank cell under a label is a sentence the screen cannot support.
+    rows = [(k, v, m) for k, v, m in rows if str(v).strip()]
+    if not rows:
+        return ""
     body = "".join(
-        f'<tr><th>{esc(k)}</th><td class="mono">{esc(v)}</td></tr>' for k, v in rows
+        '<tr><th>' + esc(k) + '</th><td'
+        + (' class="mono"' if m else "")
+        + ">" + esc(v) + "</td></tr>"
+        for k, v, m in rows
     )
     return (
         '<details class="disclosure"><summary>How this was produced</summary>'
