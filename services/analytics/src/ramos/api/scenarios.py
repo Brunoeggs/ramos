@@ -229,12 +229,14 @@ _METHOD_DESCRIBES = {
     "modeled": (
         "Estimates how this book, as it stands today, would behave if market "
         "conditions like this event's recurred. A hypothetical stress estimate, "
-        "not this portfolio's history."
+        "not this portfolio's history. Shows an estimated impact, a coverage "
+        "breakdown, a chart of the estimated path, and every holding's basis."
     ),
     "strict": (
         "Reconstructs what this composition actually returned from stored "
         "prices. Reports nothing when too little of the book has history over "
-        "the window, which is correct and is not a failure."
+        "the window, which is correct and is not a failure. Shows the observed "
+        "replay, the benchmark comparison and its benchmark picker."
     ),
 }
 
@@ -272,9 +274,15 @@ def _method_control(
         parts.append(("scenario", scenario))
     parts.extend(("benchmark", str(x)) for x in benchmarks)
     action = d.workspace_action("/scenarios", "/scenarios")
+    # **The fragment is the point of the link, not decoration.** Each switch is
+    # a full page load with no in-page update, so without it a keyboard or
+    # screen-reader user is returned to the top of the document and has to tab
+    # back past the rail, the topbar and the scenario form to find the thing
+    # they just changed. `#scenario-result` is on the first section each method
+    # renders.
     items = [
         (
-            f"{action}?{urlencode(parts + [('method', key)])}",
+            f"{action}?{urlencode(parts + [('method', key)])}#scenario-result",
             label,
             key == method,
         )
@@ -357,6 +365,14 @@ def _modeled_stress(block: dict[str, Any] | None) -> str:
         "during the original event.</p>"
     )
 
+    # **The warnings are printed on EVERY branch, including the two refusals.**
+    # They were built once, below, and the two early returns did not reach it --
+    # so a book whose estimate was withheld lost every sentence saying what had
+    # gone wrong on the way, which is exactly the book whose reader needs them.
+    warnings = "".join(
+        f'<p class="note">{esc(str(w))}</p>' for w in (block.get("warnings") or ())
+    )
+
     if status not in ("available", "partial_coverage"):
         return d.section(
             d.callout(
@@ -364,7 +380,8 @@ def _modeled_stress(block: dict[str, Any] | None) -> str:
                 + f"<p>{esc(str(block.get('note') or 'No estimate could be formed.'))}</p>",
                 tone="warn",
                 icon_name="alert",
-            ),
+            )
+            + warnings,
             heading="Modeled full-portfolio stress",
             meta=meta,
         )
@@ -383,7 +400,8 @@ def _modeled_stress(block: dict[str, Any] | None) -> str:
                 "that cannot be reconciled.</p>",
                 tone="warn",
                 icon_name="alert",
-            ),
+            )
+            + warnings,
             heading="Modeled full-portfolio stress",
             meta=meta,
         )
@@ -481,12 +499,10 @@ def _modeled_stress(block: dict[str, Any] | None) -> str:
         id="stress-holdings",
     )
 
-    warnings = "".join(
-        f'<p class="note">{esc(str(w))}</p>' for w in (block.get("warnings") or ())
-    )
     return d.section(
         d.callout(lead, icon_name="info")
         + figures
+        + _stress_chart(block)
         + shares
         + d.disclosure("Holding by holding", detail)
         + warnings,
@@ -499,6 +515,103 @@ def _modeled_stress(block: dict[str, Any] | None) -> str:
             "idiosyncratic part, which is larger in a crisis than in the calm "
             "sample the sensitivities were measured over. It is a lens, not a "
             "forecast, and it is not this portfolio's history."
+        ),
+    )
+
+
+def _stress_chart(block: Mapping[str, Any]) -> str:
+    """The estimate as a line, beside the market conditions that produced it.
+
+    **This figure IS the headline, drawn.** The portfolio series is the engine's
+    own `path` and its last point is `impact` by construction -- one expression
+    evaluated once, not a chart assembled from a second reading. `path_reconciles`
+    travels on the payload and is checked here as well, because a chart whose end
+    disagrees with the figure above it is the worst thing this section could
+    render: both look equally settled and nothing on the screen says which to
+    believe. Withheld rather than drawn when it fails.
+
+    Two lines, and they are different claims, so each says which it is in its own
+    name. The benchmark's is OBSERVED -- real stored prices, the measured market
+    conditions of the event. The portfolio's is MODELED -- what today's book is
+    estimated to have done in them. Putting them on one pair of axes is the point
+    of the figure; letting a reader mistake one for the other is what the labels
+    prevent.
+
+    **Nothing here is a price and nothing here is history.** The series exists
+    for the duration of this response. No part of it is written to
+    `price_bar`, to any security's return series, or to any stored snapshot.
+    """
+    points = list(block.get("path") or ())
+    if len(points) < 2 or not block.get("path_reconciles"):
+        # **A section that quietly loses a figure reads as one that never had
+        # it.** Every suppression upstream appends a warning naming its cause,
+        # and those are printed below -- but they sit after the shares table and
+        # the holding disclosure, which is nowhere near where a chart would be.
+        # One line in the chart's own slot, so the absence is where the figure
+        # would have been.
+        return d.callout(
+            "<p>No chart is drawn for this estimate. The reason is in the "
+            "notes below; the figures above are unaffected.</p>",
+            icon_name="info",
+        )
+    label = str(block.get("portfolio_name") or "This portfolio")
+    driver = list(block.get("driver_path") or ())
+    bench = str(block.get("benchmark_label") or "Benchmark")
+    # **The measured line is declared FIRST, and that is not ordering taste.**
+    # `charts.slot` assigns a line treatment by POSITION: the first series is
+    # solid and the second is dashed. Dashed means estimated, everywhere a
+    # reader has ever seen a chart -- so putting the modeled portfolio first
+    # drew the estimate solid and the measured benchmark dashed, which is the
+    # convention exactly backwards on the one distinction this figure exists to
+    # make. The names carry it too, and the names are the guarantee; this makes
+    # the line treatment agree with them instead of contradicting them.
+    series: list[dict[str, Any]] = [
+        {
+            "key": "driver",
+            "label": f"{bench} (observed)",
+            "points": driver if len(driver) == len(points) else [],
+            # **Declared even when it cannot be drawn.** A series with no points
+            # is NAMED by `charts._absences` with its reason; one left out of
+            # the list entirely is silent, and the caption below would still
+            # have promised a benchmark line. An absent line and a line nobody
+            # asked for look identical otherwise.
+            "why": (
+                ""
+                if len(driver) == len(points)
+                else "its measured path does not cover the same sessions"
+            ),
+            "is_reference": True,
+        },
+        {
+            "key": "modeled",
+            "label": f"{label} (modeled)",
+            "points": points,
+        },
+    ]
+    return charts.line_chart(
+        series,
+        id="modeled-stress-path",
+        label="Estimated path through this event",
+        measure="cumulative return",
+        # Fractions, as every other line on this application is. Declared
+        # rather than assumed; see `charts.LINE_UNITS`.
+        unit="percent",
+        # **The disclaimer belongs in the caption, not in `note`.**
+        # `charts._reading` uses `note` as the data table's `<caption>` when it
+        # has one -- so passing a disclaimer there made the table's accessible
+        # name a warning rather than a description of what the table holds. The
+        # caption goes into the figcaption, which is the figure's own name, and
+        # is where both sentences belong.
+        caption=(
+            f"The {bench} line is measured from stored prices. The "
+            f"{label} line is an estimate: each holding is carried along those "
+            "same sessions by its own observed history where it has any, by "
+            "its fund's published holdings where it does not, and otherwise by "
+            "the sensitivity measured over its own real post-inception "
+            "history. It ends at the estimated impact above. It is not this "
+            "portfolio's history: no price is invented for a security that did "
+            "not exist during this event, and nothing drawn here is stored as "
+            "any security's history."
         ),
     )
 
@@ -1819,7 +1932,18 @@ def scenarios_screen(
             # refusal off a screen that has nothing to do with it.
             comparison: dict[str, Any] = {}
             offered: list[dict[str, Any]] = []
-            if mode == "historical" and definition is not None:
+            # **Only for the method that draws it.** This replays the model and
+            # every selected benchmark through the scenario engine and asks the
+            # registry which benchmarks are available -- real work, and under
+            # Modeled Historical Stress its entire output was discarded, because
+            # that method draws its own path now. Not computing it is the one
+            # performance change in this pass and it follows from the rendering
+            # decision rather than standing on its own.
+            if (
+                mode == "historical"
+                and definition is not None
+                and chosen_method == "strict"
+            ):
                 offered = [
                     {"key": item.definition.key, "name": item.definition.name}
                     for item in benchmark_store.availability(
@@ -1953,6 +2077,12 @@ def _render(
         # would be estimated to do, and the distinction is not one a figure can
         # carry on its own.
         body += _method_control(portfolio_id, picked, method, keep)
+        # **Where the method links land.** Switching method is a full page load,
+        # so without a target a reader is returned to the top of the document
+        # and has to find what changed. `tabindex="-1"` makes it focusable by
+        # the fragment without putting it in the tab order; it carries no text,
+        # because it names the sections after it rather than being one.
+        body += '<div id="scenario-result" tabindex="-1"></div>'
         # **The comparison comes first, and the order is the point.**
         #
         # §10 of the brief sets the structure: scenario definition, then model
@@ -1961,30 +2091,28 @@ def _render(
         # the question a reader arrives with; the per-security contribution table
         # answers "which holdings caused it", which is the question they ask
         # second. Neither replaces the other and both are still here.
-        if comparison and (comparison.get("subjects") or comparison.get("refused")):
-            # **The chart is observed history and says so, in both methods.**
-            #
-            # Under Strict Historical Replay it is the same claim as the figures
-            # below it. Under Modeled Historical Stress it is NOT the estimate
-            # drawn as a line -- a single-factor estimate of a window's total
-            # move has no daily path, which is why `ModeledStress` has no field
-            # to put one in. What it is, is the evidence the estimate rests on:
-            # the benchmark's own measured move over this window is the market
-            # condition being carried to each holding, and the model's line is
-            # drawn only where it could genuinely be replayed. Saying that here
-            # is the difference between a chart that supports the headline and
-            # one a reader reads as the headline's own path.
-            if method == "modeled":
-                body += d.callout(
-                    "<p>Everything in this chart is <b>observed history</b>: "
-                    "stored prices for the subjects that have them over this "
-                    "window. It is not the estimate below drawn as a line. The "
-                    "benchmark's measured move here is the market condition "
-                    "that estimate carries to each holding, and a model with "
-                    "too little history to replay is named rather than "
-                    "drawn.</p>",
-                    icon_name="info",
-                )
+        # **The observed-replay comparison belongs to the replay, and that is
+        # the whole of the defect this release exists to fix.**
+        #
+        # It was rendered under both methods. Its subject panel names a model it
+        # cannot replay -- "replay unavailable", the gross coverage, the
+        # holdings that had not yet listed -- which is correct, is the honest
+        # answer to the question that chart asks, and was the FIRST and largest
+        # thing a reader saw after choosing Modeled Historical Stress. The
+        # estimate, which answers the question they had actually asked, sat
+        # below it. Production reported the screen as still showing the old
+        # refusal, and it was: the refusal was simply above the answer.
+        #
+        # So each method now shows its own chart. Strict replay keeps this one,
+        # unchanged, including every word of its refusal. Modeled stress draws
+        # the modeled path, which is the estimate itself rather than evidence
+        # standing in for it -- it did not have one to draw when this branch was
+        # written, and now it does.
+        if (
+            method == "strict"
+            and comparison
+            and (comparison.get("subjects") or comparison.get("refused"))
+        ):
             body += _comparison(
                 comparison, portfolio_id, chosen_scenario or "", offered, method
             )

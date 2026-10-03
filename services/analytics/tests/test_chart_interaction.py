@@ -1023,3 +1023,75 @@ def test_an_equity_window_holds_fewer_sessions_than_calendar_days(
         f"{sessions} sessions over {calendar_days} calendar days on a "
         "weekday-only series looks like a calendar count"
     )
+
+
+# ================================ every screen that draws a line reads one back
+
+
+def test_every_screen_that_draws_a_line_chart_ships_the_reader():
+    """**The defect this codebase has now shipped three times.**
+
+    `design.page` merges nothing in: a screen names every script it needs.
+    `charts.line_chart` emits the `data-lc` contract -- the pointer crosshair,
+    the tooltip, the keyboard scrubber and its live readout, the legend
+    emphasis -- and every one of those is inert without `js/chart.js`. The
+    figure itself is server-drawn SVG carrying both axes, a legend and the full
+    data table, so a screen that forgets the script renders a chart that looks
+    completely correct and answers nothing. Stats shipped that way; Benchmarks
+    shipped that way a release later; Analytics shipped that way a release after
+    THAT, and was reported from production as "the charts are not interactive".
+
+    Each was fixed by hand and none of the fixes could see the next one. This is
+    the rule rather than three instances of it: a module that both BUILDS a page
+    and DRAWS a line must name the reader.
+
+    A module that draws a line and builds no page -- `strategies_ui`,
+    `history_ui` -- is a fragment, and its script is its renderer's to declare.
+    That is why the predicate is the conjunction and not just the chart call.
+
+    **It reads the CALLS, not the file.** The first version swept the source
+    text for the two substrings, and it passed on a module whose `scripts=`
+    had been deleted -- because the comment left behind explaining why the
+    script matters contains its name. A guard satisfied by prose about the
+    defect is the vacuous kind this codebase keeps finding in its own tests, so
+    this walks the syntax tree: a `line_chart` call is a call, and a declared
+    script is a string inside a `scripts=` keyword on a `page` call.
+    """
+    api = pathlib.Path(d.__file__).parent
+    offenders = []
+    for module in sorted(api.glob("*.py")):
+        tree = ast.parse(module.read_text(encoding="utf-8"))
+        draws = False
+        declared: set[str] = set()
+        builds = False
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            # Attribute OR bare name: `charts.line_chart(...)` is how every
+            # caller writes it today, and `from ramos.api.charts import
+            # line_chart` would otherwise be invisible to this guard -- which
+            # is the shape of blind spot that let the defect through in the
+            # first place.
+            name = getattr(node.func, "attr", None) or getattr(
+                node.func, "id", None
+            )
+            if name == "line_chart":
+                draws = True
+            if name != "page":
+                continue
+            builds = True
+            for keyword in node.keywords:
+                if keyword.arg != "scripts":
+                    continue
+                for item in ast.walk(keyword.value):
+                    if isinstance(item, ast.Constant) and isinstance(
+                        item.value, str
+                    ):
+                        declared.add(item.value)
+        if draws and builds and "js/chart.js" not in declared:
+            offenders.append(module.name)
+    assert not offenders, (
+        f"{offenders} draw a line chart and build a page without declaring "
+        "js/chart.js, so the crosshair, the tooltip and the keyboard scrubber "
+        "are all inert on them"
+    )

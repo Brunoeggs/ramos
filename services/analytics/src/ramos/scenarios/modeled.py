@@ -28,11 +28,11 @@ are different claims.
   2. A holding with real stored history over the window keeps it. Its move is
      its own compounded return over those sessions -- OBSERVED, and it enters
      the model unchanged.
-  3. A holding without that history is estimated as `beta * market_move`, where
-     beta is Phase 4's own regression of that security against the benchmark
-     over its REAL post-inception history. A 2024 listing has three years of
-     actual observations; that is what is used. No price is invented for 2008
-     and no predecessor history is spliced.
+  3. A holding without that history is estimated SESSION BY SESSION as
+     `beta * r_market,t`, where beta is Phase 4's own regression of that
+     security against the benchmark over its REAL post-inception history. A
+     2024 listing has three years of actual observations; that is what is used.
+     No price is invented for 2008 and no predecessor history is spliced.
   4. A holding whose beta cannot be estimated is UNAVAILABLE. Never zero -- zero
      asserts it is uncorrelated with the market, which is a strong claim and
      usually a false one.
@@ -49,6 +49,42 @@ portfolio's modeled outcome under this portfolio's name, which is the failure
 much of the book the figure speaks for. A reader must be able to see that a
 -31% impact covering 97% of gross exposure is a different statement from one
 covering 64%.
+
+**Every holding resolves to a PATH, and the headline is that path's end.**
+
+RC16.1 shipped this as a single period: each holding's move was `beta * M` with
+`M` the benchmark's total return over the window, and the headline was the
+weighted sum of those. That is a defensible endpoint and it is not a scenario a
+chart can draw -- there is no value for any date between the two ends, so the
+screen could only ever show the benchmark's own observed history beside a
+headline computed some other way. Two numbers from two constructions, with
+nothing making them agree.
+
+So the arithmetic moved one level down. The driver is the benchmark's measured
+daily return on each session of the window; a modeled holding is levered by its
+own beta on each of those sessions and compounded; an observed holding
+compounds its own stored returns; a look-through fund is the weighted average
+of its constituents' wealth paths. Each holding therefore has a wealth path
+`W_i,t` indexed to 1.0 before the window, and its `move` is `W_i,n - 1`.
+
+The portfolio is the buy-and-hold overlay of those paths at today's weights:
+
+    V_t = 1 + SUM_i w_i * (W_i,t - 1)
+
+which is 1.0 at t=0 by construction and, at the close,
+
+    V_n - 1 = SUM_i w_i * move_i
+
+-- exactly the weighted sum `summarise` already returns. **The headline and the
+end of the graph are therefore the same arithmetic rather than two routes to one
+number**, and `path_reconciles` is the guard that says so. Buy-and-hold is the
+right overlay here for a reason beyond the identity: a scenario makes no claim
+that anybody traded during the event, and a daily-rebalanced reading would
+quietly assert that somebody did.
+
+Weight that resolved to nothing contributes nothing at every t, not a zero
+return -- it is simply absent from the sum, which is what leaves `V_0 = 1` and
+leaves `unavailable_share` to say how much of the book is missing from the line.
 
 The residual limitation, stated rather than buried: a single-factor beta model
 holds idiosyncratic risk at zero, so this says what each holding does ON AVERAGE
@@ -78,6 +114,10 @@ __all__ = [
     "StressProvenance",
     "StressedHolding",
     "look_through",
+    "levered_path",
+    "observed_path",
+    "overlay",
+    "path_reconciles",
     "provenance_of",
     "summarise",
 ]
@@ -188,6 +228,141 @@ _FROM_MOVE_SOURCE = {
 }
 
 
+def observed_path(
+    spine: Sequence[date],
+    days: Sequence[date],
+    returns: Sequence[float],
+) -> tuple[tuple[float, ...], int]:
+    """A security's own wealth path over the scenario spine, and what it covers.
+
+    **Paired by DATE, one session at a time, and never by position.** The spine
+    is the benchmark's own sessions over the window; a security's series is its
+    whole stored history. Walking the spine and looking the day up is the only
+    construction under which a holding's level at a session is that holding's
+    level at THAT session -- zipping two independently built series, or
+    truncating to the shorter, puts a Tuesday's return on a Wednesday for every
+    day after the first gap, silently and in the right general shape.
+
+    A spine session this security has no stored return for advances the level by
+    nothing. That is not a return of zero being invented: it is the absence of a
+    return, and the level simply does not move on a day there is no observation
+    to move it by. It is also EXACTLY the arithmetic `_window_return` already
+    performs one level up -- that function compounds the days a security has and
+    ignores the ones it does not -- so this makes an accepted rule visible per
+    session rather than introducing a new one. What bounds it is
+    `OBSERVED_SESSION_FLOOR`: a security covering less of the window than that
+    is not OBSERVED at all, so the carried days can never be most of the line.
+
+    Returns `(path, observed_sessions)`. The count is the evidence the screen
+    prints beside the row, so a reader can see 354 of 356 rather than taking
+    "observed" on trust.
+    """
+    index = {day: r for day, r in zip(days, returns)}
+    out: list[float] = []
+    level = 1.0
+    seen = 0
+    for day in spine:
+        move = index.get(day)
+        if move is not None and math.isfinite(move):
+            step = 1.0 + move
+            if step <= 0.0:
+                # **The same refusal `levered_path` makes, and for the same
+                # reason.** A stored return at or below -100% takes the level to
+                # zero or through it; from there every later session compounds
+                # arithmetic about a position that no longer exists, and a
+                # negative level flips the sign of every subsequent move and can
+                # end positive. In practice this is a bad bar rather than a real
+                # total loss, and either way the honest answer is that this
+                # security was not followed through this window. Returning
+                # nothing drops it to its sensitivity, which the caller reports.
+                return (), 0
+            level *= step
+            seen += 1
+        out.append(level)
+    return tuple(out), seen
+
+
+def levered_path(
+    driver: Sequence[float], beta: float
+) -> tuple[float, ...] | None:
+    """`PROD(1 + beta * r_t)` -- the driver's path, levered by one sensitivity.
+
+    This is the modeled holding's whole claim: on each session of the event the
+    security is estimated to have moved `beta` times what the market measurably
+    did, and those estimates compound the way returns compound. Nothing is
+    invented for a day the market did not trade, because the driver supplies the
+    sessions.
+
+    **A step that wipes the position out returns `None` rather than a number.**
+    `1 + beta * r_t <= 0` is a total loss or worse, at which point there is no
+    wealth left to compound and every later session is arithmetic about a
+    quantity that does not exist -- a negative level would then flip the sign of
+    every subsequent move and could even end positive. A high beta against a
+    severe session is exactly where that becomes reachable, which is to say
+    exactly where a reader would most trust the answer. The holding is reported
+    UNAVAILABLE instead, with its reason, which is this product's standing rule
+    for an estimate it cannot stand behind.
+    """
+    if not math.isfinite(beta):
+        return None
+    out: list[float] = []
+    level = 1.0
+    for move in driver:
+        step = 1.0 + beta * move
+        if not math.isfinite(step) or step <= 0.0:
+            return None
+        level *= step
+        out.append(level)
+    return tuple(out)
+
+
+def overlay(
+    parts: Sequence[tuple[float, Sequence[float]]], sessions: int
+) -> tuple[float, ...]:
+    """`1 + SUM w_i * (W_i,t - 1)` -- buy-and-hold, at today's weights.
+
+    The one combining rule in this module, used at both grains: a portfolio over
+    its holdings, and a fund over its constituents (there with each weight
+    divided by the resolved share, which is the rescale `look_through` already
+    applies to the single-period move).
+
+    Two properties make it the right one, and both are arithmetic rather than
+    preference. It is 1.0 at t=0 whatever the weights sum to, so weight that
+    resolved to nothing leaves the line starting where it should instead of
+    dragging it; and its final value is `SUM w_i * move_i`, which is the number
+    `summarise` already computes and the screen already prints. The headline and
+    the end of the graph are one expression evaluated once, not two expressions
+    that have to be kept in step.
+
+    A part whose path is the wrong length is dropped rather than padded. Padding
+    is how a short series comes to describe a window it does not cover.
+    """
+    out = [1.0] * sessions
+    for weight, path in parts:
+        if len(path) != sessions or not math.isfinite(weight):
+            continue
+        for i, level in enumerate(path):
+            out[i] += weight * (level - 1.0)
+    return tuple(out)
+
+
+def path_reconciles(
+    impact: float | None, path: Sequence[float], *, tolerance: float | None = None
+) -> bool:
+    """Does the graph end where the headline says it does?
+
+    The identity is exact by construction -- `overlay`'s last value IS the
+    weighted sum -- so, like `shock.reconcile`, this exists to catch a future
+    edit that computes one of them some other way. A graph whose last point
+    disagrees with the figure printed above it is the single worst thing this
+    section could render, because both look equally settled.
+    """
+    if impact is None or not path:
+        return False
+    limit = RECONCILIATION_TOLERANCE if tolerance is None else tolerance
+    return abs((path[-1] - 1.0) - impact) <= limit
+
+
 def provenance_of(move: SecurityMove) -> StressProvenance:
     """One propagated move's provenance, in this module's vocabulary."""
     return _FROM_MOVE_SOURCE.get(move.source, StressProvenance.UNAVAILABLE)
@@ -238,11 +413,21 @@ class StressedHolding:
 class ModeledStress:
     """Today's portfolio against a historical environment. **Modeled.**
 
-    Deliberately a different type from `HistoricalReplay`, with no `path`, no
-    `max_drawdown` and no `worst_day`. Those are things observed history can
-    tell you and a single-factor estimate of a window's total move cannot, so
-    there is nowhere here to write one -- the same structural separation Phase 6
-    already uses to stop a covariance stress acquiring a loss.
+    Deliberately a different type from `HistoricalReplay`, and it stays one:
+    no `max_drawdown`, no `worst_day`, no `recovered_on`, no `volatility`. Those
+    are readings of what a book actually did, and a reader who found them here
+    would have no way to tell this from a replay.
+
+    **It does now carry a path, and that reverses a decision this file used to
+    state.** The earlier reasoning was that a single-factor estimate of a
+    window's TOTAL move has no daily path -- true of that construction, and the
+    reason the construction changed. The estimate is now assembled session by
+    session off the benchmark's own measured daily returns, so a path is not an
+    interpolation of the headline; the headline is the end of the path. The
+    header note sets out the arithmetic and `path_reconciles` enforces it.
+
+    The path is a SCENARIO-LOCAL object. It is never a price, never a return
+    series for any security, and nothing writes it anywhere near stored history.
     """
 
     scenario_key: str
@@ -250,14 +435,29 @@ class ModeledStress:
     start: date | None = None
     end: date | None = None
 
+    #: What the book is called, for the chart's legend. A line labelled "This
+    #: portfolio" beside a benchmark named in full reads as a line nobody owns.
+    portfolio_name: str = ""
+
     #: The benchmark whose measured move drives the model, and that move.
     benchmark_label: str = ""
     market_move: float | None = None
 
     holdings: tuple[StressedHolding, ...] = ()
-    #: Sum of `weight * move` over observed and modeled holdings. A PARTIAL sum
-    #: whenever anything is unavailable, which `represented_share` quantifies.
+    #: Sum of `weight * move` over observed and modeled holdings, which is also
+    #: the final value of `path`. A PARTIAL sum whenever anything is
+    #: unavailable, which `represented_share` quantifies.
     impact: float | None = None
+
+    #: The portfolio's modeled wealth path over the window, indexed to 1.0
+    #: before the first session, with `path_days` its sessions. Empty when no
+    #: path could be built, which is not the same as a flat one.
+    path: tuple[float, ...] = ()
+    path_days: tuple[date, ...] = ()
+    #: The driver's OWN observed wealth path over the same sessions. Carried so
+    #: the chart can show the market conditions beside the estimate they
+    #: produced, and labelled observed because that is what it is.
+    driver_path: tuple[float, ...] = ()
 
     #: How many holdings the BOOK has, counted independently of `holdings`.
     #:
@@ -351,7 +551,22 @@ class ModeledStress:
             "start": self.start.isoformat() if self.start else None,
             "end": self.end.isoformat() if self.end else None,
             "benchmark_label": self.benchmark_label,
+            "portfolio_name": self.portfolio_name,
             "market_move": self.market_move,
+            # Days as ISO strings: the payload crosses into a renderer and a
+            # `date` is not JSON. The chart pairs by the string, which is the
+            # same identity the engine paired by.
+            "path": [
+                {"day": day.isoformat(), "value": level - 1.0}
+                for day, level in zip(self.path_days, self.path)
+            ],
+            "driver_path": [
+                {"day": day.isoformat(), "value": level - 1.0}
+                for day, level in zip(self.path_days, self.driver_path)
+            ],
+            "path_sessions": len(self.path),
+            "path_final": (self.path[-1] - 1.0) if self.path else None,
+            "path_reconciles": path_reconciles(self.impact, self.path),
             "holdings": [h.as_dict() for h in self.holdings],
             "impact": self.impact,
             "book_holdings": self.book_holdings,
@@ -428,6 +643,10 @@ class LookThrough:
     #: Weight of the fund its published composition covers at all.
     disclosed: float
     constituents: int
+    #: The rebuilt fund's own wealth path over the scenario spine, indexed to
+    #: 1.0. Empty where no path could be assembled, which is a different state
+    #: from a refused rebuild and is why it is not simply `move is None`.
+    path: tuple[float, ...] = ()
     #: How the resolved constituents were resolved. **Carried because without it
     #: a rebuild made entirely of beta estimates is indistinguishable from one
     #: made of measured history, and the two are not the same claim.** The

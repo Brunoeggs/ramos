@@ -1337,4 +1337,24 @@ def _render(
         title=f"Analytics / {esc(name)} / {d.APP_NAME}",
         section=SECTION,
         health=d.health_chip(True, "connected"),
+        # **This screen draws two charts and had never named the script that
+        # makes them answerable.**
+        #
+        # `d.page` merges nothing in: a screen names every script it needs. Both
+        # charts here are `charts.line_chart`, which emits the `data-lc`
+        # contract -- the pointer crosshair, the tooltip, the keyboard scrubber
+        # and its live readout, the legend emphasis -- and every one of those is
+        # inert without `js/chart.js`. Stats, Scenarios, Benchmarks and
+        # Strategies all declare it; this screen drew that markup and did not,
+        # so Growth and the drawdown curve rendered correctly and answered
+        # nothing.
+        #
+        # Nothing LOOKED broken, which is why it survived a release: the figure
+        # is server-drawn SVG carrying both axes, a legend and the full data
+        # table, so the only absent thing was the part a reader interacts with.
+        # Same defect this codebase has now recorded three times -- on Stats, on
+        # Benchmarks one release ago, and here. The timeframe control is
+        # unaffected and always worked: it is a group of links, so it changes
+        # the window by navigation and needs no script at all.
+        scripts=("js/chart.js",),
     )

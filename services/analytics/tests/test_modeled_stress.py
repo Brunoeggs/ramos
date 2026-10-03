@@ -19,6 +19,10 @@ import pytest
 from ramos.scenarios import MINIMUM_GROSS_COVERAGE, Coverage, HoldingCoverage
 from ramos.scenarios import ScenarioStatus
 from ramos.scenarios.modeled import (
+    levered_path,
+    observed_path,
+    overlay,
+    path_reconciles,
     ModeledStress,
     StressedHolding,
     StressProvenance,
@@ -265,14 +269,120 @@ def test_the_payload_says_modeled_in_words():
     }
 
 
-def test_the_result_type_has_nowhere_to_put_a_drawdown_or_a_path():
-    """The structural separation Phase 6 already uses. A single-factor estimate
-    of a window's total move cannot produce a wealth path or a worst day, so
-    there must be no field one could be written into."""
+def test_the_result_type_has_nowhere_to_put_a_reading_of_what_happened():
+    """The structural separation Phase 6 already uses, and it still holds.
+
+    **`path` and `path_days` were on this list and were removed deliberately.**
+    The reason they were here was that a single-factor estimate of a window's
+    TOTAL move cannot produce a wealth path -- true of that construction, and
+    the reason RC16.1.1 replaced it. The estimate is now assembled session by
+    session off the benchmark's own measured daily returns, so the path is not
+    an interpolation of the headline; the headline is the end of the path, which
+    `test_the_path_ends_where_the_headline_says` pins.
+
+    What must still have nowhere to go is a READING of what the book did --
+    a drawdown, a worst session, a recovery date. Those are things observed
+    history can tell you and a model cannot, and a reader who found them here
+    would have no way to tell this from a replay.
+    """
     fields = set(ModeledStress.__dataclass_fields__)
-    for forbidden in ("path", "path_days", "max_drawdown", "worst_day",
-                      "best_day", "peak_to_trough", "recovered_on"):
+    for forbidden in ("max_drawdown", "worst_day", "worst_day_on", "best_day",
+                      "peak_to_trough", "recovered_on", "trough_day",
+                      "volatility"):
         assert forbidden not in fields, forbidden
+
+
+# ============================================== the path, and the one identity
+
+
+def test_observed_path_pairs_by_date_and_never_by_position():
+    """The spine is the event's sessions; a security's series is its own.
+
+    Walking the spine and looking the day up is the only construction under
+    which a holding's level at a session is that holding's level at THAT
+    session. Zipping two independently built series puts every return after the
+    first gap on the wrong day -- silently, and in the right general shape.
+    """
+    spine = [date(2020, 3, 2), date(2020, 3, 3), date(2020, 3, 4)]
+    # Deliberately out of order and carrying a day the spine does not have, so
+    # a positional implementation reads a different number on every session.
+    days = [date(2020, 3, 4), date(2020, 3, 2), date(2020, 1, 9)]
+    returns = [0.25, 0.10, 99.0]
+    walked, seen = observed_path(spine, days, returns)
+    assert seen == 2
+    assert walked[0] == pytest.approx(1.10)
+    # No stored return for 3 March: the level does not move, and nothing is
+    # invented in its place.
+    assert walked[1] == pytest.approx(1.10)
+    assert walked[2] == pytest.approx(1.10 * 1.25)
+
+
+def test_a_session_with_no_observation_advances_the_level_by_nothing():
+    spine = [date(2020, 3, 2), date(2020, 3, 3)]
+    walked, seen = observed_path(spine, [date(2020, 3, 2)], [0.5])
+    assert seen == 1
+    assert walked == (pytest.approx(1.5), pytest.approx(1.5))
+
+
+def test_levered_path_compounds_session_by_session_not_once_at_the_end():
+    """`PROD(1 + b*r_t)`, which is NOT `1 + b * PROD(1+r_t)`.
+
+    The difference is the whole of RC16.1.1's methodology change, so it is
+    asserted as a difference rather than as a value.
+    """
+    driver = [-0.10, -0.10]
+    levered = levered_path(driver, 2.0)
+    assert levered[-1] == pytest.approx(0.8 * 0.8)
+    single_period = 1.0 + 2.0 * ((0.9 * 0.9) - 1.0)
+    assert levered[-1] != pytest.approx(single_period)
+
+
+def test_a_levered_session_that_wipes_the_position_out_returns_nothing():
+    """Never a clamp. `1 + b*r <= 0` is a total loss or worse, and there is no
+    wealth left to compound after it -- a negative level would flip the sign of
+    every later move and could even end positive. The holding is unavailable."""
+    assert levered_path([-0.60], 2.0) is None
+    assert levered_path([-0.50], 2.0) is None
+    assert levered_path([-0.40], 2.0) is not None
+    assert levered_path([-0.10], float("nan")) is None
+
+
+def test_the_overlay_starts_at_one_whatever_the_weights_total():
+    """Weight that resolved to nothing is simply absent from the sum. It is not
+    a flat series and it is not a zero return, and the line must still start
+    where a line starts."""
+    path = overlay([(0.3, (1.0, 1.2)), (0.2, (1.0, 0.9))], 2)
+    assert path[0] == pytest.approx(1.0)
+    assert path[1] == pytest.approx(1.0 + 0.3 * 0.2 + 0.2 * -0.1)
+
+
+def test_the_overlay_drops_a_part_whose_path_is_the_wrong_length():
+    """Padding is how a short series comes to describe a window it does not
+    cover."""
+    path = overlay([(0.5, (1.0, 1.4)), (0.5, (1.0,))], 2)
+    assert path[1] == pytest.approx(1.2)
+
+
+def test_the_path_ends_where_the_headline_says():
+    """**The §7 invariant, and it is an identity rather than an agreement.**
+
+    `overlay`'s last value is `1 + SUM w_i (W_i,n - 1)` and the headline is
+    `SUM w_i * move_i` with `move_i = W_i,n - 1`. One expression, evaluated over
+    the same terms. This pins it so an edit that computes either of them some
+    other way fails here rather than shipping a graph whose end disagrees with
+    the figure printed above it.
+    """
+    parts = [(0.6, (1.0, 0.8, 0.75)), (0.25, (1.0, 1.1, 1.3))]
+    path = overlay(parts, 3)
+    impact = sum(w * (p[-1] - 1.0) for w, p in parts)
+    assert path_reconciles(impact, path)
+    assert path[-1] - 1.0 == pytest.approx(impact)
+
+
+def test_a_path_that_does_not_reconcile_is_refused():
+    assert not path_reconciles(-0.30, (1.0, 0.9))
+    assert not path_reconciles(None, (1.0, 0.7))
+    assert not path_reconciles(-0.30, ())
 
 
 def test_the_scenario_dates_are_carried_explicitly():
@@ -449,3 +559,51 @@ def test_the_screen_never_prints_a_raw_status_word():
     text = re.sub(r"<[^>]+>", " ", html)
     assert "partial_coverage" not in text
     assert ">unavailable<" not in html
+def test_the_overlay_covers_exactly_the_rows_the_headline_summed():
+    """**The defect two reviewers found independently, pinned as a rule.**
+
+    `impact` is the sum of the contributions `summarise` could take. The line
+    must therefore be built over exactly those rows -- not over "every row that
+    happens to have a path", which is a larger set.
+
+    It was reachable: a holding with full stored history inside the window but
+    too little recent history to enter Phase 4's covariance got an observed
+    path, was appended afterwards as UNAVAILABLE with no contribution, and so
+    entered the line at its weight while the headline excluded it. The identity
+    then failed and the code logged it as a defect and withheld the chart --
+    for an ordinary data condition.
+
+    The counterexample is in the test, because a rule with no counterexample is
+    a rule nobody can check.
+    """
+    rows = (
+        StressedHolding(
+            ticker="A", weight=0.5, move=-0.2, contribution=-0.1,
+            provenance=StressProvenance.OBSERVED,
+        ),
+        StressedHolding(
+            ticker="B", weight=0.3, move=None, contribution=None,
+            provenance=StressProvenance.UNAVAILABLE,
+        ),
+    )
+    # B has a usable path and no contribution -- the exact shape of the defect.
+    paths = {"A": (1.0, 0.8), "B": (1.0, 0.5)}
+    impact = summarise(rows)[0]
+
+    correct = overlay(
+        [
+            (h.weight, paths[h.ticker])
+            for h in rows
+            if h.contribution is not None and h.ticker in paths
+        ],
+        2,
+    )
+    assert path_reconciles(impact, correct)
+
+    naive = overlay(
+        [(h.weight, paths[h.ticker]) for h in rows if h.ticker in paths], 2
+    )
+    assert not path_reconciles(impact, naive), (
+        "keying the line on the path alone must not reconcile, or this test "
+        "cannot tell the two constructions apart"
+    )

@@ -89,7 +89,11 @@ from ramos.scenarios.modeled import (
     ModeledStress,
     StressProvenance,
     StressedHolding,
+    levered_path,
     look_through,
+    observed_path,
+    overlay,
+    path_reconciles,
     provenance_of,
     summarise,
 )
@@ -764,6 +768,19 @@ MIN_LOOKTHROUGH_SESSIONS = 60
 #: four ratios does not land on 0.8 exactly.
 COVERAGE_EPSILON = 1e-9
 
+#: How far the reassembled driver may sit from the replay's own cumulative
+#: return before the scenario path is refused.
+#:
+#: Looser than `RECONCILIATION_TOLERANCE` on purpose. That one guards an
+#: identity -- two expressions that are the same expression -- and 1e-9 is the
+#: right size for it. This one compares two compoundings of the same several
+#: hundred returns through different call paths, where the ordering of a
+#: floating-point product is not guaranteed to be identical; measured here the
+#: gap is around 1e-16, and 1e-9 would still be two orders of magnitude of
+#: headroom. 1e-7 leaves the check able to catch a genuinely different window
+#: -- which is what it is for -- while never firing on arithmetic noise.
+DRIVER_TOLERANCE = 1e-7
+
 
 def _security_series(
     conn: Any, tickers: Sequence[str], *, end: date | None = None
@@ -898,6 +915,118 @@ def _benchmark_days(conn: Any, benchmark: Any) -> dict[date, float]:
     return dict(zip(result.series.days, result.series.returns))
 
 
+def _driver(
+    conn: Any, bench_replay: Any, benchmark: Any
+) -> tuple[tuple[date, ...], tuple[float, ...], dict[date, float], str]:
+    """The historical event's own market path: one measured return per session.
+
+    This is the thing the whole modeled estimate is carried by, so where it
+    comes from matters more than how it is computed.
+
+    **The spine is `replay_benchmark`'s own sessions.** `market_move` -- the
+    figure the screen prints as the market move and the figure every holding is
+    levered off -- is that replay's cumulative return over exactly these days.
+    Taking the spine from anywhere else would let the path cover a window the
+    headline was not measured over, which is the mislabelling this codebase has
+    had to fix twice already on timeframe fallbacks.
+
+    **The values are the stored returns, looked up BY DATE.** Differencing the
+    replay's wealth path would also work arithmetically and was rejected: it
+    recovers each return by division and then multiplies them back, so the one
+    quantity a reader can check against the headline would be reconstructed
+    rather than read. `_benchmark_days` is the same `build_security_inputs` path
+    the replay itself went through, so for a session strictly inside the window
+    it returns the identical number -- the two differ only on the window's first
+    session, which neither includes, because a return there would be computed
+    from a close before the window.
+
+    **It fails closed, and every refusal says which one it was.** The first
+    version returned a bare empty pair for five different conditions and the
+    screen printed one sentence for all of them -- an absence-shaped sentence
+    about the window, for what may be a read fault or a reconciliation defect.
+    A reviewer was right that the missing-session case in particular is
+    actionable: the useful thing to say is WHICH session the benchmark has no
+    stored return for, and only the log had it.
+
+    **The read runs in its own savepoint**, and that is not tidiness. It is on
+    the REQUEST's connection, beside `_lookthrough`, `replay_comparison` and
+    the benchmark availability read. In Postgres one failed statement aborts the
+    whole transaction, so a statement timeout here -- caught and turned into an
+    empty result exactly as intended -- would leave every later statement
+    raising `InFailedSqlTransaction`, each caught by somebody else's handler and
+    reported as something unrelated. The reader would be told the published
+    compositions could not be read, for a fault in a benchmark series. This
+    codebase has shipped that defect once already, in RC16 Part 2.6.1's
+    `tickers_with_composition`, and the fix is the same one.
+
+    Returns `(spine, driver, by_day, reason)`. `by_day` is handed back so the
+    look-through pass can pair its constituents against the same map rather
+    than running the benchmark's whole-history analysis a second time in the
+    same request.
+    """
+    # `bench_replay.path_days` directly rather than through `getattr(..., ())`.
+    # A default would turn a renamed attribute into a feature that disables
+    # itself permanently while the warning blamed the window -- the quietest
+    # possible way to lose a chart.
+    spine = tuple(bench_replay.path_days or ())
+    target = bench_replay.cumulative_return
+    if benchmark is None:
+        return (), (), {}, "This book has no resolved benchmark to drive a path."
+    if target is None:
+        return (), (), {}, (
+            "The benchmark has no measured move over this window to drive a "
+            "path with."
+        )
+    # A single session is a point, not a path, and `_stress_chart` would drop it
+    # with nothing said. Refused here so the reason reaches the reader.
+    if len(spine) < 2:
+        return (), (), {}, (
+            f"This window holds {len(spine)} benchmark session(s), which is not "
+            "enough to draw a series through."
+        )
+    try:
+        with conn.transaction():
+            by_day = _benchmark_days(conn, benchmark)
+    except Exception:  # noqa: BLE001 - the headline survives; the chart does not
+        log.exception("modeled stress: the driver series could not be read")
+        return (), (), {}, (
+            "The benchmark's own daily returns could not be read. This is a "
+            "failure rather than a finding: it says nothing about what the "
+            "market did over this window."
+        )
+    values: list[float] = []
+    for day in spine:
+        move = by_day.get(day)
+        if move is None or not math.isfinite(move):
+            log.info(
+                "modeled stress: no stored benchmark return for %s, so no "
+                "scenario path is drawn",
+                day,
+            )
+            return (), (), by_day, (
+                f"The benchmark has no stored return for {day.isoformat()}, "
+                "one of this window's own sessions, so the market path has a "
+                "hole in it. A hole in the driver is a hole in every modeled "
+                "holding at once, and is not filled in."
+            )
+        values.append(float(move))
+    rebuilt = compound(values)
+    if not math.isfinite(rebuilt) or abs(rebuilt - target) > DRIVER_TOLERANCE:
+        log.warning(
+            "modeled stress: the driver compounds to %r against a measured "
+            "market move of %r, so no scenario path is drawn",
+            rebuilt,
+            target,
+        )
+        return (), (), by_day, (
+            "The benchmark's daily returns do not compound back to its own "
+            "measured move over this window, so the two disagree about what "
+            "the market did and no path is drawn from either. A blended "
+            "benchmark whose weights drift can reach this."
+        )
+    return spine, tuple(values), by_day, ""
+
+
 def _lookthrough(
     conn: Any,
     candidates: Sequence[str],
@@ -907,6 +1036,9 @@ def _lookthrough(
     session_floor: float,
     market_move: float,
     benchmark: Any,
+    spine: Sequence[date] = (),
+    driver: Sequence[float] = (),
+    market_days: Mapping[date, float] | None = None,
 ) -> dict[str, LookThrough]:
     """Rebuild each candidate fund from its own published composition.
 
@@ -962,6 +1094,9 @@ def _lookthrough(
                 session_floor=session_floor,
                 market_move=market_move,
                 benchmark=benchmark,
+                spine=spine,
+                driver=driver,
+                market_days=market_days,
             )
     except Exception:  # noqa: BLE001 - one level of the hierarchy, never the page
         log.exception("look-through: the composition pass failed")
@@ -1001,8 +1136,31 @@ def _rebuild(
     session_floor: float,
     market_move: float,
     benchmark: Any,
+    spine: Sequence[date] = (),
+    driver: Sequence[float] = (),
+    market_days: Mapping[date, float] | None = None,
 ) -> dict[str, LookThrough]:
-    """The look-through pass proper. Runs inside `_lookthrough`'s savepoint."""
+    """The look-through pass proper. Runs inside `_lookthrough`'s savepoint.
+
+    **With a spine, every constituent resolves to a PATH and its move is that
+    path's end.** The fund's own path is then the resolved-weight overlay of its
+    constituents', rescaled by `resolved` exactly as `look_through` rescales the
+    single-period move -- so the rebuilt fund's line ends where the rebuilt
+    fund's figure says it does, by the same expression rather than by agreement
+    between two.
+
+    Deriving each constituent's move FROM its path is the whole of what keeps
+    that true. Computing the move one way and the path another is how the two
+    come apart, and a fund whose line disagreed with its figure would be
+    indistinguishable from one that agreed.
+
+    Without a spine -- no stored driver, or a driver that would not reconcile --
+    this is RC16.1's single-period arithmetic, unchanged, and no fund gets a
+    path. The headline survives a chart that cannot be drawn.
+    """
+    paths_of: dict[str, tuple[float, ...]] = {}
+    path_mode = bool(spine) and bool(driver) and len(spine) == len(driver)
+    path_floor = len(spine) * OBSERVED_SESSION_FLOOR if path_mode else 0.0
     out: dict[str, LookThrough] = {}
     compositions: dict[str, dict[str, Any]] = {}
     for ticker in candidates:
@@ -1039,7 +1197,14 @@ def _rebuild(
     wanted = sorted(t for t in universe if getattr(known.get(t), "known", False))
 
     series = _security_series(conn, wanted) if wanted else {}
-    market = _benchmark_days(conn, benchmark) if wanted else {}
+    # The driver already ran the benchmark's whole-history analysis for this
+    # request. Reusing its map rather than repeating that analysis is the one
+    # batching change in this pass, and it changes no figure: the two calls
+    # return the same mapping for the same benchmark on the same connection.
+    if market_days is not None:
+        market = dict(market_days)
+    else:
+        market = _benchmark_days(conn, benchmark) if wanted else {}
 
     moves: dict[str, float | None] = {}
     measured: set[str] = set()
@@ -1047,6 +1212,29 @@ def _rebuild(
         column = series.get(ticker)
         if column is None:
             moves[ticker] = None
+            continue
+        if path_mode:
+            walked, seen = observed_path(spine, column.days, column.returns)
+            if seen >= path_floor:
+                paths_of[ticker] = walked
+                moves[ticker] = walked[-1] - 1.0
+                measured.add(ticker)
+                continue
+            slope = _paired_beta(column, market) if market else None
+            levered = (
+                levered_path(driver, float(slope)) if slope is not None else None
+            )
+            # **Never zero for an unmeasurable constituent**, and never a
+            # levered path that wiped out. A beta of zero asserts the security
+            # is uncorrelated with the market, which is a strong claim and
+            # usually a false one; a path that passed through a total loss is
+            # arithmetic about a position that no longer exists. Both are
+            # absences and are carried as one.
+            if levered is None:
+                moves[ticker] = None
+                continue
+            paths_of[ticker] = levered
+            moves[ticker] = levered[-1] - 1.0
             continue
         observed, _sessions = _window_return(column, start, end, session_floor)
         if observed is not None:
@@ -1073,12 +1261,73 @@ def _rebuild(
                 observed_count += 1
             pairs.append((float(weight), move))
         disclosed = snapshot.get("disclosed_weight")
-        out[ticker] = look_through(
+        result = look_through(
             ticker,
             pairs,
             disclosed=float(disclosed) if disclosed else None,
             observed=observed_count,
         )
+        # The fund's own line, on the same resolved set and the same scale the
+        # figure was computed on. Every resolved constituent must have a path or
+        # the fund gets none: a basket missing one of its own members for part
+        # of the window is not that basket, and the endpoint would no longer be
+        # the figure printed beside it.
+        if result.move is not None and path_mode and result.resolved > 0.0:
+            parts = [
+                (float(w) / result.resolved, paths_of[key])
+                for w, key in (
+                    (row.get("weight"), str(row.get("key") or "").upper())
+                    for row in snapshot["constituents"]
+                )
+                if w is not None and key in paths_of
+            ]
+            resolved_members = sum(
+                1
+                for row in snapshot["constituents"]
+                if row.get("weight") is not None
+                and moves.get(str(row.get("key") or "").upper()) is not None
+            )
+            if len(parts) == resolved_members:
+                result = dataclasses.replace(
+                    result, path=overlay(parts, len(spine))
+                )
+            else:
+                # **The rebuild is withdrawn, not quietly left without a line.**
+                #
+                # Two reviewers found this independently. Keeping `move` while
+                # dropping `path` left the fund out of `rebuilt_paths`, so level
+                # 3 levered it by its own beta -- and `_tag`, which keyed off
+                # `rebuild.move`, still labelled the row LOOKTHROUGH and still
+                # printed "Rebuilt from N of this fund's published holdings"
+                # over a single-beta number. A modeled figure wearing an
+                # observed-composition label is exactly the provenance lie this
+                # hierarchy exists to prevent, and it would also have inflated
+                # `lookthrough_share` against the 80% usable floor with weight
+                # that contributed nothing.
+                #
+                # So a fund that cannot be drawn is not rebuilt at all: it takes
+                # the ordinary refusal route, falls to its own sensitivity, and
+                # says why.
+                log.info(
+                    "look-through: %s resolved %s of %s constituents to a path, "
+                    "so its rebuild is withdrawn",
+                    ticker,
+                    len(parts),
+                    resolved_members,
+                )
+                result = dataclasses.replace(
+                    result,
+                    move=None,
+                    path=(),
+                    reason=(
+                        f"{ticker}'s published holdings could not all be "
+                        "followed session by session over this window, so a "
+                        "rebuild would not have produced a line that agrees "
+                        "with its own figure. It is estimated from its own "
+                        "sensitivity instead."
+                    ),
+                )
+        out[ticker] = result
     return out
 
 
@@ -1132,6 +1381,9 @@ def modeled_stress(
     record = portfolio_store.get_portfolio(conn, portfolio_id, version_no=version_no)
     if record is None:
         raise PortfolioNotFound(str(portfolio_id))
+    base = dataclasses.replace(
+        base, portfolio_name=record.get("name") or "Portfolio"
+    )
     draft = portfolio_store.as_draft(record)
     if not draft.holdings:
         return dataclasses.replace(
@@ -1234,9 +1486,120 @@ def modeled_stress(
     uncovered = frozenset(
         h.ticker for h in coverage.holdings if h.ticker not in observable
     )
+    # --- the event's own market path, and whether a scenario path is possible.
+    #
+    # Everything below branches on `path_mode`. With a driver, every holding
+    # resolves session by session and its move is the end of its own line; with
+    # none, this is RC16.1's single-period arithmetic exactly as it shipped. The
+    # fallback is deliberate rather than defensive: a chart that cannot be drawn
+    # must not take the headline with it.
+    spine, driver, market_days, no_path_because = _driver(
+        conn, bench_replay, benchmark
+    )
+    path_mode = bool(spine) and bool(driver)
+    path_floor = len(spine) * OBSERVED_SESSION_FLOOR if path_mode else 0.0
+
+    # **In path mode the driver's own sessions are the denominator, and that
+    # corrects a defect rather than relaxing a rule.**
+    #
+    # `observable` measures each holding against `scenario_store.sessions_in`,
+    # which counts the distinct dates `price_bar` holds for the window across
+    # EVERY security in the database -- not the sessions this window actually
+    # traded. Any security whose stored history carries dates the market did not
+    # trade inflates it for everybody. This deployment has exactly that: the
+    # comparison fixtures carry a bar on every calendar day, weekends included,
+    # which is already recorded in CLAUDE.md as the reason SPY legitimately
+    # lacks 279 of 899 "sessions" on those books.
+    #
+    # Measured here on the COVID window: `sessions_in` returns 34 against the 23
+    # sessions the benchmark actually traded, so the floor came out at 31.35 and
+    # every holding -- each with a complete 24 of 24 -- was refused as
+    # insufficiently observed. MODEL 1 reported 0% observed and 100% modeled for
+    # a book whose holdings all existed and all have stored prices throughout.
+    # Correct history was being thrown away and replaced with a beta estimate.
+    #
+    # The driver spine is the window's sessions by definition: it is the
+    # benchmark's own measured trading days, and it is the calendar every
+    # modeled holding is levered along. Measuring observed coverage against
+    # anything else compares two different windows. The FLOOR is unchanged --
+    # `OBSERVED_SESSION_FLOOR` still has to be cleared, and a holding that
+    # cannot still falls to its sensitivity -- only the denominator is now the
+    # window rather than the database.
+    #
+    # The candidate set is every holding with any stored bar inside the window,
+    # which is what `covered` means, and `observed_path` then counts what it
+    # actually found. Nothing is admitted on the strength of being a candidate.
+    # **Intersected with the risk state, and that is load-bearing.** Only a
+    # holding `propagate_market_beta` walks can carry a contribution into
+    # `impact`, so only such a holding may carry a path into the overlay. See
+    # the note on the overlay itself.
+    spine_candidates = frozenset(
+        h.ticker for h in coverage.holdings if h.covered
+    ) & frozenset(state.tickers)
+
     observed: dict[str, float] = {}
+    observed_paths: dict[str, tuple[float, ...]] = {}
     observed_window = None
-    if observable:
+    columns_failed = False
+    demoted: list[str] = []
+    if path_mode and spine_candidates:
+        # **The holding's own stored returns, walked along the event's sessions.**
+        #
+        # `_security_series` is the canonical `build_security_inputs` path --
+        # the same adjustment basis, the same dividend treatment, the same
+        # refusal on an unclassified basis that Phase 2 applies -- so this is
+        # not a second return engine; it is the one engine asked for columns
+        # instead of for a portfolio.
+        #
+        # It also replaces a whole second `analyze_version` of the book, which
+        # is the one performance change in this pass and is a removal rather
+        # than a cache.
+        # Savepointed for the reason `_driver` and `_lookthrough` are: this runs
+        # on the request's connection, and a failed statement left unrolled-back
+        # makes every later one raise for a cause nobody can trace back here.
+        try:
+            with conn.transaction():
+                columns = _security_series(
+                    conn, sorted(spine_candidates), end=window.end
+                )
+        except Exception as exc:  # noqa: BLE001 - every holding falls to beta
+            log.warning("modeled stress: observed columns failed: %s", exc)
+            columns = {}
+            # **A failure, not an absence**, and the distinction is the whole
+            # point. Without this the reader is told the book's holdings "could
+            # not be measured over this window" -- a sentence about insufficient
+            # history -- when what happened is that a read failed and every
+            # holding was silently demoted to a beta estimate, which materially
+            # changes the headline.
+            columns_failed = True
+        for ticker in sorted(spine_candidates):
+            column = columns.get(ticker)
+            if column is None:
+                continue
+            walked, seen = observed_path(spine, column.days, column.returns)
+            if not walked or seen < path_floor:
+                # Covered the window by the coverage pass's own test and not by
+                # this one. It is not observed over these sessions, so it drops
+                # to its sensitivity rather than being relabelled.
+                #
+                # **Named, because only logging it leaves the row
+                # inexplicable.** A holding with 19 of 23 sessions stored
+                # otherwise appears as a pure beta estimate, with no evidence
+                # column and nothing saying why its real history was not used.
+                log.info(
+                    "modeled stress: %s has %s of %s driver sessions, so it is "
+                    "estimated rather than observed",
+                    ticker,
+                    seen,
+                    len(spine),
+                )
+                demoted.append(ticker)
+                observed_sessions_by[ticker] = seen
+                continue
+            observed_paths[ticker] = walked
+            observed[ticker] = walked[-1] - 1.0
+            observed_sessions_by[ticker] = seen
+    elif observable:
         # **`omit` renormalises the subset's weights and that is harmless here.**
         # The only field read back is `own_return`, which is that security's own
         # compounded column and reads no weight vector -- the guarantee
@@ -1307,6 +1670,9 @@ def modeled_stress(
             session_floor=floor,
             market_move=market_move,
             benchmark=benchmark,
+            spine=spine,
+            driver=driver,
+            market_days=market_days,
         )
     except Exception:  # noqa: BLE001 - one level of the hierarchy, never the page
         # Only a fault building the CANDIDATE list can reach here; the pass
@@ -1343,19 +1709,86 @@ def modeled_stress(
         for ticker, result in lookthrough.items()
         if result.move is not None
     }
+    rebuilt_paths = {
+        ticker: result.path
+        for ticker, result in lookthrough.items()
+        if result.move is not None and result.path
+    }
+
+    # --- LEVEL 3. Everything left, levered off the driver by its own beta.
+    #
+    # One path per holding rather than one number: `beta * r_market,t` on each
+    # session of the event, compounded. That is the §4 methodology and it is
+    # also what makes the holding's figure and the holding's line the same
+    # object.
+    modeled_paths: dict[str, tuple[float, ...]] = {}
+    wiped: set[str] = set()
+    if path_mode:
+        for ticker in state.tickers:
+            if ticker in observed_paths or ticker in rebuilt_paths:
+                continue
+            beta = betas.get(ticker)
+            if beta is None or not math.isfinite(beta):
+                continue
+            levered = levered_path(driver, float(beta))
+            if levered is None:
+                # A levered session took the position to nothing or past it.
+                # Reported as unavailable with its own reason rather than as a
+                # number, and never clamped: a clamp would print a -100% loss as
+                # though the model had produced one.
+                wiped.add(ticker)
+                continue
+            modeled_paths[ticker] = levered
+
+    # **Level 1 wins, then level 2, then level 3.** `observed` is applied last
+    # in the merge and is never overwritten: real stored history is not replaced
+    # by a rebuild because a rebuild is easier, which is the rule the provenance
+    # hierarchy exists to state. The three sets are disjoint by construction --
+    # `candidates` excludes what level 1 answered, and level 3 skips both -- so
+    # the ordering is a statement of intent rather than a tie-break anything
+    # relies on.
+    placed_paths: dict[str, tuple[float, ...]] = {
+        **modeled_paths,
+        **rebuilt_paths,
+        **observed_paths,
+    }
+    if path_mode:
+        # **Every move is the end of a line, and a holding with no line is not
+        # placed at all.** Mixing the two -- a figure from one construction and
+        # a graph from another -- is precisely what §7 forbids and what the
+        # single-period version could not avoid. A holding whose path could not
+        # be built therefore has no move either, and arrives UNAVAILABLE below
+        # with the reason it earned.
+        overrides = {
+            ticker: path[-1] - 1.0 for ticker, path in placed_paths.items()
+        }
+        # Emptied deliberately. With a driver, anything a beta could answer has
+        # already been answered by `modeled_paths`, so leaving the betas here
+        # would let a holding its own levered path REFUSED come back with a
+        # single-period move -- a number from the construction this replaced,
+        # beside a graph that does not contain it.
+        beta_input: Mapping[str, float | None] = {}
+    else:
+        overrides = {**rebuilt, **observed}
+        beta_input = betas
 
     moves, _diagnostics, status, note = propagate_market_beta(
         state,
         market_move,
-        betas,
-        # **Level 1 wins, then level 2.** `observed` is applied first and is
-        # never overwritten: real stored history is not replaced by a rebuild
-        # because a rebuild is easier, which is the rule the provenance
-        # hierarchy exists to state. `rebuilt` only ever carries tickers that
-        # are not in `observed`, because that is how `candidates` was built.
-        overrides={**rebuilt, **observed},
+        beta_input,
+        overrides=overrides,
         benchmark_label=benchmark_label,
     )
+    if path_mode and not overrides:
+        # In path mode the betas are consumed before this call, so its own
+        # refusal -- "no holding has a usable beta" -- is not the true reason
+        # and would be read as one. A holding can also have a perfectly good
+        # beta and still be here, because its levered path wiped out.
+        note = (
+            "No holding in this book could be followed session by session "
+            "through this window, by its own history, by its fund's published "
+            "holdings or by its measured sensitivity."
+        )
 
     def _tag(move: SecurityMove) -> StressedHolding:
         """One propagated move, in this product's own vocabulary.
@@ -1371,7 +1804,18 @@ def modeled_stress(
         move.
         """
         rebuild = lookthrough.get(move.ticker)
-        if rebuild is not None and rebuild.move is not None:
+        # **In path mode, membership of `rebuilt_paths` is what makes a row a
+        # look-through**, never the presence of a move on the rebuild result.
+        # The two can only disagree if a rebuild was withdrawn above, and keying
+        # off the weaker of them is how a beta estimate came to wear a
+        # composition's label. Belt and braces: the withdrawal already clears
+        # `move`, and this would hold even if it did not.
+        rebuilt_here = (
+            move.ticker in rebuilt_paths
+            if path_mode
+            else (rebuild is not None and rebuild.move is not None)
+        )
+        if rebuild is not None and rebuilt_here:
             return StressedHolding(
                 ticker=move.ticker,
                 weight=move.weight,
@@ -1390,7 +1834,40 @@ def modeled_stress(
                 disclosed_share=rebuild.disclosed,
                 constituents=rebuild.constituents,
             )
-        note = move.note
+        # **In path mode the provenance is known here, not inferred from the
+        # move.** Every placed holding arrives as an override, which
+        # `propagate_market_beta` reports `DIRECT` and `provenance_of` reads as
+        # OBSERVED -- true of level 1 and false of the other two. The override
+        # mechanism is reused because it is the one place a per-security move
+        # enters the shock; what must not be reused is the word.
+        beta = betas.get(move.ticker)
+        if path_mode and move.ticker in modeled_paths:
+            kind = StressProvenance.MODELED
+            coefficient = beta
+            note = (
+                f"Beta of {beta:.2f} against {benchmark_label}, applied to that "
+                "index's measured return on each session of this window and "
+                "compounded."
+                if benchmark_label and beta is not None
+                else "Estimated from this holding's own measured sensitivity."
+            )
+        elif path_mode and move.ticker in observed_paths:
+            kind = StressProvenance.OBSERVED
+            coefficient = None
+            note = move.note
+        elif path_mode and move.ticker in wiped:
+            kind = StressProvenance.UNAVAILABLE
+            coefficient = beta
+            note = (
+                "A session of this window, scaled by this holding's own beta, "
+                "takes it to a total loss or past one. There is no wealth left "
+                "to compound after that, so no estimate is reported rather than "
+                "a figure the arithmetic cannot support."
+            )
+        else:
+            kind = provenance_of(move)
+            coefficient = move.coefficient
+            note = move.note
         if rebuild is not None and rebuild.reason:
             # The fund WAS offered a rebuild and refused one. Saying why beside
             # the beta estimate is the difference between "modeled because that
@@ -1402,8 +1879,8 @@ def modeled_stress(
             weight=move.weight,
             move=move.move,
             contribution=move.contribution,
-            provenance=provenance_of(move),
-            coefficient=move.coefficient,
+            provenance=kind,
+            coefficient=coefficient,
             note=note,
             observed_sessions=(
                 observed_sessions_by.get(move.ticker)
@@ -1466,7 +1943,97 @@ def modeled_stress(
     rows = tuple(sorted(holdings, key=lambda h: -abs(h.weight)))
     impact, direct, lookthrough_share, modeled_share, unavailable = summarise(rows)
     warnings: list[str] = []
-    if observable and not observed:
+
+    # --- the portfolio's own line.
+    #
+    # `overlay` is `1 + SUM w_i (W_i,t - 1)` over exactly the holdings that have
+    # a path, at exactly the weights `summarise` summed, so its final value IS
+    # `impact`. Not approximately, and not by two implementations agreeing: one
+    # expression, evaluated twice over the same terms.
+    #
+    # Weight that resolved to nothing is simply not in the sum. It is not a flat
+    # series and it is not a zero return -- the line starts at 1.0 regardless,
+    # and `unavailable_share` is what says how much of the book is missing from
+    # it. A holding held flat would instead assert that it went nowhere during a
+    # crisis, which is a claim and a false-looking one.
+    portfolio_path: tuple[float, ...] = ()
+    driver_wealth: tuple[float, ...] = ()
+    if path_mode and placed_paths:
+        portfolio_path = overlay(
+            [
+                (h.weight, placed_paths[h.ticker])
+                for h in rows
+                # **`contribution is not None` is the second half of the
+                # identity, not a tidy-up.** `impact` is the sum of exactly the
+                # contributions `summarise` could take, so the overlay must be
+                # over exactly those rows. Keying on the path dict alone let a
+                # row with a path and no contribution into the line but not into
+                # the headline, which broke the identity for a data condition
+                # and reported it as a defect.
+                if h.contribution is not None and h.ticker in placed_paths
+            ],
+            len(spine),
+        )
+        driver_wealth = tuple(wealth_index(list(driver)))
+        if not path_reconciles(impact, portfolio_path):
+            # **The chart goes, the headline stays.** Two routes to one number
+            # disagreeing means one of them is wrong and nothing here can say
+            # which, so the one a reader would read as the other's evidence is
+            # the one withheld. Logged loudly because the identity is exact by
+            # construction: reaching this is a defect, not a data condition.
+            log.error(
+                "modeled stress: the scenario path ends at %r against a headline "
+                "of %r for %s over %s, so no path is reported",
+                portfolio_path[-1] - 1.0 if portfolio_path else None,
+                impact,
+                portfolio_id,
+                definition.key,
+            )
+            portfolio_path = ()
+            driver_wealth = ()
+            warnings.append(
+                "The scenario path could not be reconciled with the estimated "
+                "impact, so no chart is drawn. The figures below are unaffected."
+            )
+    elif not path_mode:
+        warnings.append(
+            f"No session-by-session path could be assembled for "
+            f"{benchmark_label or 'the benchmark'} over this window, so the "
+            "estimate below is a single figure for the whole window rather "
+            f"than a series through it. {no_path_because}".strip()
+        )
+    elif not placed_paths:
+        # **The third branch, and it had no warning at all.** A path was
+        # possible and not one holding reached it, so the chart was absent for a
+        # reason the reader was never given -- indistinguishable from a section
+        # that never had a chart.
+        warnings.append(
+            "No holding in this book resolved to a session-by-session path, so "
+            "no chart is drawn. Every figure below is unaffected."
+        )
+    if columns_failed:
+        warnings.append(
+            "The stored price history for this book's holdings could not be "
+            "read, so every holding below is estimated from its sensitivity "
+            "rather than measured. This is a failure rather than a finding: it "
+            "does not mean these holdings have no history over this window."
+        )
+    if demoted:
+        shown = sorted(demoted)[:8]
+        more = (
+            f" {len(demoted) - 8} more are not named here."
+            if len(demoted) > 8
+            else ""
+        )
+        warnings.append(
+            f"{_names(shown)} {_verb(shown)} stored history over part of this "
+            "window but not enough of it to stand for the whole, so "
+            f"{'it is' if len(shown) == 1 else 'they are'} estimated rather "
+            "than observed. The sessions each one actually covers are on its "
+            f"row.{more}"
+        )
+    looked_at = spine_candidates if path_mode else observable
+    if looked_at and not observed and not columns_failed:
         # Said out loud. Holdings with real history over this window were found
         # and then could not be measured, so every one of them is on the beta
         # path -- which a reader would otherwise read as "this book has no
@@ -1555,9 +2122,30 @@ def modeled_stress(
         unavailable_share=unavailable,
         cash_weight=_cash_fraction(state, draft),
         book_holdings=len(draft.holdings),
-        observed_start=getattr(observed_window, "start", None),
-        observed_end=getattr(observed_window, "end", None),
-        observed_sessions=getattr(observed_window, "observations", 0),
+        path=portfolio_path,
+        path_days=tuple(spine) if portfolio_path else (),
+        driver_path=driver_wealth,
+        # In path mode the observed window IS the driver's window: every
+        # observed holding was walked along those sessions and no other. The
+        # `analyze_version` pass that used to supply these only runs on the
+        # fallback, so reading them off it there is the same statement by the
+        # same route.
+        # **Only claimed when something was actually observed.** Set from the
+        # spine unconditionally, a book with nothing observed still reported an
+        # observed window covering the whole event -- a true-looking sentence
+        # about a set that is empty.
+        observed_start=(
+            spine[0] if path_mode and observed_paths
+            else getattr(observed_window, "start", None)
+        ),
+        observed_end=(
+            spine[-1] if path_mode and observed_paths
+            else getattr(observed_window, "end", None)
+        ),
+        observed_sessions=(
+            len(spine) if path_mode and observed_paths
+            else getattr(observed_window, "observations", 0)
+        ),
         status=(
             ScenarioStatus.AVAILABLE
             if not any(
