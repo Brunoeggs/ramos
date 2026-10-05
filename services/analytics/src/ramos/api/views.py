@@ -20,6 +20,7 @@ count in your head.
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from typing import Any
 from uuid import UUID
 
