@@ -38,13 +38,30 @@ def is_balanced(holdings: Sequence[Holding], *, tolerance: float = WEIGHT_TOLERA
     return abs(weight_total(holdings) - 1.0) <= tolerance
 
 
-def normalize_weights(holdings: Sequence[Holding]) -> tuple[Holding, ...]:
-    """Rescale target weights so the signed total is exactly 1.0.
+def normalize_weights(
+    holdings: Sequence[Holding], *, budget: float = 1.0
+) -> tuple[Holding, ...]:
+    """Rescale target weights so the signed total is exactly `budget`.
 
     Proportional, so relative sizing is preserved — this is the "make it add up" action,
     not a reallocation. Returns holdings unchanged when the total is zero, since there is
     no meaningful way to scale nothing up to 100%.
+
+    `budget` is the share of the book the securities are to fill: 1.0 for a book with
+    no explicit cash, and `1 - cash_weight` for one that states cash. **It is the one
+    definition of that rule**, called by the builder and by the JSON API alike, so
+    "normalise" cannot mean one thing on a screen and another over HTTP.
+
+    A non-positive budget is refused rather than applied. Scaling a long book by zero
+    erases it and scaling by a negative number writes negative weights onto long
+    holdings — a silently inverted portfolio where a refusal belongs. Validation
+    rejects such a cash weight too; this is the second line, because this function is
+    reachable from two entry points.
     """
+    # `not (budget > 0)` rather than `budget <= 0`: NaN compares False to both, so
+    # the naive form lets a NaN budget through and writes NaN weights.
+    if not (budget > 0.0):
+        return tuple(holdings)
     total = weight_total(holdings)
     if total == 0.0 or not holdings:
         return tuple(holdings)
@@ -57,7 +74,7 @@ def normalize_weights(holdings: Sequence[Holding]) -> tuple[Holding, ...]:
         scaled.append(
             Holding(
                 ticker=h.ticker,
-                target_weight=abs(h.target_weight / total),
+                target_weight=abs(h.target_weight / total) * budget,
                 quantity=h.quantity,
                 cost_basis_per_share=h.cost_basis_per_share,
                 entry_date=h.entry_date,
@@ -66,18 +83,20 @@ def normalize_weights(holdings: Sequence[Holding]) -> tuple[Holding, ...]:
                 notes=h.notes,
             )
         )
-    return _absorb_rounding(tuple(scaled))
+    return _absorb_rounding(tuple(scaled), budget=budget)
 
 
-def _absorb_rounding(holdings: tuple[Holding, ...]) -> tuple[Holding, ...]:
-    """Push float error into the largest holding so the total is exactly 1.0.
+def _absorb_rounding(
+    holdings: tuple[Holding, ...], *, budget: float = 1.0
+) -> tuple[Holding, ...]:
+    """Push float error into the largest holding so the total is exactly `budget`.
 
     Dividing by a total leaves the sum a few ULPs off, which then renders as a portfolio
     that stubbornly reads 99.99999% after the user clicked "normalize". Spreading the
     residual would perturb every row; putting it on the largest one is invisible.
     """
     total = weight_total(holdings)
-    residual = 1.0 - total
+    residual = budget - total
     if residual == 0.0:
         return holdings
 
@@ -107,11 +126,18 @@ def _absorb_rounding(holdings: tuple[Holding, ...]) -> tuple[Holding, ...]:
     )
 
 
-def equal_weights(holdings: Sequence[Holding]) -> tuple[Holding, ...]:
-    """Assign 1/n to every holding. The usual starting point for a model."""
-    if not holdings:
-        return ()
-    each = 1.0 / len(holdings)
+def equal_weights(
+    holdings: Sequence[Holding], *, budget: float = 1.0
+) -> tuple[Holding, ...]:
+    """Assign an equal share of `budget` to every holding.
+
+    The usual starting point for a model. With explicit cash stated, the securities
+    split what is left rather than splitting the whole book — equal-weighting cash
+    alongside them would silently overwrite a decision the manager made on purpose.
+    """
+    if not holdings or not (budget > 0.0):
+        return tuple(holdings)
+    each = budget / len(holdings)
     return _absorb_rounding(
         tuple(
             Holding(
@@ -125,7 +151,8 @@ def equal_weights(holdings: Sequence[Holding]) -> tuple[Holding, ...]:
                 notes=h.notes,
             )
             for h in holdings
-        )
+        ),
+        budget=budget,
     )
 
 

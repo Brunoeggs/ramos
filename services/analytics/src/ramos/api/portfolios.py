@@ -126,6 +126,10 @@ class PortfolioIn(BaseModel):
     rebalance_threshold_bps: int | None = Field(default=None, ge=0, le=10_000)
     base_currency: str = Field(default="USD", min_length=3, max_length=3)
     cash: float = 0.0
+    #: Explicit USD cash as a fraction of the book. Not a holding and not a
+    #: ticker: `CASH` in `holdings` is Pathward Financial, resolved as the
+    #: ordinary security it is.
+    cash_weight: float | None = None
     tags: list[str] = Field(default_factory=list, max_length=MAX_TAGS)
     holdings: list[HoldingIn] = Field(default_factory=list, max_length=MAX_HOLDINGS)
 
@@ -138,6 +142,7 @@ class PortfolioIn(BaseModel):
             rebalance_threshold_bps=self.rebalance_threshold_bps,
             base_currency=self.base_currency,
             cash=self.cash,
+            cash_weight=self.cash_weight,
             tags=tuple(self.tags),
             holdings=tuple(
                 Holding(
@@ -743,7 +748,13 @@ def onboard(body: OnboardIn) -> dict[str, Any]:
 def normalize(body: PortfolioIn) -> dict[str, Any]:
     """Rescale weights to total 100%, preserving relative sizing."""
     draft = body.to_draft()
-    draft = draft.with_holdings(normalize_weights(draft.holdings))
+    # `security_budget` is `1 - cash`, the same figure the builder passes. Both
+    # entry points go through the one primitive, so normalising cannot mean one
+    # thing on a screen and another over HTTP -- and explicit cash is preserved
+    # rather than being handed a share of the book it was never meant to take.
+    draft = draft.with_holdings(
+        normalize_weights(draft.holdings, budget=draft.security_budget)
+    )
     with _conn() as conn:
         return view_payload(resolve_draft(conn, draft))
 
@@ -751,7 +762,9 @@ def normalize(body: PortfolioIn) -> dict[str, Any]:
 @router.post("/holdings/equal-weight")
 def equal_weight(body: PortfolioIn) -> dict[str, Any]:
     draft = body.to_draft()
-    draft = draft.with_holdings(equal_weights(draft.holdings))
+    draft = draft.with_holdings(
+        equal_weights(draft.holdings, budget=draft.security_budget)
+    )
     with _conn() as conn:
         return view_payload(resolve_draft(conn, draft))
 

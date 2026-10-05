@@ -37,6 +37,7 @@ from ramos.db import portfolios as store
 from ramos.db.portfolios import UnknownTickerError
 from ramos.pipeline.onboard import onboard_missing
 from ramos.pipeline.portfolio import resolve_draft
+from ramos.portfolio.cash import CASH_LABEL
 from ramos.portfolio import (
     ConstructionMode,
     concentration,
@@ -157,6 +158,22 @@ def _draft_from_form(form: Any) -> PortfolioDraft:
             )
         )
 
+    # Cash is its own field and never joins the parallel row arrays, so a user who
+    # types the ticker CASH gets Pathward Financial like any other security.
+    # A present-but-empty box is a cash row the user is still filling in, so it
+    # stays 0.0 rather than vanishing on the next click.
+    cash_weight = None
+    if "cash_weight" in form:
+        raw_cash = (form.get("cash_weight") or "").strip()
+        cash_weight = _percent_to_fraction(raw_cash)
+        if cash_weight is None:
+            # A blank box is a cash row still being filled in, and stays 0.0. Text
+            # that is not a number is a typo, and must not become a confident 0%:
+            # on a book whose securities already total 100% that would validate,
+            # save, and take the typo with it. NaN is unrepresentable as a weight,
+            # so validation refuses it by name rather than rounding it away.
+            cash_weight = 0.0 if not raw_cash else float("nan")
+
     threshold = _int_or_none(form.get("rebalance_threshold_bps"))
     return PortfolioDraft(
         name=(form.get("name") or "").strip(),
@@ -165,6 +182,7 @@ def _draft_from_form(form: Any) -> PortfolioDraft:
         rebalance_policy=RebalancePolicy(form.get("rebalance_policy") or "quarterly"),
         rebalance_threshold_bps=threshold,
         cash=_float_or_none(form.get("cash")) or 0.0,
+        cash_weight=cash_weight,
         holdings=tuple(holdings),
     )
 
@@ -401,6 +419,7 @@ def _holdings_editor(
     is_model = mode is ConstructionMode.WEIGHT_MODEL
 
     rows = []
+    cash_row = _cash_row(view) if view.draft.cash_weight is not None else ""
     for i, h in enumerate(view.holdings):
         facts = h.facts
         issues = view.validation.for_ticker(h.ticker)
@@ -474,7 +493,45 @@ def _holdings_editor(
         f'<th class="num">{size_header}</th><th class="num">Price</th>'
         '<th class="num">Weight</th><th><span class="u-sr">Actions</span></th>'
         "</tr></thead>"
-        f"<tbody>{''.join(rows)}</tbody></table></div>"
+        f"<tbody>{''.join(rows)}{cash_row}</tbody></table></div>"
+    )
+
+
+def _cash_row(view: PortfolioView) -> str:
+    """The explicit USD cash row.
+
+    Built from `draft.cash_weight` rather than from `view.holdings`, because cash is
+    not a holding -- which is what keeps it out of security resolution, the vendor
+    refresh, the covariance matrix, the scenario coverage test and the Strategies
+    universe without any of those modules knowing it exists.
+
+    It posts one field, `cash_weight`, and joins none of the parallel row arrays, so
+    a manager who types the ticker CASH gets Pathward Financial and not this row.
+    """
+    issues = [
+        i
+        for i in view.validation.issues
+        if i.field == "cash_weight" and i.severity.value == "error"
+    ]
+    invalid = ' aria-invalid="true"' if issues else ""
+    title = " ".join(i.message for i in issues)
+    title_attr = f' title="{esc(title)}"' if title else ""
+    weight_value = _weight_field(view.draft.cash_weight)
+
+    return (
+        '<tr class="cash-row">'
+        f'<td class="tick"><span class="tag">{esc(CASH_LABEL)}</span></td>'
+        f'<td class="name" data-resolved>{esc(CASH_LABEL)}</td>'
+        '<td data-resolved><span class="tag">Cash</span></td>'
+        f'<td>{d.absent("Cash is always held long.")}</td>'
+        '<td class="num"><input class="num-in" type="text" inputmode="decimal"'
+        f' name="cash_weight" value="{weight_value}"'
+        f' aria-label="weight for {esc(CASH_LABEL)}" data-weight{invalid}{title_attr}></td>'
+        f'<td class="num mono" data-resolved>{d.absent("Cash has no market price.")}</td>'
+        f'<td class="num mono" data-resolved>{_pct(view.cash_weight)}</td>'
+        '<td><button type="submit" name="action" value="remove_cash"'
+        f' class="linkish" aria-label="remove {esc(CASH_LABEL)}">Remove</button></td>'
+        "</tr>"
     )
 
 
@@ -732,6 +789,48 @@ def _render_builder(
     is_model = draft.construction_mode is ConstructionMode.WEIGHT_MODEL
     flash_html = d.callout(esc(flash), icon_name="info") if flash else ""
 
+    # The dollar field is a share-quantity book's way of stating cash. A weight model
+    # has no net asset value to express dollars against, and offering both is how one
+    # book comes to carry two cash figures -- which validation refuses anyway.
+    if is_model:
+        # The visible field is a share-quantity book's way of stating cash. But a
+        # weight model may already HOLD a currency amount -- every pre-019 row is
+        # one, by the migration's own backfill -- and `_draft_from_form` rebuilds
+        # the draft from what was posted. Suppressing the input without this hidden
+        # one would have let the next save silently erase a stored balance that no
+        # screen had shown the user.
+        cash_amount_field = (
+            f'<input type="hidden" name="cash" value="{draft.cash or ""}">'
+        )
+    else:
+        cash_amount_field = (
+            '<fieldset><label for="f-cash">Cash</label>'
+            '<input id="f-cash" class="num-in" type="text" inputmode="decimal" name="cash"'
+            f' value="{draft.cash or ""}"></fieldset>'
+        )
+
+    # `disabled` is the constraint and survives scripting being off; a disabled button
+    # takes no focus, so its reason rides a described node rather than a `title` no
+    # keyboard or touch user can reach -- the fix `d.absent` already made elsewhere.
+    has_cash = draft.cash_weight is not None
+    add_cash_button = ""
+    if is_model:
+        cash_note = (
+            f"This portfolio already has a {CASH_LABEL} row."
+            if has_cash
+            else f"{CASH_LABEL} is weighted like any other holding and is never "
+                 "sent to a market-data provider."
+        )
+        add_cash_button = (
+            f'<span class="u-sr" id="add-cash-note">{esc(cash_note)}</span>'
+            '<button type="submit" class="btn" name="action" value="add_cash"'
+            ' aria-describedby="add-cash-note"'
+            + (" disabled" if has_cash else "")
+            + f' title="{esc(cash_note)}">'
+            + icon("plus")
+            + "<span>Add cash</span></button>"
+        )
+
     body = f"""
 {d.page_head(
     name,
@@ -772,9 +871,7 @@ def _render_builder(
       <input id="f-bps" class="num-in" type="text" inputmode="numeric"
              name="rebalance_threshold_bps"
              value="{draft.rebalance_threshold_bps or ""}"></fieldset>
-    <fieldset><label for="f-cash">Cash</label>
-      <input id="f-cash" class="num-in" type="text" inputmode="decimal" name="cash"
-             value="{draft.cash or ""}"></fieldset>
+    {cash_amount_field}
   </div>
   <div class="field-row" role="group" aria-labelledby="f-risk-legend">
     <p id="f-risk-legend" class="field-legend">Risk Score Range</p>
@@ -809,6 +906,7 @@ def _render_builder(
   <div class="actions">
     <button type="submit" class="btn" name="action" value="add">
       {icon("plus")}<span>Add row</span></button>
+    {add_cash_button}
     {'<button type="submit" class="btn" name="action" value="normalize">Normalise to 100%</button>'
      if is_model else ""}
     {'<button type="submit" class="btn" name="action" value="equalize">Equal weight</button>'
@@ -1128,10 +1226,26 @@ def _apply_action(draft: PortfolioDraft, action: str) -> tuple[PortfolioDraft, i
     rows the next render should offer."""
     if action == "add":
         return draft, 1
-    if action == "normalize":
-        return draft.with_holdings(normalize_weights(draft.holdings)), 1
-    if action == "equalize":
-        return draft.with_holdings(equal_weights(draft.holdings)), 1
+    if action == "add_cash":
+        # A book holds at most one cash statement, and `cash_weight` is one field,
+        # so a second press cannot create a second one. Opens at 0% for the manager
+        # to type into rather than guessing an amount on their behalf.
+        if draft.cash_weight is not None:
+            return draft, 0
+        return replace(draft, cash_weight=0.0), 0
+    if action == "remove_cash":
+        return replace(draft, cash_weight=None), 0
+    if action in ("normalize", "equalize"):
+        # Both size the securities against the budget cash leaves them, through the
+        # one shared primitive the JSON API also calls. Cash itself is untouched: it
+        # is a decision the manager made, not a weight to be redistributed.
+        budget = draft.security_budget
+        sized = (
+            normalize_weights(draft.holdings, budget=budget)
+            if action == "normalize"
+            else equal_weights(draft.holdings, budget=budget)
+        )
+        return draft.with_holdings(sized), 1
     if action.startswith("remove:"):
         try:
             index = int(action.split(":", 1)[1])

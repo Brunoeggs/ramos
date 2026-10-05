@@ -15,9 +15,11 @@ route around.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from datetime import date
 
+from ramos.portfolio.cash import CASH_LABEL, is_valid_cash_weight
 from ramos.portfolio.types import (
     ConstructionMode,
     PortfolioDraft,
@@ -59,7 +61,10 @@ def validate(
 
     return ValidationResult(
         issues=tuple(issues),
-        weight_total=weight_total(draft.holdings),
+        # Cash is part of the weight base, so the figure the meter and the JSON
+        # `totals.weight` quote has to include it -- otherwise a valid 80/20 book
+        # saves cleanly while the meter beside it reads "20 points under".
+        weight_total=weight_total(draft.holdings) + (draft.cash_weight or 0.0),
         common_start=start,
         common_end=end,
     )
@@ -194,8 +199,64 @@ def _sizing_issues(draft: PortfolioDraft) -> list[ValidationIssue]:
                 )
             )
 
-    if is_model and draft.holdings:
-        total = weight_total(draft.holdings)
+    if draft.cash_weight is not None and draft.cash:
+        # Two cash statements for one book. `save_version` stores the weight and
+        # would silently drop the amount, so this is refused rather than resolved:
+        # the comments in `save_version` and `build_view` both rely on it.
+        issues.append(
+            ValidationIssue(
+                code="cash_stated_twice",
+                severity=Severity.ERROR,
+                message=(
+                    f"This portfolio states {CASH_LABEL} as a weight and as an "
+                    "amount. Keep one of them."
+                ),
+                field="cash",
+            )
+        )
+
+    if draft.cash_weight is not None:
+        if not is_model:
+            issues.append(
+                ValidationIssue(
+                    code="cash_weight_not_a_weight_model",
+                    severity=Severity.ERROR,
+                    message=(
+                        f"{CASH_LABEL} is stated as a weight. A share-quantity book "
+                        "holds its cash as an amount instead."
+                    ),
+                    field="cash_weight",
+                )
+            )
+        elif not math.isfinite(draft.cash_weight):
+            issues.append(
+                ValidationIssue(
+                    code="cash_weight_unreadable",
+                    severity=Severity.ERROR,
+                    message=f"{CASH_LABEL} is not a number. Enter a percentage.",
+                    field="cash_weight",
+                )
+            )
+        elif not is_valid_cash_weight(draft.cash_weight):
+            # Refused rather than clamped. A negative cash weight is borrowing, which
+            # this release does not model, and one above 100% leaves the securities a
+            # negative budget -- which would scale a long book into a short one.
+            issues.append(
+                ValidationIssue(
+                    code="cash_weight_out_of_range",
+                    severity=Severity.ERROR,
+                    message=(
+                        f"{CASH_LABEL} is {draft.cash_weight:.2%}. Cash is between "
+                        "0% and 100% of the portfolio."
+                    ),
+                    field="cash_weight",
+                )
+            )
+
+    if is_model and (draft.holdings or draft.cash_weight is not None):
+        # Cash counts toward the total, so securities at 40% and 60% beside 20% cash
+        # is a 120% book and is refused as one.
+        total = weight_total(draft.holdings) + (draft.cash_weight or 0.0)
         if abs(total - 1.0) > WEIGHT_TOLERANCE:
             gap = (total - 1.0) * 100
             direction = "over" if gap > 0 else "under"

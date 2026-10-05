@@ -58,8 +58,11 @@ def build_view(
             )
         )
 
-    cash_weight = 0.0
-    if total_value:
+    # A weight model states cash directly. A share-quantity book derives it from the
+    # dollar amount against net asset value. Validation refuses a book that tries to
+    # do both, so the two can never be in force at once and cannot double-count.
+    cash_weight = draft.cash_weight or 0.0
+    if draft.cash_weight is None and total_value:
         cash_weight = draft.cash / abs(total_value) if total_value else 0.0
 
     return PortfolioView(

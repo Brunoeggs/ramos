@@ -169,6 +169,12 @@ class PortfolioDraft:
     rebalance_policy: RebalancePolicy = RebalancePolicy.QUARTERLY
     rebalance_threshold_bps: int | None = None
     cash: float = 0.0
+    #: Explicit USD cash, as a fraction of the book. **Not a holding and not a
+    #: ticker** -- see `portfolio.cash` for why cash is structural here. `None`
+    #: means the manager has stated no cash, which is a different thing from a
+    #: stated 0.0, and only a weight model can carry one: a share-quantity book
+    #: states its cash in dollars on `cash` above.
+    cash_weight: float | None = None
     base_currency: str = "USD"
     description: str | None = None
     benchmark_ticker: str | None = None
@@ -180,6 +186,21 @@ class PortfolioDraft:
     @property
     def tickers(self) -> tuple[str, ...]:
         return tuple(h.ticker for h in self.holdings)
+
+    @property
+    def has_cash(self) -> bool:
+        """Whether the manager has stated an explicit cash position."""
+        return self.cash_weight is not None
+
+    @property
+    def security_budget(self) -> float:
+        """The share of the book the securities are to fill.
+
+        `1 - cash` for a book with explicit cash, 1.0 otherwise. This is what
+        normalising and equal-weighting size against, so stating cash does not
+        have to be re-stated every time the securities are resized.
+        """
+        return 1.0 - (self.cash_weight or 0.0)
 
 
 @dataclass(frozen=True, slots=True)

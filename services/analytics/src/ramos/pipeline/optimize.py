@@ -238,6 +238,18 @@ def adopt(
 
     updated = draft.with_holdings(tuple(holdings))
 
+    # The proposal decides the whole allocation, cash included: its own cash is
+    # `1 - sum(proposed)`, which is the identity every later phase reads. A book
+    # that states cash explicitly must therefore have that statement RESTATED to
+    # the proposal's figure, not carried over from before. Left alone, a stored
+    # 20% beside a proposal that chose 5% is simply a book that no longer adds up,
+    # and the validation gate below would refuse an adoption that is perfectly
+    # sound. `None` stays `None` -- a book that never stated cash does not acquire
+    # a statement by being optimised.
+    if updated.cash_weight is not None:
+        proposed_cash = 1.0 - math.fsum(h.signed_weight or 0.0 for h in holdings)
+        updated = dataclasses.replace(updated, cash_weight=max(0.0, proposed_cash))
+
     # **The same gate the builder passes through.**
     #
     # `PUT /portfolios/{id}` refuses a draft whose weights do not sum to one, or

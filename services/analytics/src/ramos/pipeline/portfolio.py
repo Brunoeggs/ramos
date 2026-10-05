@@ -57,6 +57,9 @@ def view_payload(view: PortfolioView) -> dict[str, Any]:
         "rebalance_threshold_bps": draft.rebalance_threshold_bps,
         "base_currency": draft.base_currency,
         "cash": draft.cash,
+        # Explicit, not only as the derived `totals.cash_weight`: a client that reads
+        # a model and posts it back to /normalize or save would otherwise lose it.
+        "cash_weight": draft.cash_weight,
         "tags": list(draft.tags),
         "totals": {
             "weight": val.weight_total,

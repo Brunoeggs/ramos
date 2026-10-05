@@ -25,6 +25,7 @@ from collections.abc import Iterable, Sequence
 from typing import Any
 from uuid import UUID
 
+from ramos.portfolio.cash import CashUnit
 from ramos.portfolio.types import (
     ConstructionMode,
     Holding,
@@ -308,7 +309,8 @@ def get_portfolio(conn: Any, portfolio_id: UUID | str, *, version_no: int | None
     ).fetchall()
 
     cash = conn.execute(
-        "SELECT amount FROM cash_position WHERE portfolio_version_id = %s AND currency = %s",
+        "SELECT amount, amount_unit FROM cash_position "
+        "WHERE portfolio_version_id = %s AND currency = %s",
         (version[0], row[6]),
     ).fetchone()
 
@@ -338,6 +340,7 @@ def get_portfolio(conn: Any, portfolio_id: UUID | str, *, version_no: int | None
         "version_label": version[2],
         "version_note": version[3],
         "cash": float(cash[0]) if cash else 0.0,
+        "cash_unit": (cash[1] if cash else None),
         "holdings": [
             {
                 "ticker": p[0],
@@ -385,6 +388,16 @@ def as_draft(record: dict) -> PortfolioDraft:
     validates what is being typed, so a portfolio cannot be valid on save and invalid on
     reload.
     """
+    stored_cash = float(record.get("cash", 0.0) or 0.0)
+    raw_unit = record.get("cash_unit")
+    # Read verbatim, never inferred. A row with no unit predates migration 019 and
+    # is a currency amount by construction -- `save_version` was the only writer
+    # and it only ever wrote `draft.cash`. An unrecognised unit is treated the same
+    # way rather than guessed at, because the CHECK constraint makes one impossible
+    # and a silent re-reading of a client's cash is the failure this column exists
+    # to prevent.
+    stored_unit = CashUnit.WEIGHT if raw_unit == CashUnit.WEIGHT.value else CashUnit.CURRENCY
+
     return PortfolioDraft(
         name=record["name"],
         description=record.get("description"),
@@ -392,7 +405,8 @@ def as_draft(record: dict) -> PortfolioDraft:
         rebalance_policy=RebalancePolicy(record["rebalance_policy"]),
         rebalance_threshold_bps=record.get("rebalance_threshold_bps"),
         base_currency=record.get("base_currency", "USD"),
-        cash=record.get("cash", 0.0) or 0.0,
+        cash=0.0 if stored_unit is CashUnit.WEIGHT else stored_cash,
+        cash_weight=stored_cash if stored_unit is CashUnit.WEIGHT else None,
         tags=tuple(record.get("tags") or ()),
         holdings=tuple(
             Holding(
@@ -582,14 +596,23 @@ def save_version(
             ),
         )
 
-    if draft.cash:
+    # Exactly one of the two cash statements is written, with the unit it is in.
+    # Validation refuses a draft that carries both, so there is no arrangement in
+    # which a weight and an amount could be stored for one version.
+    if draft.cash_weight is not None:
+        cash_amount, cash_unit = draft.cash_weight, CashUnit.WEIGHT
+    else:
+        cash_amount, cash_unit = draft.cash, CashUnit.CURRENCY
+
+    if cash_amount or cash_unit is CashUnit.WEIGHT:
         conn.execute(
             """
-            INSERT INTO cash_position (portfolio_version_id, currency, amount)
-            VALUES (%s,%s,%s)
-            ON CONFLICT (portfolio_version_id, currency) DO UPDATE SET amount = EXCLUDED.amount
+            INSERT INTO cash_position (portfolio_version_id, currency, amount, amount_unit)
+            VALUES (%s,%s,%s,%s)
+            ON CONFLICT (portfolio_version_id, currency) DO UPDATE
+                SET amount = EXCLUDED.amount, amount_unit = EXCLUDED.amount_unit
             """,
-            (version_id, draft.base_currency, draft.cash),
+            (version_id, draft.base_currency, cash_amount, cash_unit.value),
         )
 
     conn.execute("UPDATE portfolio SET updated_at = now() WHERE id = %s", (portfolio_id,))
@@ -620,6 +643,10 @@ def duplicate_portfolio(
         rebalance_threshold_bps=draft.rebalance_threshold_bps,
         base_currency=draft.base_currency,
         cash=draft.cash,
+        # Copied explicitly, because `as_draft` zeroes `cash` for a weight-unit row:
+        # without this a duplicated 20%-cash model came back with no cash at all and
+        # an 80% weight total, which looks like a book somebody typed wrong.
+        cash_weight=draft.cash_weight,
         tags=draft.tags,
         holdings=draft.holdings,
     )
