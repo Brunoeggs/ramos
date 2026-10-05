@@ -26,6 +26,22 @@
 -- read back verbatim. After this migration, changing a portfolio's construction
 -- mode cannot change the meaning of any stored cash figure.
 
+-- WHY THE PRECISION MOVES. `amount` was `numeric(24,4)`: four fractional digits,
+-- which is right for a currency amount and wrong for a weight. `position.target_weight`
+-- is `numeric(12,8)`, so a security weight keeps eight. Stored at four, a cash weight
+-- of 0.12345678 comes back as 0.1235 -- a silent round trip to 12.35% from the 12.345678%
+-- somebody typed. The error is under `WEIGHT_TOLERANCE`, so nothing would have failed;
+-- the figure would simply have changed on its own, which is the quieter problem.
+--
+-- `numeric(28,8)` rather than `numeric(24,8)`: precision counts TOTAL digits, so 24,8
+-- would leave 16 integer digits where 24,4 had 20. Going to 28 buys the four fractional
+-- digits without taking anything from the currency side, so no existing amount can
+-- overflow. Widening a numeric is also metadata-only in Postgres -- no table rewrite.
+--
+-- Done here rather than in a migration 020 because 019 has not been applied anywhere.
+ALTER TABLE cash_position
+    ALTER COLUMN amount TYPE numeric(28,8);
+
 ALTER TABLE cash_position
     ADD COLUMN IF NOT EXISTS amount_unit text NOT NULL DEFAULT 'currency';
 

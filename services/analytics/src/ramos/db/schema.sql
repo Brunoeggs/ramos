@@ -340,7 +340,7 @@ CREATE TABLE position (
 CREATE TABLE cash_position (
     portfolio_version_id uuid NOT NULL REFERENCES portfolio_version(id) ON DELETE CASCADE,
     currency             char(3) NOT NULL DEFAULT 'USD',
-    amount               numeric(24,4) NOT NULL DEFAULT 0,
+    amount               numeric(28,8) NOT NULL DEFAULT 0,
     yield_assumption     numeric(10,6),
     PRIMARY KEY (portfolio_version_id, currency)
 );
