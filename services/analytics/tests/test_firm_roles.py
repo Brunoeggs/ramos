@@ -57,10 +57,29 @@ def test_an_advisor_can_read_the_things_the_brief_lists() -> None:
     """
     for permission in (
         P.PORTFOLIO_READ,
-        P.REPORT_READ,
         P.MONITORING_READ,
     ):
         assert permission in held(ADVISOR), f"an advisor cannot {permission.value}"
+
+
+def test_an_advisor_cannot_reach_reports_until_the_format_is_approved() -> None:
+    """**TEMPORARY, and the reason is a product decision rather than a role one.**
+
+    Reports is unfinished and is not the compliance-approved client
+    deliverable. An advisor is the role that sits in front of a client, so
+    until that format is settled they must not be able to open, list, print or
+    fetch one. `REPORT_READ` therefore moved to `_MEMBER`, which leaves a
+    manager, an admin and an owner exactly as they were -- asserted below,
+    because the roles nest and a permission removed from the advisor vanishes
+    from every role above unless it is re-granted one tier up.
+
+    Reverse this, and update the brief-capability test above, when compliance
+    approves the report format. Nothing about the report engine, its
+    snapshots or its calculations was touched.
+    """
+    assert P.REPORT_READ not in held(ADVISOR)
+    for role in (Role.MEMBER, Role.ADMIN, Role.OWNER):
+        assert P.REPORT_READ in held(role), f"{role.value} lost report.read"
 
 
 def test_an_advisor_cannot_reach_the_portfolio_manager_s_analytics() -> None:
@@ -169,9 +188,12 @@ def test_the_only_write_an_advisor_shares_is_the_workbook_export() -> None:
     # a real authorization boundary rather than a rendering choice: it gates
     # the portfolio manager's analytical screens, and an advisor is not a
     # portfolio manager. `MODEL_WORKSPACE` never was here and must not arrive.
+    # `REPORT_READ` left this set in the compliance-hardening pass and is
+    # asserted absent by `test_an_advisor_cannot_reach_reports_until_the_format_is_approved`.
+    # It is a temporary product restriction, not a change to the role model:
+    # put it back here when compliance approves the report format.
     reads = {
         P.PORTFOLIO_READ,
-        P.REPORT_READ,
         P.MONITORING_READ,
     }
     # `RISK_PROFILE_USE` arrived in RC16 Part 2.6 and is a deliberate edit to

@@ -328,3 +328,136 @@ def model_sheet(
         version_no=workbook.version_no,
         warnings=tuple(workbook.warnings),
     )
+
+
+# ---------------------------------------------------------------- visibility
+
+
+def viewer_is_advisor() -> bool:
+    """Whether the caller is the advisor role.
+
+    Read from the ambient principal the security middleware installed, so a
+    handler does not have to thread a role it never otherwise needs. `None` --
+    no principal -- is not an advisor, because every route that consults this
+    has already been authenticated; an unauthenticated caller never reaches one.
+    """
+    from ramos.platform.context import current_principal
+    from ramos.platform.types import Role
+
+    who = current_principal()
+    role = getattr(who, "role", None)
+    return role is Role.VIEWER or getattr(role, "value", None) == Role.VIEWER.value
+
+
+def advisor_may_open(conn: Any, model_id: Any) -> bool:
+    """Whether this caller may read this model at all.
+
+    **The one predicate, and it delegates rather than restating the rule.** An
+    advisor may read exactly the models `active_models` offers -- active and
+    not archived -- and everybody above that role is unaffected. Restating
+    `status == ACTIVE AND NOT is_archived` at each route is how one handler
+    comes to disagree with the landing page about which books exist.
+
+    Returns True for every non-advisor, so a portfolio manager keeps drafts,
+    archived models and versions exactly as before. The tenant boundary is not
+    this function's job and never was: row-level security on `portfolio` makes
+    another workspace's model not exist, whatever this returns.
+    """
+    if not viewer_is_advisor():
+        return True
+    return opened_model(conn, model_id) is not None
+
+
+def visible_models(conn: Any) -> list[dict[str, Any]]:
+    """The models this caller may be told exist.
+
+    `active_models` for an advisor, every model for everybody else. The point
+    is the *names*: a screen that lists books to filter by is a screen that
+    discloses which books a workspace holds, and a draft's name is exactly what
+    an advisor must not be shown. Returning the list rather than a predicate
+    means a caller filters once, at the query, instead of drawing chips it then
+    has to remember to hide.
+    """
+    if viewer_is_advisor():
+        return active_models(conn)
+    return portfolio_store.list_portfolios(conn)
+
+
+def visible_ids(conn: Any) -> set[str] | None:
+    """The model ids this caller may be told about, or `None` for no limit.
+
+    `None` rather than "every id" on purpose: a portfolio manager is not
+    restricted, and materialising the whole workspace just to compare against
+    it would make the unrestricted path pay for the restricted one.
+    """
+    if not viewer_is_advisor():
+        return None
+    return {str(m["id"]) for m in active_models(conn)}
+
+
+def restrict_rows(
+    conn: Any, rows: Any, *, key: str = "portfolio_id"
+) -> Any:
+    """Drop rows belonging to a model this caller may not be told about.
+
+    For the AGGREGATE monitoring board and activity feed, which take a single
+    optional `portfolio_id` and otherwise answer for the whole workspace -- so
+    an advisor asking for everything was being handed rules, alerts and events
+    belonging to drafts. Pass 1 closed the named-id path and the filter chips;
+    this is the unfiltered residue it left.
+
+    **The data is restricted, not hidden.** The rows do not reach the response,
+    so there is nothing a reader can recover from the page source, and nothing
+    that depends on CSS or JavaScript having run.
+
+    A row with no id is KEPT: workspace-level activity -- an import, a refresh,
+    a sign-in -- belongs to no model, and dropping it would quietly empty the
+    advisor's feed of everything that is legitimately theirs to see.
+    """
+    allowed = visible_ids(conn)
+    if allowed is None:
+        return rows
+    out = []
+    for row in rows:
+        if _model_refs_allowed(row, allowed, key):
+            out.append(row)
+    return out
+
+
+#: Fields KNOWN by their type to name a portfolio, beyond the row's own.
+#:
+#: A row the advisor may see can still CARRY a reference to one they may not: a
+#: rule on an active model whose `target_portfolio_id` is a draft names that
+#: draft's id. Checking only the row's own `portfolio_id` let that through.
+#:
+#: Deliberately a short list of structured fields, not a scan. There is no text
+#: sanitiser here and there must not be one: `ActivityEvent.detail` and
+#: `summary` are free human-readable text with no reliable structured
+#: relationship to a model, so hunting UUIDs in them would be guesswork that
+#: rewrites history and still misses cases. That residue is reported instead.
+SECONDARY_MODEL_FIELDS = ("target_portfolio_id", "source_portfolio_id")
+
+
+def _no_model(value: Any) -> bool:
+    """Whether a reference field names no model at all.
+
+    `None` and `""` are the same statement -- "this row belongs to no model" --
+    and a row carrying one is a workspace-level row that stays visible. They
+    were not treated alike, so an empty string was dropped while a null was
+    kept, which contradicted this module's own documented rule.
+    """
+    return value is None or (isinstance(value, str) and not value.strip())
+
+
+def _model_refs_allowed(row: Any, allowed: set[str], key: str) -> bool:
+    """Whether every model this row names is one the caller may be told about."""
+    def field(name: str) -> Any:
+        return row.get(name) if isinstance(row, dict) else getattr(row, name, None)
+
+    for name in (key, *SECONDARY_MODEL_FIELDS):
+        value = field(name)
+        if _no_model(value):
+            continue
+        if str(value) not in allowed:
+            return False
+    return True

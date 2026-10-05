@@ -398,7 +398,13 @@ def board(conn: Any, *, portfolio_id: str | None = None) -> dict[str, Any]:
     """
     rules = store.active_rules(conn, portfolio_id=portfolio_id)
     latest = store.latest_evaluations(conn, portfolio_id=portfolio_id)
-    alerts = store.list_alerts(conn, portfolio_id=portfolio_id, limit=25)
+    from ramos.pipeline import advisor as _advisor
+
+    # Into the query, so the 25 are 25 the caller may actually see.
+    _visible = _advisor.visible_ids(conn)
+    alerts = store.list_alerts(
+        conn, portfolio_id=portfolio_id, limit=25, visible_ids=_visible
+    )
     # Per rule, whatever its age — not "whichever of the newest twenty-five
     # happens to belong to this rule". One chatty level-triggered rule used to
     # push a quiet rule's real standing alert out of the shared window, and the
@@ -417,6 +423,16 @@ def board(conn: Any, *, portfolio_id: str | None = None) -> dict[str, Any]:
                 "state": _state(rule, last),
             }
         )
+    # **The aggregate is restricted here, not at the two call sites.** With no
+    # `portfolio_id` this answers for the whole workspace, so an advisor was
+    # handed rules and alerts belonging to drafts -- the residue Pass 1 left
+    # after closing the named-id path and the filter chips. One filter, at the
+    # one function both the HTML board and `GET /api/monitoring` return from.
+    # `alerts` were restricted in the query above. `rows` are rules, which come
+    # from a different query and still carry secondary model references, so the
+    # row-level pass stays for them.
+    rows = _advisor.restrict_rows(conn, rows)
+    alerts = _advisor.restrict_rows(conn, alerts)
     return sanitize({"rules": rows, "alerts": alerts})
 
 

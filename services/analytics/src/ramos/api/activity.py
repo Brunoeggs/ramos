@@ -25,6 +25,7 @@ from ramos.api import workspace
 from ramos.api.design import esc, icon
 from ramos.db import deliverables as store
 from ramos.db import portfolios as portfolio_store
+from ramos.pipeline import advisor as advisor_pipeline
 from ramos.db.engine import DatabaseNotConfigured, session
 from ramos.deliverables.types import ActivityEvent, ActivityKind
 
@@ -84,13 +85,18 @@ def activity_screen(portfolio: str = "", kind: str = "") -> str:
     try:
         with session() as conn:
             user_id = portfolio_store.current_user_id(conn)
-            portfolios = portfolio_store.list_portfolios(conn)
-            events = store.list_activity(
+            # Same rule as the monitoring board: an advisor sees the names
+            # of active models only.
+            portfolios = advisor_pipeline.visible_models(conn)
+            if portfolio and not advisor_pipeline.advisor_may_open(conn, portfolio):
+                portfolio = ""
+            events = advisor_pipeline.restrict_rows(conn, store.list_activity(
                 conn,
                 portfolio_id=portfolio or None,
                 kinds=kinds,
                 limit=200,
-            )
+                visible_ids=advisor_pipeline.visible_ids(conn),
+            ))
     except DatabaseNotConfigured as exc:
         return d.database_down(str(exc), title="Activity", section_key=SECTION)
 

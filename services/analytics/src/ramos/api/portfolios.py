@@ -31,6 +31,7 @@ from ramos.pipeline.comparison import (
     comparison_payload,
 )
 from ramos.pipeline.onboard import onboard_missing
+from ramos.pipeline import advisor
 from ramos.pipeline.portfolio import resolve_draft, view_payload
 from ramos.portfolio import (
     ConstructionMode,
@@ -200,6 +201,11 @@ def search(q: str = Query(..., min_length=1), limit: int = Query(12, ge=1, le=50
 def list_all(include_archived: bool = False) -> list[dict]:
     with _conn() as conn:
         user_id = store.current_user_id(conn)
+        # An advisor gets the same set the model-sheet landing page offers:
+        # active and not archived. `?include_archived=true` names a set that
+        # was never read for them, rather than being honoured and then hidden.
+        if advisor.viewer_is_advisor():
+            return advisor.active_models(conn)
         return store.list_portfolios(conn, include_archived=include_archived)
 
 
@@ -211,6 +217,11 @@ def get_one(portfolio_id: str, version: int | None = None) -> dict[str, Any]:
     because a holdings table needs all four to render a single row correctly.
     """
     with _conn() as conn:
+        if not advisor.advisor_may_open(conn, portfolio_id):
+            # The same 404 a missing model gets. "Not yours", "does not exist"
+            # and "not active" are one answer, or the API is an oracle for
+            # which drafts a workspace holds.
+            raise HTTPException(404, "no such portfolio")
         record = store.get_portfolio(conn, portfolio_id, version_no=version)
         if record is None:
             raise HTTPException(404, "no such portfolio")
@@ -563,6 +574,8 @@ def submit_questionnaire(body: dict[str, str]) -> dict[str, Any]:
 @router.get("/portfolios/{portfolio_id}/versions")
 def versions(portfolio_id: str) -> list[dict]:
     with _conn() as conn:
+        if not advisor.advisor_may_open(conn, portfolio_id):
+            raise HTTPException(404, "no such portfolio")
         if store.get_portfolio(conn, portfolio_id) is None:
             raise HTTPException(404, "no such portfolio")
         return store.list_versions(conn, portfolio_id)
@@ -1132,11 +1145,29 @@ def generate_report(
         return {"report_id": report_id, **model.as_dict()}
 
 
+def _advisor_may_filter_by(conn: Any, portfolio: str) -> None:
+    """Refuse an advisor naming a model they may not see.
+
+    These three routes take a portfolio id as a *filter*, which makes them a
+    read of that model by another name: `?portfolio=<draftId>` returns that
+    draft's rules, alerts and activity. The same 404 the detail route gives.
+
+    An unfiltered call is NOT gated here and is a known, narrower residue: the
+    workspace-wide board and activity list can still carry rows belonging to a
+    draft. Closing that needs a status filter inside `pipeline.monitoring` and
+    `db.deliverables`, which is past this pass's scope and is reported rather
+    than half-done.
+    """
+    if portfolio and not advisor.advisor_may_open(conn, portfolio):
+        raise HTTPException(404, "no such portfolio")
+
+
 @router.get("/monitoring")
 def monitoring_board(portfolio: str = "") -> dict[str, Any]:
     from ramos.pipeline import monitoring as pipeline
 
     with _conn() as conn:
+        _advisor_may_filter_by(conn, portfolio)
         return pipeline.board(conn, portfolio_id=portfolio or None)
 
 
@@ -1159,8 +1190,17 @@ def list_alerts(portfolio: str = "", limit: int = 50) -> list[dict[str, Any]]:
     from ramos.db import deliverables as deliverable_store
 
     with _conn() as conn:
-        return deliverable_store.list_alerts(
-            conn, portfolio_id=portfolio or None, limit=max(1, min(limit, 200))
+        _advisor_may_filter_by(conn, portfolio)
+        # Unfiltered, this answers for the whole workspace. Same restriction the
+        # monitoring board applies, at the one place this route returns from.
+        return advisor.restrict_rows(
+            conn,
+            deliverable_store.list_alerts(
+                conn,
+                portfolio_id=portfolio or None,
+                limit=max(1, min(limit, 200)),
+                visible_ids=advisor.visible_ids(conn),
+            ),
         )
 
 
@@ -1169,10 +1209,17 @@ def list_activity(portfolio: str = "", limit: int = 100) -> list[dict[str, Any]]
     from ramos.db import deliverables as deliverable_store
 
     with _conn() as conn:
+        _advisor_may_filter_by(conn, portfolio)
         return [
             e.as_dict()
-            for e in deliverable_store.list_activity(
-                conn, portfolio_id=portfolio or None, limit=max(1, min(limit, 500))
+            for e in advisor.restrict_rows(
+                conn,
+                deliverable_store.list_activity(
+                    conn,
+                    portfolio_id=portfolio or None,
+                    limit=max(1, min(limit, 500)),
+                    visible_ids=advisor.visible_ids(conn),
+                ),
             )
         ]
 

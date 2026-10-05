@@ -4791,3 +4791,17 @@ h3.sub {
   .br-bar { forced-color-adjust: none; }
   .br-swatch { forced-color-adjust: none; }
 }
+
+/* Advisor presentation: the firm's disclosure, the methodology notes and the
+   marker on a pay date that has gone by. Subordinate to the figures -- quiet
+   enough not to compete with the sheet, readable enough to be a disclosure. */
+.sheet-disclosure { margin-top: var(--s-5); }
+.sheet-disclosure-h { font-size: 0.8125rem; letter-spacing: 0.02em;
+  text-transform: uppercase; color: var(--ink-2); margin: 0 0 var(--s-2); }
+.sheet-disclosure-b { font-size: 0.75rem; line-height: 1.55; color: var(--ink-2);
+  max-width: 80ch; margin: 0; }
+.sheet-disclosure-v { font-size: 0.6875rem; color: var(--ink-3);
+  margin: var(--s-2) 0 0; }
+.sheet-method { font-size: 0.75rem; line-height: 1.5; color: var(--ink-2);
+  max-width: 76ch; margin: var(--s-2) 0 0; }
+.sheet-past { font-size: 0.6875rem; color: var(--ink-3); white-space: nowrap; }

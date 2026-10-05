@@ -32,6 +32,7 @@ from ramos.api import workspace
 from ramos.api.design import esc
 from ramos.db import deliverables as store
 from ramos.db import portfolios as portfolio_store
+from ramos.pipeline import advisor as advisor_pipeline
 from ramos.db.engine import DatabaseNotConfigured, session
 from ramos.deliverables import format as fmt
 from ramos.deliverables.types import (
@@ -55,8 +56,13 @@ def monitoring_screen(portfolio: str = "", error: str = "", ran: str = "") -> st
     try:
         with session() as conn:
             user_id = portfolio_store.current_user_id(conn)
-            portfolios = portfolio_store.list_portfolios(conn)
+            # An advisor is told about active models only -- otherwise the
+            # filter chips disclose every draft name in the workspace, and
+            # `?portfolio=<draftId>` reads that draft's rules and alerts.
+            portfolios = advisor_pipeline.visible_models(conn)
             chosen = _chosen(portfolios, portfolio)
+            if chosen and not advisor_pipeline.advisor_may_open(conn, chosen):
+                chosen = ""
             board = pipeline.board(conn, portfolio_id=chosen or None)
     except DatabaseNotConfigured as exc:
         return d.database_down(str(exc), title="Monitoring", section_key=SECTION)

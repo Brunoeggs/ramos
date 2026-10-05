@@ -218,7 +218,13 @@ class Permission(str, Enum):
 _VIEWER: frozenset[Permission] = frozenset(
     {
         Permission.PORTFOLIO_READ,
-        Permission.REPORT_READ,
+        # REPORT_READ moved to `_MEMBER` below. Reports are unfinished and are
+        # not the compliance-approved client deliverable, so an advisor -- the
+        # role that sits with a client -- must not reach one until that format
+        # is settled. Moved DOWN rather than deleted, because the roles nest by
+        # construction and a permission removed here vanishes from every role
+        # above it. Temporary, and the reason is a product decision rather than
+        # anything about the report engine, which is untouched.
         Permission.MONITORING_READ,
         Permission.WORKBOOK_EXPORT,
         # The stateless risk-profile questionnaire. An advisor sitting with a
@@ -238,6 +244,9 @@ _VIEWER: frozenset[Permission] = frozenset(
 #: Notably absent is anything to do with people or credentials.
 _MEMBER: frozenset[Permission] = _VIEWER | frozenset(
     {
+        # Re-granted one tier up, so a manager, an admin and an owner keep every
+        # report capability they had. Only the advisor loses it.
+        Permission.REPORT_READ,
         # Both of these were reachable by every role before the advisor split
         # and still are for everybody from a member up. They are named here
         # rather than in `_VIEWER` because a manager holds them and an advisor

@@ -89,10 +89,20 @@ def fund_detail(
     hold this ticker, and a ticker that names no security. One answer for all
     three, deliberately -- see the module docstring.
 
+    "Cannot see" now includes an advisor reaching a draft or an archived model.
+    The gate is here rather than in the two routes above it, because this
+    function is the single chokepoint both the HTML drill-down and the JSON
+    sibling pass through, and a rule written twice is a rule that drifts.
+
     A fund with no stored composition still returns a payload. "Ramos has no
     holdings for this fund" is an answer the screen has to be able to give, and
     returning `None` for it would render identically to a refusal.
     """
+    from ramos.pipeline import advisor as _advisor
+
+    if not _advisor.advisor_may_open(conn, portfolio_id):
+        return None
+
     ticker = (ticker or "").strip().upper()
     if not ticker or not _holds(conn, portfolio_id, ticker):
         return None

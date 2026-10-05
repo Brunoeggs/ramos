@@ -70,6 +70,8 @@ exists to avoid.
 
 from __future__ import annotations
 
+from datetime import date
+
 import logging
 from typing import Any
 from urllib.parse import quote
@@ -84,6 +86,7 @@ from ramos.api import design as d
 from ramos.api import funds as funds_ui
 from ramos.api.design import esc
 from ramos.db.engine import DatabaseNotConfigured, session
+from ramos.advisor import disclosure
 from ramos.pipeline import advisor as advisor_pipeline
 from ramos.platform.types import Role
 
@@ -275,7 +278,22 @@ def _cell(row: modelsheet.Row, spec: modelsheet.ColumnSpec, model_id: str) -> st
     if spec.kind is modelsheet.Kind.QUANTITY:
         return d.decimal(value)
     if spec.kind is modelsheet.Kind.DATE:
-        return d.day(value)
+        # **A date that has gone by must not read as a schedule.** The master
+        # holds `DVD_PAY_DT`, the most recently DECLARED pay date, which is
+        # routinely in the past -- measured on the firm's own workbook, eight of
+        # twenty-one were. Under a heading that says "Next Pay Date" an advisor
+        # sitting with a client reads that as the next payment.
+        #
+        # The value is reproduced exactly, which is the existing rule and the
+        # reason the old date filter was deleted: a valid historical date is
+        # data. Only a word is added beside it, and only when the date is
+        # genuinely past.
+        shown = d.day(value)
+        if isinstance(value, date) and value < date.today():
+            shown += (
+                ' <span class="sheet-past">last declared</span>'
+            )
+        return shown
     # Unreachable: `Kind` is closed and every member is handled above. Escaped
     # rather than raised, because one unhandled kind must not cost the table.
     return esc(value)
@@ -638,12 +656,26 @@ def _summary(sheet: advisor_pipeline.Sheet) -> str:
         f' data-default-fee="{esc(repr(float(modelsheet.TEMPLATE_ADVISOR_FEE)))}"'
         f' data-max-fee="{esc(repr(float(modelsheet.MAX_ADVISOR_FEE)))}"'
     )
+    # **Two notes, each beside the figures it describes.** Short on purpose --
+    # the long paragraph is the firm's own disclosure at the foot of the page,
+    # and a client-facing sheet that answers every figure with prose stops
+    # being a sheet. Neither note changes a number; both state what the
+    # arithmetic above already does. `disclosure.py` holds the wording so the
+    # claims and the methodology cannot drift apart in two files.
+    notes = (
+        '<p class="sheet-method">'
+        f"{esc(disclosure.PERFORMANCE_METHODOLOGY_NOTE)}</p>"
+        '<p class="sheet-method">'
+        f"{esc(disclosure.INCOME_METHODOLOGY_NOTE)}</p>"
+    )
     return (
         '<form class="sheet-scenario" method="get" '
         f'action="/models/{esc(sheet.model_id)}" data-scenario{fallback}>'
         + d.figures(cells)
         + '<button type="submit" class="btn sm sheet-scenario-go">Recalculate'
-        "</button></form>"
+        "</button>"
+        + notes
+        + "</form>"
     )
 
 
@@ -765,8 +797,16 @@ def _provenance(p: advisor_pipeline.Provenance) -> str:
             "The master Bloomberg workbook has never been imported into this "
             "workspace."
         )
+    # **The label names the event this timestamp actually records.** It is the
+    # moment Ramos imported (or activated) the master workbook, not the moment
+    # Bloomberg recomputed it -- those differ by however long the file sat on
+    # the workstation between Refresh All and the upload. The true vendor
+    # refresh time is not on this path and reaching it is a schema question,
+    # so the honest move is to name what is held rather than to imply what is
+    # not. See the Pass 2 report: the real refresh timestamp is a follow-up.
     lines.append(
-        f'<span class="sheet-prov-k">Bloomberg reference data</span> {reference}'
+        '<span class="sheet-prov-k">Bloomberg data imported into Ramos</span> '
+        f"{reference}"
     )
     if p.uncovered:
         shown = ", ".join(esc(t) for t in p.uncovered[:8])
@@ -933,7 +973,12 @@ def model_page(
         actions=_controls(sheet),
     )
     return d.page(
-        head + _provenance(sheet.provenance) + notices + _summary(sheet) + _table(sheet),
+        head
+        + _provenance(sheet.provenance)
+        + notices
+        + _summary(sheet)
+        + _table(sheet)
+        + _disclosure(),
         title=f"{sheet.model_name} - Model",
         section="models",
         crumb=d.crumbs([("Models", "/models")], sheet.model_name),
@@ -941,6 +986,37 @@ def model_page(
         # the CSP admits `'self'` plus one hashed inline script, the theme
         # bootstrap, and a second would need its own hash in `api/security.py`.
         scripts=("js/advisor.js",),
+    )
+
+
+def _disclosure() -> str:
+    """The firm's own Important Disclosures paragraph, on the screen.
+
+    Until now it reached a client only if the advisor downloaded the workbook,
+    which made the disclosure a property of the file rather than of the
+    presentation. The screen is a presentation too, and this is the same
+    paragraph -- `advisor.disclosure` holds it verbatim from the workbook's own
+    C33 so the two cannot drift.
+
+    Plain markup on purpose: not a modal, not dismissible, not a tooltip, and
+    not inside a `<details>`. A disclosure a reader can close is one that is
+    absent for every reader who closed it. It sits last, after the figures it
+    qualifies, which is where the workbook puts it too.
+
+    The version strings are stamped beside it so a reader can say which wording
+    and which presentation logic they were shown. They identify the SOFTWARE and
+    record nothing about any client, any session or anything that was displayed.
+    """
+    return (
+        '<section class="section sheet-disclosure" aria-labelledby="disc-h">'
+        f'<h2 id="disc-h" class="sheet-disclosure-h">'
+        f"{esc(disclosure.ADVISER_DISCLOSURE_HEADING)}</h2>"
+        f'<p class="sheet-disclosure-b">'
+        f"{esc(disclosure.ADVISER_PRESENTATION_DISCLOSURE)}</p>"
+        '<p class="sheet-disclosure-v">'
+        f"Presentation {esc(disclosure.ADVISER_PRESENTATION_VERSION)}"
+        f" &middot; disclosure {esc(disclosure.ADVISER_DISCLOSURE_VERSION)}</p>"
+        "</section>"
     )
 
 

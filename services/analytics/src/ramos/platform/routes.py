@@ -126,10 +126,12 @@ ACCESS: Mapping[tuple[str, str], RouteAccess] = MappingProxyType(
             "/api/health/detail, because an anonymous caller learning which "
             "build is running is reconnaissance (§53)."
         ),
-        ("GET", "/api/health/detail"): _auth(
-            "The operator's view of the same probe: engine version, database "
-            "verdict, whether a vendor key is configured, conventions."
-        ),
+        # The operator's view of the probe: engine version, database verdict,
+        # whether a vendor key is configured, conventions. Every one of those is
+        # system information an advisor has no use for, and `_auth()` admitted
+        # them. The anonymous `/api/health` is unchanged and still answers
+        # `{"status": "ok"}` and nothing else.
+        ("GET", "/api/health/detail"): _perm(P.ANALYTICS_READ),
         # ------------------------------------------------------------- the shell
         ("GET", "/"): _perm(
             P.PORTFOLIO_READ,
@@ -137,7 +139,11 @@ ACCESS: Mapping[tuple[str, str], RouteAccess] = MappingProxyType(
                  "public — a redirect is a response, and an anonymous caller must "
                  "meet /login here rather than be bounced and refused one hop later.",
         ),
-        ("GET", "/settings"): _auth(),
+        # Renders the database host and name and the market-data key's
+        # metadata. An advisor needs none of it for the model sheet, and
+        # `_auth()` admitted every signed-in caller. Their own account
+        # controls live at /account/* and are untouched.
+        ("GET", "/settings"): _perm(P.ANALYTICS_READ),
         # ------------------------------------------------------------ Phase 9 IA
         #
         # The four top-level destinations and the platform hub. Each carries the
@@ -161,8 +167,11 @@ ACCESS: Mapping[tuple[str, str], RouteAccess] = MappingProxyType(
             note="The Phase 0-8 dashboard, moved. Counts tenant portfolios, so it "
                  "keeps the permission it had at /.",
         ),
-        ("GET", "/architecture"): _auth("Internal design document — not anonymous."),
-        ("GET", "/uw-api-findings.md"): _auth("Internal vendor research."),
+        # Internal design document, and it describes the superseded 1-99 risk
+        # workflow as current -- which an advisor must not read as the method
+        # behind the 8-32 figure they are shown.
+        ("GET", "/architecture"): _perm(P.ANALYTICS_READ),
+        ("GET", "/uw-api-findings.md"): _perm(P.ANALYTICS_READ),
         ("GET", "/docs"): _auth("OpenAPI explorer. Off entirely unless enabled."),
         ("GET", "/docs/oauth2-redirect"): _auth(),
         ("GET", "/redoc"): _auth(),

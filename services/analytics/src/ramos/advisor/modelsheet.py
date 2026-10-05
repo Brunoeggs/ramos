@@ -366,7 +366,10 @@ COLUMNS: tuple[ColumnSpec, ...] = (
         _NO_BLOOMBERG,
     ),
     ColumnSpec(
-        "Annual Yield",
+        # The figure is trailing distributions over roughly 365 days divided by
+        # the latest close. "Annual Yield" alone reads as a forward rate, which
+        # is the one thing it is not. The calculation is untouched.
+        "Annual Yield (Trailing 12M)",
         "annual_yield",
         Group.DISTRIBUTION,
         Kind.PERCENT,

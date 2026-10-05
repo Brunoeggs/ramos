@@ -48,7 +48,7 @@ CONTRACT = [
     "Market Value",
     "Total Shares",
     "Next Pay Date",
-    "Annual Yield",
+    "Annual Yield (Trailing 12M)",
     "Dividend Per Share",
     "Dividend Frequency",
     "Projected Annual Income",
@@ -660,7 +660,7 @@ def test_the_two_freshness_claims_are_named_separately():
         )
     )
     assert "Market data" in markup
-    assert "Bloomberg reference data" in markup
+    assert "Bloomberg data imported into Ramos" in markup
 
 
 def test_a_workspace_that_never_imported_the_master_is_told_so():
@@ -888,11 +888,18 @@ def test_nothing_on_this_path_reads_a_workbook_file_or_calls_a_vendor():
             "_xll",
             "read_bytes",
             "read_text",
-            "open(",
         ):
             assert forbidden not in code, (
                 f"{module.__name__} reaches {forbidden!r} in executable source"
             )
+        # `open(` needs a WORD BOUNDARY, not a substring. As a substring it
+        # matches any identifier ending in "open" -- it fired on
+        # `advisor_may_open(`, which opens no file and is the visibility
+        # predicate. A matcher that reports a function name as a filesystem
+        # call is a matcher nobody will trust the next time it fires.
+        assert not re.search(r"\bopen\(", code), (
+            f"{module.__name__} calls open() in executable source"
+        )
 
     # `.xlsx` is checked only where it cannot legitimately appear. `api/` owns
     # the Download Excel control, whose form action IS `/export.xlsx` -- a

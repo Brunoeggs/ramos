@@ -623,8 +623,28 @@ def standing_alerts(conn: Any, *, portfolio_id: str | None = None) -> dict[str, 
 
 
 def list_alerts(
-    conn: Any, *, portfolio_id: str | None = None, limit: int = 50
+    conn: Any,
+    *,
+    portfolio_id: str | None = None,
+    limit: int = 50,
+    visible_ids: Sequence[str] | None = None,
 ) -> list[dict[str, Any]]:
+    """`visible_ids` restricts the rows BEFORE `LIMIT`, which is the point of it.
+
+    Filtering the returned page in Python is a confidentiality fix and a
+    completeness bug: asking for fifty rows, getting fifty of which forty-five
+    belong to models the caller may not see, and handing back five -- while
+    older eligible rows sit unread. The predicate belongs in the WHERE clause so
+    the limit counts rows the caller may actually have.
+
+    `None` means no restriction, which is every role above the advisor. A row
+    with no portfolio is kept: workspace-level events belong to no model, and
+    the ids list is about which MODELS may be named, not about hiding the
+    workspace from its own members.
+
+    The ids are passed in rather than resolved here because `db/` may not import
+    `pipeline/` -- the caller already holds them.
+    """
     rows = conn.execute(
         """
         SELECT a.id, a.rule_key, a.rule_version, a.metric, a.transition, a.value,
@@ -635,10 +655,16 @@ def list_alerts(
         LEFT JOIN portfolio p ON p.id = a.portfolio_id
         LEFT JOIN alert_rule r ON r.id = a.rule_id
         WHERE (%s::uuid IS NULL OR a.portfolio_id = %s)
+          AND (%s::uuid[] IS NULL
+               OR a.portfolio_id IS NULL
+               OR a.portfolio_id = ANY(%s))
         ORDER BY a.created_at DESC, a.id DESC
         LIMIT %s
         """,
-        (portfolio_id, portfolio_id, limit),
+        (portfolio_id, portfolio_id,
+         list(visible_ids) if visible_ids is not None else None,
+         list(visible_ids) if visible_ids is not None else None,
+         limit),
     ).fetchall()
     return [
         {
@@ -692,8 +718,9 @@ def record_activity(conn: Any, event: ActivityEvent, *, user_id: str | None = No
 
 def list_activity(
     conn: Any, *, portfolio_id: str | None = None, kinds: Sequence[str] | None = None,
-    limit: int = 100
+    limit: int = 100, visible_ids: Sequence[str] | None = None
 ) -> list[ActivityEvent]:
+    """`visible_ids` restricts BEFORE `LIMIT` -- see `list_alerts` for why."""
     rows = conn.execute(
         """
         SELECT e.id, e.kind, e.summary, e.portfolio_id, p.name, e.ref_type,
@@ -702,11 +729,17 @@ def list_activity(
         LEFT JOIN portfolio p ON p.id = e.portfolio_id
         WHERE (%s::uuid IS NULL OR e.portfolio_id = %s)
           AND (%s::text[] IS NULL OR e.kind = ANY(%s))
+          AND (%s::uuid[] IS NULL
+               OR e.portfolio_id IS NULL
+               OR e.portfolio_id = ANY(%s))
         ORDER BY e.occurred_at DESC, e.id DESC
         LIMIT %s
         """,
         (portfolio_id, portfolio_id, list(kinds) if kinds else None,
-         list(kinds) if kinds else None, limit),
+         list(kinds) if kinds else None,
+         list(visible_ids) if visible_ids is not None else None,
+         list(visible_ids) if visible_ids is not None else None,
+         limit),
     ).fetchall()
     out = []
     for r in rows:

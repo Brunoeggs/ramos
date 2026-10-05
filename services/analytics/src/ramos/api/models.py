@@ -1450,10 +1450,17 @@ def export_model(model_id: UUID, request: Request) -> Response:
     """
     principal = require_principal(request)
 
+    from ramos.pipeline import advisor as advisor_pipeline
     from ramos.pipeline import export as export_pipeline
 
     try:
         with session() as conn:
+            # An advisor may download exactly the models their own landing page
+            # offers. `_load` resolves any model in the workspace, drafts and
+            # archived ones included, so without this the export was the one
+            # advisor-reachable route that could read a book the UI never showed.
+            if not advisor_pipeline.advisor_may_open(conn, str(model_id)):
+                raise HTTPException(404, f"no such {NOUN}")
             if _load(conn, str(model_id)) is None:
                 raise HTTPException(404, f"no such {NOUN}")
             result = export_pipeline.export(
