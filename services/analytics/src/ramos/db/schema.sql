@@ -337,12 +337,27 @@ CREATE TABLE position (
     CONSTRAINT pos_has_size CHECK (target_weight IS NOT NULL OR quantity IS NOT NULL)
 );
 
+-- `amount_unit` says what `amount` IS. A share-quantity book states its cash as a
+-- currency amount; a weight model states it as a fraction of the book, because a
+-- model has no net asset value to express dollars against. The two are not separable
+-- by inspection -- 0.10 is a plausible 10% and a plausible ten cents -- and the unit
+-- cannot be derived from `construction_mode`, which lives on `portfolio` and governs
+-- every version at once. So it is stored beside the amount and read back verbatim.
+--
+-- NO DEFAULT, deliberately, and this matches the post-019 steady state rather than
+-- 019's intermediate one. Migration 019 adds the column WITH a `'currency'` default
+-- purely so the DDL backfills existing rows without an UPDATE that FORCE row-level
+-- security would silently scope to one tenant, and then drops it. A default here
+-- would be a silent fallback: an INSERT that forgets the unit should fail rather
+-- than quietly claim dollars, which is the entire point of having the column.
 CREATE TABLE cash_position (
     portfolio_version_id uuid NOT NULL REFERENCES portfolio_version(id) ON DELETE CASCADE,
     currency             char(3) NOT NULL DEFAULT 'USD',
     amount               numeric(28,8) NOT NULL DEFAULT 0,
+    amount_unit          text NOT NULL,
     yield_assumption     numeric(10,6),
-    PRIMARY KEY (portfolio_version_id, currency)
+    PRIMARY KEY (portfolio_version_id, currency),
+    CONSTRAINT cp_amount_unit CHECK (amount_unit IN ('weight', 'currency'))
 );
 
 CREATE TABLE transaction (
