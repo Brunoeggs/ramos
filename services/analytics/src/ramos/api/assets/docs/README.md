@@ -21,34 +21,76 @@ workbook text, which is the same string the advisor model sheet and the client
 Excel workbook carry. One copy, so it cannot be updated in one place and not
 the other.
 
-## The user manual is still blocked — the redaction did not remove anything
+## The user manual is still blocked. Two reasons, and all 15 images are now read
 
-A black-square redaction was applied and **the secret survived it**. Verified by
-extracting the embedded image stream from the redacted file: image 2 of 15 still
-contains the full MFA enrolment screenshot — a scannable TOTP QR code, the setup
-key in plaintext beneath it, and the account address.
+**Every embedded image has been inspected** — the eleven Flate-encoded bitmaps
+were decoded by inflating them, undoing the PNG row predictors and wrapping the
+samples in a PNG header, using the standard library alone. No Pillow, no
+PyMuPDF, no poppler, and nothing added to the application's dependencies. The
+review is complete; there is no longer an "uninspected" set.
 
-This is the expected failure mode and the reason this section exists. A shape
-drawn over a picture in Word is a *separate drawing operator*. It changes what
-the page looks like and does not touch the bitmap underneath, so anything that
-reads the image rather than rendering the page — `pdfimages`, any PDF library,
-a browser's own extraction, this repository's twenty-line extractor — recovers
-the original untouched.
+| Image | Content | Verdict |
+|---|---|---|
+| 1 | Sign-in page, empty fields | clean |
+| **2** | **MFA enrolment: QR code, setup key, account address** | **BLOCKER** |
+| 3, 9 | Models list | clean |
+| 4, 5, 6 | Model sheet, summary, holdings table | clean |
+| 7 | Fund drill-down | clean |
+| 8 | Risk questionnaire, nothing answered | clean |
+| 10 | Empty portfolio builder | clean |
+| 11 | Analytics screen | clean |
+| 12 | Scenarios screen | clean |
+| 13 | Strategies optimiser | clean |
+| **14** | **People admin: staff directory** | **see below** |
+| 15 | Master enrichment admin | minor — a server file path |
 
-Before a manual is placed here:
+Nothing resembling a client's personal information, an API key, an access token
+or a recovery code appears in any of the fifteen. The portfolio figures are the
+firm's own models.
 
-1. **Reset the affected account's MFA.** That secret has been in two circulated
-   drafts; treat it as compromised regardless of what ships.
-2. **Replace the screenshot at the source** — retake it on a throwaway
-   enrolment, or delete the picture in Word and insert a clean one. Do not
-   cover, box, highlight or crop the existing one: Word's crop is also
-   non-destructive and leaves the full bitmap embedded.
-3. **Re-verify after export**, by extracting the images from the finished PDF
-   rather than by looking at the page.
-4. **Review the other screenshots.** Only 4 of the 15 images have been
-   machine-read here (the JPEG-encoded ones); the other 11 are Flate-encoded
-   bitmaps that were not inspected. The review is incomplete, not clean.
-5. Clear the draft marking on its Document Control page, or keep it knowingly.
+### Blocker 1 — the MFA screenshot, and what is actually unresolved
+
+The black-square redaction did **not** remove anything. Verified by extracting
+the image stream from the redacted file: image 2 still contains the complete
+enrolment screenshot. A shape drawn over a picture in Word is a separate
+drawing operator — it changes what the page looks like and never touches the
+bitmap, so anything reading the image rather than rendering the page recovers
+the original.
+
+The account is said to be a temporary test account. **That has not been
+verified and cannot be verified from here.** The screenshot is of
+`rcgplatform.com`, the production instance; this workstation reaches only the
+local development database, where the address does not appear — which proves
+nothing about production. Image 14 shows a People screen that does not list it
+either, but that list is scrollable and only about nine of roughly fifteen
+accounts are visible, so it is not evidence of absence.
+
+Someone with production access must answer one question: **can that account
+still authenticate?** If it is disabled or deleted, the exposed secret is inert
+and this stops being a credential blocker — the screenshot is useful
+instructional material and need not be replaced. If it can still authenticate,
+an administrator must disable it or re-enrol its MFA first.
+
+Until that is answered, the blocker stands.
+
+### Blocker 2 — the staff directory
+
+Image 14 is the People administration screen: real names, email addresses,
+roles, two-factor status and last-sign-in times for the workspace's members,
+including several accounts whose MFA reads `Setup required`.
+
+This is a judgement call rather than an absolute, and it belongs to whoever
+owns the document. The manual's audience is internal staff, who could open that
+screen themselves — but a directory of who has not yet enrolled MFA is a
+targeting aid, it travels wherever the PDF travels, and the intended audience
+includes "approved internal reviewers" who may be external to the firm.
+
+### Approval status
+
+Separately from both: the manual is marked `Draft` on its own Document Control
+page. Technical clearance and business or compliance approval are different
+things, and this file records only the first. Nothing here changes the
+document's status.
 
 `user_manual_published()` is a fact about the build: the route answers 404 with
 an explanatory page until a file with the exact name above is present.
