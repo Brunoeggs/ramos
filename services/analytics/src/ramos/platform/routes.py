@@ -143,6 +143,19 @@ ACCESS: Mapping[tuple[str, str], RouteAccess] = MappingProxyType(
         # metadata. An advisor needs none of it for the model sheet, and
         # `_auth()` admitted every signed-in caller. Their own account
         # controls live at /account/* and are untouched.
+        # Documentation. `_auth()` and not a permission: both documents are
+        # for every signed-in Ramos role -- an advisor is exactly who the manual
+        # and the disclosure are written for -- and neither discloses anything
+        # about a model, a client or the platform's internals. Anonymous is
+        # still refused, which is the control; the rail row is not.
+        ("GET", "/docs/user-manual"): _auth(
+            "The staff user manual. Internal, so authenticated, but not "
+            "role-restricted: every role it describes may read it."
+        ),
+        ("GET", "/docs/disclosures"): _auth(
+            "The firm's own Important Disclosures text, the same string the "
+            "advisor model sheet and the Excel workbook carry."
+        ),
         ("GET", "/settings"): _perm(P.ANALYTICS_READ),
         # ------------------------------------------------------------ Phase 9 IA
         #

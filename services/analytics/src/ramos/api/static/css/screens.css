@@ -4805,3 +4805,8 @@ h3.sub {
 .sheet-method { font-size: 0.75rem; line-height: 1.5; color: var(--ink-2);
   max-width: 76ch; margin: var(--s-2) 0 0; }
 .sheet-past { font-size: 0.6875rem; color: var(--ink-3); white-space: nowrap; }
+
+/* The read-only Important Disclosures page. */
+.doc-page { max-width: 80ch; }
+.doc-body { font-size: 0.875rem; line-height: 1.7; color: var(--ink-1); margin: 0; }
+.doc-meta { font-size: 0.75rem; color: var(--ink-3); margin: var(--s-4) 0 0; }

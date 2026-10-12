@@ -1667,6 +1667,7 @@ def _rail(active: str) -> str:
   </div>
   <nav class="rail-body" aria-label="Sections">{_nav_html(active)}</nav>
   {_workspace_html()}
+  {_docs_html()}
   <div class="rail-foot">
     <button type="button" class="btn ghost rail-toggle" aria-expanded="true"
             aria-controls="rail" title="Collapse the sidebar">
@@ -1675,6 +1676,18 @@ def _rail(active: str) -> str:
   </div>
 </aside>
 """
+
+
+def _docs_html() -> str:
+    """The Documentation block, imported late to keep the module graph acyclic.
+
+    `api.documentation` renders its pages through `design.page`, so a top-level
+    import here would close a cycle. Every other optional rail block in this
+    file is reached the same way.
+    """
+    from ramos.api import documentation
+
+    return documentation.rail_html()
 
 
 def account_chip() -> str:

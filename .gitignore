@@ -116,3 +116,12 @@ deploy/aws/*.secret*
 # and an operator's row-count capture. Both are working notes, not source.
 /ramos.service.candidate
 /ramos-source-row-counts-*.txt
+
+# Source documents staged for review at the repo root. Never committed:
+# `Ramos_Dashboard_User_Manual.pdf` is a draft that exposes a live MFA secret,
+# and `ramos-important-disclosures.pdf` is the confidential Compliance Review
+# Memorandum under a filename that reads like an approved disclosure. Approved
+# documents belong in services/analytics/src/ramos/api/assets/docs/ instead.
+/Ramos_Dashboard_User_Manual.pdf
+/ramos-important-disclosures.pdf
+/*.docx

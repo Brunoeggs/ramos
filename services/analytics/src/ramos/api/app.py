@@ -87,6 +87,7 @@ from ramos.api.views import router as portfolio_screens  # noqa: E402
 from ramos.api.auth import router as auth_screens  # noqa: E402
 from ramos.api.admin import router as admin_screens  # noqa: E402
 from ramos.api.agent import router as agent_api  # noqa: E402
+from ramos.api.documentation import router as documentation_screens  # noqa: E402
 from ramos.api.enrichment import router as enrichment_screens  # noqa: E402
 from ramos.api.funds import router as fund_screens  # noqa: E402
 from ramos.api.optimizer import router as optimizer_screen  # noqa: E402
@@ -116,6 +117,7 @@ app.include_router(section_screens)
 app.include_router(auth_screens)
 app.include_router(admin_screens)
 app.include_router(enrichment_screens)
+app.include_router(documentation_screens)
 # The workstation agent. Separate from `/api/v1`, which is read-only by
 # construction -- see the module docstring.
 app.include_router(agent_api)

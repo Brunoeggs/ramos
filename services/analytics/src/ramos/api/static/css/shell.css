@@ -781,3 +781,12 @@
   .topbar .search { flex: 1 1 88px; min-width: 88px; }
   .search kbd { display: none; }
 }
+
+/* Documentation: two persistent rows above the rail footer. Reuses `.nav-item`
+   so typography, spacing, hover and both themes come from the existing rail
+   rather than from a second set of rules. Collapsed-rail label hiding is
+   `.nav-item`'s own behaviour and is inherited unchanged. */
+.rail-docs { margin-top: auto; padding-top: var(--s-3); }
+.rail-docs .doc-link { opacity: 0.78; }
+.rail-docs .doc-link:hover,
+.rail-docs .doc-link:focus-visible { opacity: 1; }
