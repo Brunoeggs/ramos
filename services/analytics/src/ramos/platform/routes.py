@@ -152,6 +152,21 @@ ACCESS: Mapping[tuple[str, str], RouteAccess] = MappingProxyType(
             "The staff user manual. Internal, so authenticated, but not "
             "role-restricted: every role it describes may read it."
         ),
+        # The Compliance Review Memorandum: a CONFIDENTIAL DRAFT, restricted.
+        #
+        # `AUDIT_READ` is the nearest existing permission and is held by ADMIN
+        # and OWNER only. It is deliberately NOT a new role and NOT a migration.
+        # The honest limitation, recorded here because the next person to read
+        # this will ask: Ramos cannot distinguish an external legal or
+        # compliance reviewer from an internal administrator. Giving a reviewer
+        # access means giving them an Admin account, which also carries
+        # `user.manage`, `apikey.manage` and `portfolio.write` -- far more than
+        # reading one PDF. Narrowing that needs a role this release may not add.
+        ("GET", "/docs/compliance-memorandum"): _perm(
+            P.AUDIT_READ,
+            note="Confidential internal compliance review. Not the client-facing "
+                 "Important Disclosures text, and not an approved document.",
+        ),
         ("GET", "/docs/disclosures"): _auth(
             "The firm's own Important Disclosures text, the same string the "
             "advisor model sheet and the Excel workbook carry."

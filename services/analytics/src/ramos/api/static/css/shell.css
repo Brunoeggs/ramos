@@ -790,3 +790,5 @@
 .rail-docs .doc-link { opacity: 0.78; }
 .rail-docs .doc-link:hover,
 .rail-docs .doc-link:focus-visible { opacity: 1; }
+.doc-tag { display: block; font-size: 0.625rem; letter-spacing: 0.04em;
+  text-transform: uppercase; color: var(--ink-3); margin-top: 1px; }

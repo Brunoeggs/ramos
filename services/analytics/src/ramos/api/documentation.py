@@ -43,9 +43,32 @@ DOCS_DIR = Path(__file__).resolve().parent / "assets" / "docs"
 #: The user manual's filename, if and when one is cleared for publication.
 USER_MANUAL_FILE = "ramos-dashboard-user-manual.pdf"
 
+#: The Compliance Review Memorandum. Named for what it IS. It arrived as
+#: `ramos-important-disclosures.pdf`, which reads like an approved disclosure
+#: document and is not one -- its own embedded title is "Ramos Platform
+#: Compliance Review Memorandum". Renaming it here is not tidiness: the filename
+#: travels in `Content-Disposition` and is what a reviewer sees when they save
+#: it, so the misleading name would have outlived this application.
+COMPLIANCE_MEMO_FILE = "ramos-compliance-review-memorandum.pdf"
+
+#: The permission the memorandum is gated on. **Not a new role**, and not an
+#: exact fit -- see `rail_html` and the module README for what this cannot
+#: express. `AUDIT_READ` is the nearest existing permission whose meaning is
+#: "may read the platform's oversight material rather than operate it", and it
+#: is held by ADMIN and OWNER only.
+COMPLIANCE_MEMO_PERMISSION = "audit.read"
+
 
 def user_manual_path() -> Path:
     return DOCS_DIR / USER_MANUAL_FILE
+
+
+def compliance_memo_path() -> Path:
+    return DOCS_DIR / COMPLIANCE_MEMO_FILE
+
+
+def compliance_memo_published() -> bool:
+    return compliance_memo_path().is_file()
 
 
 def user_manual_published() -> bool:
@@ -94,6 +117,25 @@ def user_manual() -> Response:
     if not user_manual_published():
         return _pending()
     return _pdf(user_manual_path(), USER_MANUAL_FILE)
+
+
+@router.get("/docs/compliance-memorandum", response_class=Response)
+def compliance_memorandum() -> Response:
+    """The Compliance Review Memorandum. **Confidential draft, restricted.**
+
+    Classified `AUDIT_READ` in the route inventory, so ADMIN and OWNER reach it
+    and MEMBER and VIEWER are refused by the middleware before this function
+    runs. The rail row is hidden from roles that cannot read it, but that is a
+    courtesy -- the route is the control, and typing the path gains nothing.
+
+    It is NOT the Important Disclosures text and must never be presented as it.
+    One is the firm's own client-facing disclosure; this is an internal review
+    document that has not been approved for any audience beyond the people
+    conducting that review.
+    """
+    if not compliance_memo_published():
+        raise HTTPException(404, "Not found.")
+    return _pdf(compliance_memo_path(), COMPLIANCE_MEMO_FILE)
 
 
 @router.get("/docs/disclosures", response_class=HTMLResponse)
@@ -168,10 +210,24 @@ def rail_html() -> str:
     were on, which is the whole request, and `noopener` stops the opened tab
     holding a handle on this one.
     """
-    rows = (
-        ("/docs/user-manual", "User Manual", "book"),
-        ("/docs/disclosures", "Important Disclosures", "doc"),
-    )
+    rows = [
+        ("/docs/user-manual", "User Manual", "book", ""),
+        ("/docs/disclosures", "Important Disclosures", "doc", ""),
+    ]
+    # The memorandum's row appears only for a caller who may open it. Hiding it
+    # is NOT the access control -- `platform.routes` refuses the path for every
+    # other role -- it just keeps an unusable row out of most people's rail.
+    from ramos.api.design import _held_permissions
+
+    if COMPLIANCE_MEMO_PERMISSION in _held_permissions():
+        rows.append(
+            (
+                "/docs/compliance-memorandum",
+                "Compliance Review Memorandum",
+                "shield",
+                "Confidential draft",
+            )
+        )
     # `<span class="label">` and an `aria-label`, matching `design._nav_row`
     # exactly. The collapsed rail hides `.nav-item .label` and nothing else, so
     # a bare `<span>` would leave both captions visible and overflowing a rail
@@ -179,9 +235,12 @@ def rail_html() -> str:
     # new-tab warning, which is where a screen reader expects it.
     items = "".join(
         f'<a class="nav-item doc-link" href="{href}" target="_blank" '
-        f'rel="noopener" aria-label="{esc(label)} (opens in a new tab)">'
-        f'{icon(glyph)}<span class="label">{esc(label)}</span></a>'
-        for href, label, glyph in rows
+        f'rel="noopener" aria-label="{esc(label)}'
+        f'{f" ({esc(tag)})" if tag else ""} (opens in a new tab)">'
+        f'{icon(glyph)}<span class="label">{esc(label)}'
+        + (f'<span class="doc-tag">{esc(tag)}</span>' if tag else "")
+        + "</span></a>"
+        for href, label, glyph, tag in rows
     )
     return (
         '<nav class="rail-docs nav-group" aria-labelledby="rail-docs-h">'

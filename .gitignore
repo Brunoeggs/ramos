@@ -123,5 +123,6 @@ deploy/aws/*.secret*
 # Memorandum under a filename that reads like an approved disclosure. Approved
 # documents belong in services/analytics/src/ramos/api/assets/docs/ instead.
 /Ramos_Dashboard_User_Manual.pdf
+/ramos-dashboard-user-manual.pdf
 /ramos-important-disclosures.pdf
 /*.docx
