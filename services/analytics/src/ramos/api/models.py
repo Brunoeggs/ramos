@@ -43,6 +43,7 @@ from fastapi import (
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 
 from ramos.api import design as d
+from ramos.api import modelorder
 from ramos.api import workspace
 from ramos.api.design import esc
 from ramos.api.security import require_principal
@@ -351,7 +352,9 @@ def _row(row: dict, score: Any = None) -> str:
     )
 
 
-def _tabs(current: str, *, archived: bool, counts: dict[str, int]) -> str:
+def _tabs(
+    current: str, *, archived: bool, counts: dict[str, int], sort: str = ""
+) -> str:
     """Active / Drafts.
 
     Two states, because two is what the domain has. `aria-current="true"` rather
@@ -360,7 +363,18 @@ def _tabs(current: str, *, archived: bool, counts: dict[str, int]) -> str:
     styling already keys on — so this introduces no new active-state convention.
     Archived is a filter rather than a third tab, exactly as it was before Phase 9.
     """
-    suffix = "&archived=1" if archived else ""
+    # The sort travels with the tab, or moving between Active and Drafts would
+    # silently drop a reading order the user chose. Same reason the archived
+    # filter has always been carried here.
+    #
+    # `esc` is not decoration. This value reaches an `href` attribute, and the
+    # caller is a query parameter: `?sort="><img src=x>` would otherwise break
+    # out of the attribute on an authenticated page. The caller passes a parsed
+    # enum value, so this is the second of two independent refusals rather than
+    # the only one.
+    suffix = ("&archived=1" if archived else "") + (
+        f"&sort={esc(sort)}" if sort else ""
+    )
 
     def tab(key: str, label: str) -> str:
         on = ' aria-current="true"' if key == current else ""
@@ -380,6 +394,7 @@ def models_index(
     request: Request,
     status: str = Query(default=ACTIVE),
     archived: int = Query(default=0),
+    sort: str = Query(default=""),
     export_error: str = Query(default=""),
     done: str = Query(default=""),
     error: str = Query(default=""),
@@ -412,6 +427,10 @@ def models_index(
     if status not in (ACTIVE, DRAFT):
         status = ACTIVE
     include_archived = bool(archived)
+    # Page-local and nothing else: a query parameter, defaulting to Firm Order
+    # on every fresh load. Nothing is written, nothing is remembered per user,
+    # and an unreadable value is the default rather than a refusal.
+    sort_mode = modelorder.parse_mode(sort)
 
     try:
         with session() as conn:
@@ -467,7 +486,13 @@ def models_index(
         ACTIVE: sum(1 for r in rows if r["status"] == ACTIVE),
         DRAFT: sum(1 for r in rows if r["status"] == DRAFT),
     }
-    shown = [r for r in rows if r["status"] == status]
+    # The ONLY reordering in this feature, and it is the last thing done to the
+    # rows before they are drawn. `rows` itself is untouched, so the counts
+    # above and the score pass before it are unaffected, and no collection any
+    # engine, export or API consumer reads has moved.
+    shown = modelorder.sort_models(
+        [r for r in rows if r["status"] == status], sort_mode
+    )
 
     # The batch export, beside the models it covers rather than inside any one
     # of them. Offered only when there is more than one active model: with one,
@@ -503,11 +528,18 @@ def models_index(
         '<a class="btn primary" href="/models/new">'
         f'{d.icon("plus")}New model</a>'
     )
+    # The PARSED value, never the raw parameter: a closed enum is the only thing
+    # that reaches a link here, so a hand-edited `?sort=` cannot be reflected
+    # into the page. Empty when the reader never chose one, which keeps the
+    # default's URLs clean.
+    keep_sort_value = sort_mode.value if sort else ""
+    keep_sort = f"&sort={keep_sort_value}" if keep_sort_value else ""
     archive_toggle = (
-        f'<a class="btn sm" href="/models?status={status}">Hide archived</a>'
+        f'<a class="btn sm" href="/models?status={status}{keep_sort}">'
+        "Hide archived</a>"
         if include_archived
-        else f'<a class="btn sm" href="/models?status={status}&archived=1">'
-        "Show archived</a>"
+        else f'<a class="btn sm" href="/models?status={status}&archived=1'
+        f'{keep_sort}">Show archived</a>'
     )
 
     if shown:
@@ -556,9 +588,13 @@ def models_index(
         refusal += d.callout(esc(error), tone="crit", icon_name="alert", alert=True)
     elif done:
         refusal += d.callout(esc(done), icon_name="check")
+    sort_extra: list[tuple[str, str]] = [("status", status)]
+    if include_archived:
+        sort_extra.append(("archived", "1"))
     controls = (
         '<div class="model-controls">'
-        f'{_tabs(status, archived=include_archived, counts=counts)}'
+        f"{_tabs(status, archived=include_archived, counts=counts, sort=keep_sort_value)}"
+        f"{modelorder.control(sort_mode, sort_extra)}"
         f'<div class="actions">{archive_toggle}</div>'
         "</div>"
     )

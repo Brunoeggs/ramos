@@ -1564,6 +1564,21 @@ tr.sub > td {
 
 .model-controls > .actions { margin-left: auto; }
 
+/* The Sort by control. `.segmented` already styles the group and its items, so
+   this positions a label beside one and nothing more. It appears both inside
+   `.model-controls` (the portfolio manager's list, which also has tabs) and on
+   its own above the advisor's list, which has neither tabs nor actions — hence
+   the standalone bottom margin, reset when the flex row already spaces it. */
+.sort-control {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--s-2);
+  margin-bottom: var(--s-4);
+}
+
+.model-controls .sort-control { margin-bottom: 0; }
+
 .model-list {
   border: var(--hair) solid var(--rule-2);
   border-radius: var(--r);

@@ -84,6 +84,7 @@ from ramos.advisor import modelsheet
 from ramos.alignment.portfolio import ScoreStatus
 from ramos.api import design as d
 from ramos.api import funds as funds_ui
+from ramos.api import modelorder
 from ramos.api.design import esc
 from ramos.db.engine import DatabaseNotConfigured, session
 from ramos.advisor import disclosure
@@ -196,7 +197,9 @@ def models_list(request: Request) -> str:
     strip with one tab is a control that teaches a reader there is another.
     No New model, no archive toggle, no per-row actions.
     """
-    del request  # the principal is already resolved; this takes no parameters
+    # The principal is already resolved; the only parameter this screen reads is
+    # the reading order, which is page-local and writes nothing.
+    sort_mode = modelorder.parse_mode(request.query_params.get("sort"))
     from ramos.pipeline import modelrisk as modelrisk_pipeline
 
     try:
@@ -218,9 +221,17 @@ def models_list(request: Request) -> str:
         return d.database_down(str(exc), title="Models", section_key="models")
 
     if models:
+        # Ordered for display only, on the rows already fetched. `active_models`
+        # itself is untouched, so `opened_model` still authorizes from the same
+        # query the list was built from -- the offer and the permission to open
+        # stay one call, whatever order the cards are drawn in.
         body = (
-            '<div class="model-list">'
-            + "".join(_card(m, scores.get(str(m["id"]))) for m in models)
+            modelorder.control(sort_mode)
+            + '<div class="model-list">'
+            + "".join(
+                _card(m, scores.get(str(m["id"])))
+                for m in modelorder.sort_models(models, sort_mode)
+            )
             + "</div>"
         )
     else:
