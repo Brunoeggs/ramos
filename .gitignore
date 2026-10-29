@@ -121,8 +121,53 @@ deploy/aws/*.secret*
 # `Ramos_Dashboard_User_Manual.pdf` is a draft that exposes a live MFA secret,
 # and `ramos-important-disclosures.pdf` is the confidential Compliance Review
 # Memorandum under a filename that reads like an approved disclosure. Approved
-# documents belong in services/analytics/src/ramos/api/assets/docs/ instead.
+# documents belong in services/analytics/src/ramos/api/assets/docs/ -- but see
+# the next block: the two approved PDFs that live there are withheld as well.
 /Ramos_Dashboard_User_Manual.pdf
 /ramos-dashboard-user-manual.pdf
 /ramos-important-disclosures.pdf
 /*.docx
+
+# The two approved PDFs under services/analytics/src/ramos/api/assets/docs/.
+# api/documentation.py serves them to signed-in staff, and they are withheld
+# from the repository by decision: the Compliance Review Memorandum is a
+# confidential draft, and the User Manual carries MFA enrolment screenshots.
+# Removed from history on 2026-10-29; both files stay on the build machine.
+#
+# By exact repository-relative path, never `*.pdf`. A blanket rule would also
+# hide a future approved document that SHOULD ship, and it would hide it
+# silently -- `user_manual_published()` reads the filesystem, so a missing
+# file is a legitimate state the application reports rather than an error.
+#
+# Consequence, stated because it is easy to meet by surprise: these paths are
+# inside `services/analytics/src`, which deploy/aws/README.md section 4a puts
+# in the release artifact. A build from a clean clone will not carry them.
+/services/analytics/src/ramos/api/assets/docs/ramos-compliance-review-memorandum.pdf
+/services/analytics/src/ramos/api/assets/docs/ramos-dashboard-user-manual.pdf
+
+# --- Local agent tooling, same category as .agents/ and .claude/skills/ ---
+# Serena writes a per-machine project file and an index cache here. The cache
+# was already ignored; project.yml looks shareable and is not -- it records
+# absolute paths from the machine that wrote it, so a second computer would
+# pull a path that does not exist and silently re-index on every session.
+.serena/
+
+# --- Credential file shapes -----------------------------------------------
+# *.pem was already above. These are the other forms a key, certificate or
+# keystore arrives in. None has ever been committed to this repository, and
+# keeping that true is cheaper than undoing it: a secret in git history
+# survives deletion, and .gitignore cannot reach backwards.
+*.key
+*.pfx
+*.p12
+*.jks
+*.keystore
+*.ppk
+id_rsa*
+id_ed25519*
+
+# Any other dotenv variant. The negation is the point rather than an
+# afterthought: .env.example is the template a second machine copies from and
+# must stay committed. It carries placeholders only.
+.env.*
+!.env.example

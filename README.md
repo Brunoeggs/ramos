@@ -13,6 +13,7 @@ the conceptual benchmark.
 | [`docs/analytics-methodology.md`](docs/analytics-methodology.md) | How every Phase 2 figure is produced: the canonical return series, rebalance semantics, conventions, and what is deliberately deferred. |
 | [`docs/comparison-methodology.md`](docs/comparison-methodology.md) | How every Phase 3 figure is produced: benchmarks and blends, the alignment layer, beta and alpha, Brinson attribution, overlap, and the verdict rules. |
 | [`services/analytics/README.md`](services/analytics/README.md) | The engine — setup, layout, the design system, and the four data defects it handles. |
+| [`docs/developer-setup.md`](docs/developer-setup.md) | Cloning, configuring and building Ramos on a second Windows computer, and what has to be set up per machine. |
 
 ## Status
 
