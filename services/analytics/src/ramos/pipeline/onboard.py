@@ -32,6 +32,7 @@ from ramos.db.repository import (
     upsert_security,
 )
 from ramos.marketdata import AdjustmentBasis, Sector
+from ramos.marketdata.anomalies import BarIntegrityError
 from ramos.pipeline.securities import listing_for, load_security
 from ramos.uw import UWClient, UWError
 from ramos.uw.errors import (
@@ -91,6 +92,22 @@ def _explain(ticker: str, exc: UWError) -> str:
     if isinstance(exc, UWServerError):
         return "The market-data provider is unavailable. Try again shortly."
     return "Could not fetch this security from the market-data provider."
+
+
+def _explain_integrity(ticker: str, exc: BarIntegrityError) -> str:
+    """A refused price history, said so a person can act on it.
+
+    Different from `_explain` on purpose: a vendor outage is worth retrying in a
+    minute and this is not -- the same payload will fail the same check. The
+    reason is the error's own, which names a date and the fields that disagree
+    and carries no URL or credential; the log keeps the same text.
+    """
+    log.warning("onboarding %s refused on data integrity: %s", ticker, exc)
+    return (
+        f"{ticker}'s price history from the market-data provider failed an "
+        f"integrity check, so nothing was stored for it ({exc.reason}). "
+        "Retrying will not help until the provider's data is corrected."
+    )
 
 
 @dataclass(slots=True)
@@ -158,12 +175,43 @@ def onboard_ticker(
     except UWError as exc:
         result.error = _explain(result.ticker, exc)
         return result
+    except BarIntegrityError as exc:
+        # The typed error and nothing wider. A bare `ValueError` here would also
+        # swallow the one a programming error raises, and report a bug in this
+        # code as a defect in the vendor's data.
+        result.error = _explain_integrity(result.ticker, exc)
+        return result
 
     if not data.bars:
         result.error = "no regular-session price history returned"
         return result
 
-    listing = listing or {}
+    # Every write for this security inside one savepoint. Nothing above wrote
+    # anything, so a refusal there leaves no rows by construction; this covers
+    # what follows. Postgres aborts a whole transaction on one failed statement,
+    # and two callers share one connection across a batch -- `onboard_missing`
+    # and `pipeline.refresh`, which catches a per-security exception and goes on
+    # to the next. Without the savepoint a failure here would leave a security
+    # row with half its bars, and every later security in the batch would fail
+    # on `InFailedSqlTransaction` for a reason that was not theirs.
+    #
+    # Deliberately not caught: a database failure is not an expected fact about
+    # market data, and it propagates exactly as it did before.
+    with conn.transaction():
+        _persist(conn, result, data, listing or {}, classify=classify)
+    result.ok = True
+    return result
+
+
+def _persist(
+    conn: Any,
+    result: OnboardResult,
+    data: Any,
+    listing: dict,
+    *,
+    classify: bool,
+) -> None:
+    """Write one loaded security. Called only inside `onboard_ticker`'s savepoint."""
     asset_type = ASSET_TYPE.get(data.asset_type or "", UNKNOWN_ASSET_TYPE)
     sector = data.sector.value if isinstance(data.sector, Sector) else "Unclassified"
 
@@ -234,9 +282,6 @@ def onboard_ticker(
         result.notes.append(
             f"{len(data.anomalies)} bad bar(s) removed as impossible prints."
         )
-
-    result.ok = True
-    return result
 
 
 def onboard_missing(

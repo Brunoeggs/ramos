@@ -26,6 +26,23 @@ crash would be worse than reporting it. So repair is limited to patterns that ar
 
 Genuine large moves - NVDA -31% (Jul 2008), +30% (Nov 2016), +24% (May 2023) - are
 left untouched, because nothing reverses them.
+
+  3. OHLC INCONSISTENT: a bar whose open or close lies outside its own low/high
+     range, or that carries a non-finite or non-positive price. No trade can print
+     outside the session's own extremes, so the bar is impossible as a record --
+     and nothing can say WHICH of its four fields is the wrong one, so none of them
+     may be kept, corrected or clamped.
+
+The third was found in production, and the order in which it surfaced is the
+lesson. The invariant used to be checked in exactly one place: on bars
+`reconcile_splits` had just REBASED. A malformed bar that no split touched was
+never checked at all and was persisted as it came. WDC carries a 1.323 split
+record (2025-02-24) that its vendor history does not reflect, so every earlier bar
+is rebased -- and the first one rebased that is malformed at source, 2007-03-06
+(`open 18.15 < low 18.17`), raised and took the whole onboarding request down with
+it. MS has a malformed bar on the same date, and MS and ORLY each have more, and
+both onboarded "cleanly" only because none of their bars was rebased. The defect
+was the incomplete rule, not the rebasing.
 """
 
 from __future__ import annotations
@@ -47,6 +64,40 @@ REVERSAL_TOLERANCE = 0.20
 LEADING_OUTLIER_RATIO = 0.40
 #: Bars used to establish the robust opening level.
 LEADING_WINDOW = 15
+
+#: The anomaly kind for a bar that is internally inconsistent. Recorded as
+#: `bad_bar_removed:ohlc_inconsistent`, beside the two older kinds.
+OHLC_INCONSISTENT = "ohlc_inconsistent"
+#: Malformed bars are removed as isolated bad prints only while they ARE isolated.
+#: Above this share of a series the source itself is suspect: dropping that many
+#: sessions stops being a repair and becomes reshaping the history, with every
+#: return across each hole read as a one-day move. So the series is refused.
+#:
+#: A judgement, stated as one. The worst series observed when this was written was
+#: WDC at 21 of 5,030 bars (0.42%), so the ceiling sits about five times above it.
+MAX_MALFORMED_SHARE = 0.02
+#: Bars that are always removable whatever the share, so one bad print in a short
+#: refresh window (one bar of three is 33%) is repaired rather than refused.
+MALFORMED_ALLOWANCE = 1
+
+
+class BarIntegrityError(ValueError):
+    """A price series failed an integrity check and must not be persisted.
+
+    A `ValueError` subclass so every existing caller that expects one still gets
+    one, and a TYPE so a caller can catch exactly this -- an expected, reportable
+    fact about a vendor's data -- without also catching the `ValueError` a
+    programming error raises. Catching bare `ValueError` around a fetch would hide
+    both.
+
+    `reason` is written for a person and carries no URL, query string or
+    credential: it names a date, the fields that disagree and their values.
+    """
+
+    def __init__(self, reason: str, *, day: date | None = None) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.day = day
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,22 +194,91 @@ def find_leading_outlier(
     ]
 
 
+def ohlc_defect(bar: PriceBar) -> str | None:
+    """Why this bar cannot be a real session, or `None` if it can.
+
+    The invariant is `low <= min(open, close) <= max(open, close) <= high` with
+    every price finite and positive. The comparison is exact: the vendor publishes
+    prices to the cent, so a disagreement of one cent is a disagreement and not
+    float noise. Rebasing cannot create one either -- scaling by a positive
+    constant is monotone, and so is IEEE rounding -- which is why a bar that fails
+    after rebasing was always a bar that failed before it.
+    """
+    prices = {"open": bar.open, "high": bar.high, "low": bar.low, "close": bar.close}
+    for name, value in prices.items():
+        if not math.isfinite(value) or value <= 0.0:
+            return f"{name} {value!r} is not a positive finite price"
+    problems = []
+    for name in ("open", "close"):
+        value = prices[name]
+        if value < bar.low:
+            problems.append(f"{name} {value:g} is below low {bar.low:g}")
+        if value > bar.high:
+            problems.append(f"{name} {value:g} is above high {bar.high:g}")
+    if bar.low > bar.high:
+        problems.append(f"low {bar.low:g} is above high {bar.high:g}")
+    return "; ".join(problems) or None
+
+
+def find_ohlc_violations(bars: Sequence[PriceBar]) -> list[BarAnomaly]:
+    """Bars that are internally inconsistent, and so impossible as records."""
+    out: list[BarAnomaly] = []
+    for i, bar in enumerate(bars):
+        defect = ohlc_defect(bar)
+        if defect is not None:
+            out.append(
+                BarAnomaly(
+                    index=i, day=bar.day, close=bar.close,
+                    kind=OHLC_INCONSISTENT, detail=defect,
+                )
+            )
+    return out
+
+
 def find_bad_bars(bars: Sequence[PriceBar]) -> list[BarAnomaly]:
-    """All provably bad bars, ordered by index."""
-    found = find_leading_outlier(bars) + find_spike_reversals(bars)
-    return sorted(found, key=lambda a: a.index)
+    """All provably bad bars, ordered by index, one anomaly per bar.
+
+    A bar can be both inconsistent and a spike. It is reported once, as the
+    inconsistency: that is the stronger statement -- the record cannot exist,
+    rather than the price being implausible -- and one removed bar must count as
+    one, or `OnboardResult.anomalies` would overstate how many sessions were lost.
+    """
+    by_index: dict[int, BarAnomaly] = {}
+    for anomaly in (
+        find_ohlc_violations(bars) + find_leading_outlier(bars) + find_spike_reversals(bars)
+    ):
+        by_index.setdefault(anomaly.index, anomaly)
+    return [by_index[i] for i in sorted(by_index)]
 
 
 def repair_bars(bars: Sequence[PriceBar]) -> tuple[list[PriceBar], list[BarAnomaly]]:
-    """Remove provably bad bars.
+    """Remove provably bad bars, or refuse a series too damaged to repair.
 
     Dropping rather than interpolating is deliberate: a removed bar leaves a one-day
     gap in the calendar, which alignment already handles, whereas an interpolated bar
-    invents a price that never traded and understates realized volatility.
+    invents a price that never traded and understates realized volatility. For an
+    inconsistent bar it is also the only honest option -- clamping the open into
+    the range, or trusting the close because the close is what analytics read,
+    would each be a guess about which field the vendor got wrong.
+
+    Raises `BarIntegrityError` when inconsistent bars exceed
+    `MAX_MALFORMED_SHARE` of the series (beyond `MALFORMED_ALLOWANCE`). That is
+    the fail-closed case: removal is a repair for an isolated print and not for a
+    feed whose bars are broken in bulk.
     """
     anomalies = find_bad_bars(bars)
     if not anomalies:
         return list(bars), []
+    malformed = [a for a in anomalies if a.kind == OHLC_INCONSISTENT]
+    ceiling = max(MALFORMED_ALLOWANCE, MAX_MALFORMED_SHARE * len(bars))
+    if len(malformed) > ceiling:
+        first = malformed[0]
+        raise BarIntegrityError(
+            f"{len(malformed)} of {len(bars)} price bars are internally "
+            f"inconsistent (first: {first.day}, {first.detail}), more than can be "
+            "removed as isolated bad prints",
+            day=first.day,
+        )
     bad = {a.index for a in anomalies}
     return [bar for i, bar in enumerate(bars) if i not in bad], anomalies
 
@@ -440,13 +560,17 @@ def reconcile_splits(
         # Scaling by a positive constant is monotone, so the invariant survives
         # any well-formed input. Checked anyway: a violation here means the SOURCE
         # bar was malformed, and that is worth failing on rather than persisting.
-        if not (
-            rebased.low <= min(rebased.open, rebased.close)
-            and max(rebased.open, rebased.close) <= rebased.high
-        ):
-            raise ValueError(
+        #
+        # Since `repair_bars` removes inconsistent bars upstream, this no longer
+        # fires on the ingest path; it remains for a caller that reconciles bars
+        # nobody repaired. It raises the typed error so such a caller can report
+        # it per security rather than crash -- the bare `ValueError` this used to
+        # raise is what reached the builder as an HTTP 500.
+        if ohlc_defect(rebased) is not None:
+            raise BarIntegrityError(
                 f"bar {bar.day} violates the OHLC invariant after rebasing; "
-                "the source bar is malformed"
+                f"the source bar is malformed ({ohlc_defect(bar) or 'rebased'})",
+                day=bar.day,
             )
         out.append(rebased)
     return out, checks
