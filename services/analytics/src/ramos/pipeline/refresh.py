@@ -12,7 +12,10 @@ for.
 Four decisions worth reading before editing.
 
 **Scope is the model, not the universe.** `db.refresh.securities_for` returns the
-tickers of the open model's current version. Nothing else is touched. A refresh
+tickers of the open model's current version, and `with_references` adds the
+securities of every registered benchmark -- without them a comparison stops at
+the benchmark's last stored day however current the holdings are.
+Nothing else is touched. A refresh
 that walked the `security` table would cost the same on a two-holding model as on
 the whole spine, and would grow without bound as the spine did.
 
@@ -533,6 +536,58 @@ def status_for(got: Fetched) -> RefreshStatus:
     # its own screen and in its workbook for as long as it stands.
     return RefreshStatus.UPDATED
 
+
+def with_references(conn: Any, holdings: Sequence[str]) -> list[str]:
+    """A model's holdings plus every benchmark security it can be compared with.
+
+    Two sources, in this order:
+
+    1. `pipeline.batch.benchmark_tickers` -- the default benchmark the risk
+       engine measures every model against, and the set Download All Active
+       Models already adds to its universe. Read through the module rather than
+       copied, so there is one definition of the yardstick and its fallback.
+       Imported here, not at the top: `batch` imports this module.
+    2. Every valid benchmark in the registry, because the Benchmarks screen
+       offers all of them and a comparison against any of them stops at that
+       benchmark's last stored day. The registry is written only by
+       `db.benchmarks.ensure_system_benchmarks`, so this is the shipped set --
+       today SPY, QQQ and IWM, the blends being combinations of those -- and it
+       is bounded by what is seeded rather than by anything a request can add.
+
+    The registry read is inside a savepoint and degrades to the default alone:
+    a refresh must not fail, or leave its transaction aborted, because the
+    optional half of its universe could not be listed.
+
+    Deduplicated case-insensitively, holdings first, so a model that holds SPY
+    fetches it once and a reference never displaces a holding.
+    """
+    from ramos.db import benchmarks as benchmark_store
+    from ramos.pipeline import batch
+
+    references = list(batch.benchmark_tickers(conn))
+    try:
+        with conn.transaction():
+            registry = benchmark_store.list_benchmarks(conn)
+    except Exception as exc:  # noqa: BLE001 - the default is still refreshed, and said so
+        log.warning(
+            "refresh: benchmark registry unreadable, refreshing the default "
+            "benchmark only: %s",
+            exc,
+        )
+        registry = []
+    for definition in registry:
+        if definition.is_valid:
+            references.extend(definition.tickers)
+
+    out = list(dict.fromkeys(holdings))
+    held = {t.upper() for t in out}
+    for ticker in references:
+        if ticker.upper() not in held:
+            held.add(ticker.upper())
+            out.append(ticker.upper())
+    return out
+
+
 def run(
     conn: Any,
     portfolio_id: str,
@@ -619,8 +674,15 @@ def run(
             user_id=user_id,
         )
 
+    # The holdings, plus every benchmark security it can be compared with. Without
+    # the second half a Refresh left the benchmark exactly where it was, and
+    # every comparison -- whose shared window ends at the oldest series it
+    # depends on -- stopped at the benchmark's last stored day however current
+    # the holdings were. `price_through` below stays over the holdings alone, so
+    # the topbar's "prices through" means what it always has.
+    fetched = with_references(conn, tickers)
     before = store.price_through(conn, tickers)
-    got = fetch(conn, tickers, timeframe=timeframe)
+    got = fetch(conn, fetched, timeframe=timeframe)
 
     if got.fatal:
         # The client could not be built at all — most plausibly a missing or

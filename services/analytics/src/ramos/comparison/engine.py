@@ -74,6 +74,13 @@ class ComparisonResult:
     #: that overflowed, because a flat zero would be a claim.
     cumulative: dict[str, float | None] = field(default_factory=dict)
     compute_ms: int = 0
+    #: `(subject key, ticker, last stored regular-session day)` for every
+    #: security the comparison depends on, set by `pipeline.comparison` from the
+    #: same facts its first pass reads to place the shared window's end. Stored
+    #: dates, not a calculation: it exists so a screen can name which security
+    #: ends the window instead of leaving the date unexplained. The day is
+    #: `None` for a security with no stored prices at all.
+    coverage: tuple[tuple[str, str, date | None], ...] = ()
 
     def __post_init__(self) -> None:
         # Same reasoning as `PortfolioSeries` and `AlignedComparison`: frozen stops

@@ -19,6 +19,7 @@ JavaScript off; the only interactive elements are links and native `<details>`.
 from __future__ import annotations
 
 import logging
+from datetime import date
 from typing import Any
 
 from fastapi import APIRouter, Query
@@ -1083,6 +1084,178 @@ def _registry_panel(registry: list[Any]) -> str:
 # ============================================================ the screen
 
 
+def _freshness(payload: dict[str, Any], last_refresh: Any = None) -> str:
+    """How current this comparison's data is, read off the dates it was built on.
+
+    The shared window ends at the oldest last-stored price among every security
+    either subject depends on, so one stale series -- a benchmark nobody
+    refreshed, a holding the provider stopped answering for -- holds the whole
+    comparison back while the chart looks finished. This names it.
+
+    Three readings, and none of them a guess:
+
+    * **Some security ends before another.** Stale, definitively: a later
+      session demonstrably exists, because another security in this same
+      comparison has a price on it. The ones at the oldest date are named as
+      limiting the comparison.
+    * **Every security ends on one date.** Judged by `refresh.STALE_DAYS`, the
+      calendar-day rule the topbar control already uses, and the panel *says*
+      that is how it was judged. Ramos holds no exchange holiday calendar and
+      no market-hours service, so whether the provider has published a later
+      session is not verified, and the text does not claim it is.
+    * **No security has a stored price.** Unknown.
+
+    The common date decides, never the newest one: a single fresh holding must
+    not make a comparison held back by a stale benchmark read as current.
+    Display only -- nothing here fetches, and nothing here recomputes a figure.
+    """
+    from ramos.pipeline import refresh as refresh_pipeline
+
+    rows = payload.get("coverage") or []
+    if not rows:
+        return ""
+    labels = _labels(payload)
+
+    # One row per security. A ticker both subjects hold has one last price.
+    securities: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        entry = securities.setdefault(
+            str(r["ticker"]), {"day": r.get("last_day"), "in": []}
+        )
+        name = labels.get(r["subject"], r["subject"])
+        if name not in entry["in"]:
+            entry["in"].append(name)
+
+    dated = {
+        t: date.fromisoformat(str(e["day"])[:10])
+        for t, e in securities.items()
+        if e["day"]
+    }
+    undated = sorted(t for t in securities if t not in dated)
+
+    # What the model's last manual refresh reported, if it touched these.
+    failed: set[str] = set()
+    refresh_line = ""
+    if last_refresh is not None and getattr(last_refresh, "ever", False):
+        failed = set(last_refresh.last_failed) & set(securities)
+        at = last_refresh.last_at.isoformat() if last_refresh.last_at else ""
+        if failed:
+            refresh_line = (
+                f" The last refresh ({d.when(at)}) could not update "
+                f"{esc(', '.join(sorted(failed)))}; their stored prices are unchanged."
+            )
+        elif last_refresh.last_status == "failed":
+            refresh_line = f" The last refresh ({d.when(at)}) failed."
+
+    def chip(tone: str, text: str) -> str:
+        return f'<span class="chip {tone}">{esc(text)}</span>'
+
+    if not dated:
+        return d.callout(
+            chip("warn", "Unknown")
+            + " <b>Data freshness unknown.</b> No security in this comparison "
+            "has a stored price." + refresh_line,
+            tone="warn",
+            icon_name="alert",
+        )
+
+    today = date.today()
+    oldest = min(dated.values())
+    newest = max(dated.values())
+    newest_state = refresh_pipeline.Freshness(price_through=newest).state(today)
+    if oldest < newest:
+        state = "stale"
+        limiting = sorted(t for t, v in dated.items() if v == oldest)
+    else:
+        state = refresh_pipeline.Freshness(price_through=oldest).state(today)
+        limiting = []
+
+    end_raw = (payload.get("window") or {}).get("effective_end")
+    through = date.fromisoformat(str(end_raw)[:10]) if end_raw else oldest
+
+    text = f" <b>Data through {d.day(through)}.</b>"
+    if limiting:
+        text += (
+            f" Outdated data: {esc(', '.join(limiting))} &mdash; last price "
+            f"{d.day(oldest)}. Other securities here have prices through "
+            f"{d.day(newest)}, and every subject needs a price on each shared "
+            "day, so the comparison stops where the oldest series stops. "
+            "Refresh fetches this model's holdings and the securities of every "
+            "benchmark offered here."
+        )
+    elif state == "current":
+        text += (
+            f" Every security here has prices through {d.day(oldest)}. Judged "
+            f"current by elapsed calendar days (within "
+            f"{refresh_pipeline.STALE_DAYS}); Ramos holds no exchange holiday "
+            "calendar, so whether the provider has published a later session "
+            "is not verified."
+        )
+    else:
+        age = (today - oldest).days
+        text += (
+            f" Every security here ends on {d.day(oldest)}, {d.count(age)} days "
+            "ago &mdash; longer than a weekend and a market holiday explain. "
+            "Every figure on this page describes the market as of that date, "
+            "not today. Refresh fetches later sessions if the provider has them."
+        )
+    if through < oldest:
+        text += (
+            f" The comparison itself ends on {d.day(through)}, earlier than "
+            "that, because not every subject has a price on each later session."
+        )
+    if undated:
+        text += f" No stored prices: {esc(', '.join(undated))}."
+    text += refresh_line
+
+    badge = (
+        chip("pos", "Current")
+        if state == "current"
+        else chip("warn", "Outdated data" if limiting else "Stale")
+    )
+    warn = state != "current" or bool(failed) or bool(undated) or bool(refresh_line)
+
+    def status(t: str) -> str:
+        v = dated.get(t)
+        if v is None:
+            out = chip("neg", "No stored prices")
+        elif v < newest:
+            out = chip("warn", "Stale — limits comparison" if v == oldest else "Stale")
+        else:
+            out = chip("pos", "Current") if newest_state == "current" else chip(
+                "warn", "Stale"
+            )
+        if t in failed:
+            out += " " + chip("neg", "Last refresh failed")
+        return out
+
+    order = sorted(securities, key=lambda t: (dated.get(t) or date.min, t))
+    head = (
+        "<tr><th>Security</th><th>In</th><th>Latest stored price</th>"
+        "<th>Status</th></tr>"
+    )
+    body = "".join(
+        f'<tr><td class="mono">{esc(t)}</td>'
+        f"<td>{esc(', '.join(securities[t]['in']))}</td>"
+        f'<td class="mono">{d.day(dated.get(t))}</td>'
+        f"<td>{status(t)}</td></tr>"
+        for t in order
+    )
+    breakdown = (
+        f'<details class="disclosure"><summary>{icon("chevron-right")}'
+        f"<span>Latest stored price for each of the {len(securities)} "
+        "securities in this comparison</span></summary>"
+        f'<div class="disclosure-body">'
+        f"{d.table(head, body, caption='Latest stored price per security')}"
+        "</div></details>"
+    )
+    return d.callout(
+        badge + text,
+        tone="warn" if warn else "",
+        icon_name="alert" if warn else "clock",
+    ) + breakdown
+
+
 def _context_strip(payload: dict[str, Any]) -> str:
     window = payload["window"]
     conventions = payload["conventions"]
@@ -1213,6 +1386,10 @@ def benchmarks_screen(
                 conn, refs, chosen_benchmark, result, window
             )
             payload = comparison_payload(result)
+            # Last, and read-only: the model's most recent manual refresh, so
+            # the freshness panel can say whether a required security failed.
+            # Nothing on this screen fetches market data.
+            last_refresh = _last_refresh(conn, chosen_portfolio)
     except Exception as exc:
         if _is_database_failure(exc):
             return d.database_down(
@@ -1229,7 +1406,25 @@ def benchmarks_screen(
         substituted=selection.substituted,
         offers=offers,
         frame=frame,
+        last_refresh=last_refresh,
     )
+
+
+def _last_refresh(conn: Any, portfolio_id: str) -> Any:
+    """The model's latest refresh record, exactly as the topbar control reads it.
+
+    Inside a savepoint, and `None` on any failure: this decorates the page, and
+    a failed read here must neither 500 the comparison nor leave the request's
+    transaction aborted for whatever runs after it.
+    """
+    from ramos.pipeline import refresh as refresh_pipeline
+
+    try:
+        with conn.transaction():
+            return refresh_pipeline.freshness(conn, portfolio_id)
+    except Exception:  # noqa: BLE001 - logged; the panel says nothing rather than guess
+        log.exception("refresh record unavailable for %s", portfolio_id)
+        return None
 
 
 def _is_database_failure(exc: Exception) -> bool:
@@ -1260,6 +1455,7 @@ def _render(
     substituted: tuple = (),
     offers: Sequence[Any] = (),
     frame: Any = None,
+    last_refresh: Any = None,
 ) -> str:
     subjects = payload["subjects"]
     benchmark = next((s for s in subjects if s["is_benchmark"]), None)
@@ -1285,6 +1481,7 @@ def _render(
             tone="crit",
             icon_name="alert",
         )
+        body += _freshness(payload, last_refresh)
         body += _conflicts(payload)
         body += _selector(portfolios, registry, chosen_portfolio, chosen_benchmark)
         body += _registry_panel(registry)
@@ -1314,6 +1511,9 @@ def _render(
         portfolios, registry, chosen_portfolio, chosen_benchmark, current_window
     )
     body += _verdict_panel(payload["verdicts"].get(key, {}))
+    # Directly above the Growth chart, because it is what says whether the
+    # chart's last day is today's market or an older one.
+    body += _freshness(payload, last_refresh)
     body += _overlay(
         series,
         subjects,

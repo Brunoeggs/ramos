@@ -241,7 +241,26 @@ def compare_subjects(
     object.__setattr__(
         result, "compute_ms", int((time.perf_counter() - started) * 1000)
     )
+    object.__setattr__(result, "coverage", _coverage_of(loaded))
     return result
+
+
+def _coverage_of(
+    loaded: Sequence[tuple[SubjectRef, PortfolioView, dict[str, Any]]],
+) -> tuple[tuple[str, str, date | None], ...]:
+    """Every security behind every subject, with its last stored price day.
+
+    Read off the very facts pass one takes `min(last_day)` over to place the
+    shared window's end, so a screen naming "the security that stops this
+    comparison" names the one that actually did. No query and no arithmetic:
+    `security_facts` already carried the date.
+    """
+    rows = {
+        (ref.key, h.ticker.upper(), h.facts.last_day)
+        for ref, view, _ in loaded
+        for h in view.holdings
+    }
+    return tuple(sorted(rows, key=lambda r: (r[0], r[1])))
 
 
 # ============================================================ serialization
@@ -345,6 +364,16 @@ def comparison_payload(
             "dropped_sessions": conventions.dropped_sessions,
             "constraining": list(aligned.constraining),
         },
+        # Additive: the last stored price day of every security the comparison
+        # depends on. Lets a reader see which one ends the shared window.
+        "coverage": [
+            {
+                "subject": subject_key,
+                "ticker": ticker,
+                "last_day": last_day.isoformat() if last_day else None,
+            }
+            for subject_key, ticker, last_day in result.coverage
+        ],
         "benchmark_key": conventions.benchmark_key,
         "subjects": [_subject_payload(s, result) for s in aligned.subjects],
         "conflicts": [c.as_dict() for c in aligned.conflicts],
